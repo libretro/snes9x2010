@@ -1862,7 +1862,9 @@ uint8_t DSP1GetByte (uint16_t address)
 			DSP1.waiting4command = TRUE;
 		}
 		else
-			t = 0xff;
+			/* Reads past the end of the output stream return 0x80, not
+			 * 0xff (mainline snes9x 1c46c7ac). */
+			t = 0x80;
 	}
 	else
 		t = 0x80;

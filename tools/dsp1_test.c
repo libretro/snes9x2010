@@ -3,7 +3,8 @@
  * Runs a generated DSP-1 LoROM that sends every DSP-1 maths command,
  * with operands that take the normalize, projection, target and radius
  * paths through negative and full-range values, and stores the results
- * in WRAM. Their digest must match the known one: the results are
+ * in WRAM. The last command is read once more than it returns, and the
+ * data register then reads $80, as on the DSP-1. Their digest must match the known one: the results are
  * bit-exact with the DSP-1, so any change to them is a regression. Built
  * with -fsanitize=undefined it also catches shifts of negative values
  * and signed overflow in those paths.
@@ -35,8 +36,8 @@
 #define FRAMES        4
 
 /* Digest and length of the results the DSP-1 returns for the script */
-#define EXPECT_COUNT  216
-#define EXPECT_DIGEST 0xb7bfc1daUL
+#define EXPECT_COUNT  219
+#define EXPECT_DIGEST 0x523c8771UL
 
 static struct
 {
@@ -187,6 +188,8 @@ static const dsp1_cmd script[] = {
    { 0x06, 3, 6, { 0x7000, 0x9000, 0x0000 } },
    { 0x02, 7, 8, { 0x0100, 0x0100, 0x0100, 0x0080, 0x0080, 0x8000, 0x4000 } },
    { 0x06, 3, 6, { 0xf000, 0x1000, 0x8000 } },
+   /* one read past the result: the data register then reads $80 */
+   { 0x00, 2, 3, { 0x4000, 0x1234 } },
 };
 
 /* LoROM image with a DSP-1 (map $20, type $03). The program runs the
@@ -324,6 +327,12 @@ int main(int argc, char **argv)
       digest = ((digest ^ wram[RESULTS + i]) * 16777619UL) & 0xFFFFFFFFUL;
 
    ok = count == reads && count == EXPECT_COUNT && digest == EXPECT_DIGEST;
+   if (count && wram[RESULTS + count - 1] != 0x80)
+   {
+      printf("FAIL: a read past the result returned %02x, not 80\n",
+            wram[RESULTS + count - 1]);
+      ok = 0;
+   }
    printf("%s: %u result bytes (expected %u), digest %08lx (expected %08lx)\n",
          ok ? "PASS" : "FAIL", count, (unsigned)EXPECT_COUNT, digest,
          (unsigned long)EXPECT_DIGEST);
