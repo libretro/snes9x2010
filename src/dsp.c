@@ -3322,29 +3322,32 @@ uint8_t DSP3GetByte (uint16_t address)
 #define DSP4_CLEAR_OUT() \
 	{ DSP4.out_count = 0; DSP4.out_index = 0; }
 
+/* A projection can return more than the 512-byte output buffer holds
+ * (six bytes per raster line). Writes wrap, as reads do, so they stay
+ * inside the buffer. */
+#define DSP4_OUT(i, v) \
+	(DSP4.output[(i) & 0x1FF] = (uint8_t) (v))
+
 #define DSP4_WRITE_BYTE(d) \
-	{ WRITE_WORD(DSP4.output + DSP4.out_count, (d)); DSP4.out_count++; }
+	{ DSP4_OUT(DSP4.out_count, (d)); DSP4.out_count++; }
 
 #define DSP4_WRITE_WORD(d) \
-	{ WRITE_WORD(DSP4.output + DSP4.out_count, (d)); DSP4.out_count += 2; }
+	{ uint16_t w_ = (uint16_t) (d); \
+	  DSP4_OUT(DSP4.out_count, w_); DSP4_OUT(DSP4.out_count + 1, w_ >> 8); \
+	  DSP4.out_count += 2; }
 
-#ifndef MSB_FIRST
-#define DSP4_WRITE_16_WORD(d) \
-	{ memcpy(DSP4.output + DSP4.out_count, (d), 32); DSP4.out_count += 32; }
-#else
 #define DSP4_WRITE_16_WORD(d) \
 	{ int p; for ( p = 0; p < 16; p++) DSP4_WRITE_WORD((d)[p]); }
-#endif
 
 /* used to wait for dsp i/o */
 #define DSP4_WAIT(x) \
 	DSP4.in_index = 0; DSP4.Logic = (x); return
 
 /* 1.7.8 -> 1.15.16 */
-#define SEX78(a)	(((int32_t) ((int16_t) (a))) << 8)
+#define SEX78(a)	(((int32_t) ((int16_t) (a))) * 256)
 
 /* 1.15.0 -> 1.15.16 */
-#define DSP_SEX16(a)	(((int32_t) ((int16_t) (a))) << 16)
+#define DSP_SEX16(a)	(((int32_t) ((int16_t) (a))) * 65536)
 
 static int16_t DSP4_READ_WORD (void)
 {
@@ -3392,7 +3395,8 @@ static int16_t DSP4_Inverse (int16_t value)
 
 static void DSP4_Multiply (int16_t Multiplicand, int16_t Multiplier, int32_t *Product)
 {
-	*Product = (Multiplicand * Multiplier << 1) >> 1;
+	/* 31-bit product: drop bit 31, sign-extend from bit 30 */
+	*Product = (int32_t) ((uint32_t) (Multiplicand * Multiplier) << 1) >> 1;
 }
 
 static void DSP4_OP01 (void)
@@ -3498,8 +3502,8 @@ static void DSP4_OP01 (void)
 			/* SR = 0x00*/
 
 			/* linear interpolation (lerp) between projected points*/
-			px_dx = (DSP4.view_xofs2 - DSP4.view_xofs1) * DSP4_Inverse(DSP4.segments) << 1;
-			py_dy = (DSP4.view_yofs2 - DSP4.view_yofs1) * DSP4_Inverse(DSP4.segments) << 1;
+			px_dx = (int32_t) ((uint32_t) ((DSP4.view_xofs2 - DSP4.view_xofs1) * DSP4_Inverse(DSP4.segments)) << 1);
+			py_dy = (int32_t) ((uint32_t) ((DSP4.view_yofs2 - DSP4.view_yofs1) * DSP4_Inverse(DSP4.segments)) << 1);
 
 			/* starting step values*/
 			x_scroll = DSP_SEX16(DSP4.poly_cx[0][0] + DSP4.view_xofs1);
@@ -3714,8 +3718,8 @@ static void DSP4_OP07 (void)
 			/* SR = 0x00*/
 
 			/* linear interpolation (lerp) between projected points*/
-			px_dx = (DSP4.view_xofs2 - DSP4.view_xofs1) * DSP4_Inverse(DSP4.segments) << 1;
-			py_dy = (DSP4.view_yofs2 - DSP4.view_yofs1) * DSP4_Inverse(DSP4.segments) << 1;
+			px_dx = (int32_t) ((uint32_t) ((DSP4.view_xofs2 - DSP4.view_xofs1) * DSP4_Inverse(DSP4.segments)) << 1);
+			py_dy = (int32_t) ((uint32_t) ((DSP4.view_yofs2 - DSP4.view_yofs1) * DSP4_Inverse(DSP4.segments)) << 1);
 
 			/* starting step values*/
 			x_scroll = DSP_SEX16(DSP4.poly_cx[0][0] + DSP4.view_xofs1);
@@ -4012,7 +4016,7 @@ static void DSP4_OP08 (void)
 				x2_final = DSP4.poly_start[poly] + env[0][1];
 
 				/* interpolate between projected points with shaping*/
-				left_inc = (x2_final - x1_final) * DSP4_Inverse(DSP4.segments) << 1;
+				left_inc = (int32_t) ((uint32_t) ((x2_final - x1_final) * DSP4_Inverse(DSP4.segments)) << 1);
 				if (DSP4.segments == 1)
 					left_inc = -left_inc;
 
@@ -4027,7 +4031,7 @@ static void DSP4_OP08 (void)
 				x2_final = DSP4.poly_start[poly] + env[1][1];
 
 				/* interpolate between projected points with shaping*/
-				right_inc = (x2_final - x1_final) * DSP4_Inverse(DSP4.segments) << 1;
+				right_inc = (int32_t) ((uint32_t) ((x2_final - x1_final) * DSP4_Inverse(DSP4.segments)) << 1);
 				if (DSP4.segments == 1)
 					right_inc = -right_inc;
 
@@ -4528,8 +4532,8 @@ static void DSP4_OP0D (void)
 			/* SR = 0x00*/
 
 			/* linear interpolation (lerp) between projected points*/
-			px_dx = (DSP4.view_xofs2 - DSP4.view_xofs1) * DSP4_Inverse(DSP4.segments) << 1;
-			py_dy = (DSP4.view_yofs2 - DSP4.view_yofs1) * DSP4_Inverse(DSP4.segments) << 1;
+			px_dx = (int32_t) ((uint32_t) ((DSP4.view_xofs2 - DSP4.view_xofs1) * DSP4_Inverse(DSP4.segments)) << 1);
+			py_dy = (int32_t) ((uint32_t) ((DSP4.view_yofs2 - DSP4.view_yofs1) * DSP4_Inverse(DSP4.segments)) << 1);
 
 			/* starting step values*/
 			x_scroll = DSP_SEX16(DSP4.poly_cx[0][0] + DSP4.view_xofs1);
@@ -4753,8 +4757,8 @@ static void DSP4_OP0F (void)
 			/* SR = 0x00*/
 
 			/* linear interpolation (lerp) between projected points*/
-			px_dx = (DSP4.view_xofs2 - DSP4.view_xofs1) * DSP4_Inverse(DSP4.segments) << 1;
-			py_dy = (DSP4.view_yofs2 - DSP4.view_yofs1) * DSP4_Inverse(DSP4.segments) << 1;
+			px_dx = (int32_t) ((uint32_t) ((DSP4.view_xofs2 - DSP4.view_xofs1) * DSP4_Inverse(DSP4.segments)) << 1);
+			py_dy = (int32_t) ((uint32_t) ((DSP4.view_yofs2 - DSP4.view_yofs1) * DSP4_Inverse(DSP4.segments)) << 1);
 
 			/* starting step values*/
 			x_scroll = DSP_SEX16(DSP4.poly_cx[0][0] + DSP4.view_xofs1);
@@ -4990,8 +4994,8 @@ static void DSP4_OP10 (void)
 			/* SR = 0x00*/
 
 			/* linear interpolation (lerp) between projected points*/
-			px_dx = (DSP4.view_xofs2 - DSP4.view_xofs1) * DSP4_Inverse(DSP4.segments) << 1;
-			py_dy = (DSP4.view_yofs2 - DSP4.view_yofs1) * DSP4_Inverse(DSP4.segments) << 1;
+			px_dx = (int32_t) ((uint32_t) ((DSP4.view_xofs2 - DSP4.view_xofs1) * DSP4_Inverse(DSP4.segments)) << 1);
+			py_dy = (int32_t) ((uint32_t) ((DSP4.view_yofs2 - DSP4.view_yofs1) * DSP4_Inverse(DSP4.segments)) << 1);
 
 			/* starting step values*/
 			x_scroll = DSP_SEX16(DSP4.poly_cx[0][0] + DSP4.view_xofs1);

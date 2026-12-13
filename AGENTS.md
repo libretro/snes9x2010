@@ -60,3 +60,6 @@ ever edited in this core.
   maths command and checks the results against the known digest. Run it
   against a normal build and a UBSan build of the core (see its header):
   both must pass.
+- `tools/dsp4_test.c` - the same for the DSP-4: every Top Gear 3000
+  command, including projections longer than the output buffer. Run it
+  against a normal and a UBSan build too.
