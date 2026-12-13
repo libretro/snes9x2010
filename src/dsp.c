@@ -590,7 +590,7 @@ static void DSP1_Normalize (int16_t m, int16_t *Coefficient, int16_t *Exponent)
 #endif
 
 	if (e > 0)
-		*Coefficient = m * DSP1ROM[0x21 + e] << 1;
+		*Coefficient = m * DSP1ROM[0x21 + e] * 2;
 	else
 		*Coefficient = m;
 
@@ -635,7 +635,7 @@ static void DSP1_NormalizeDouble (int32_t Product, int16_t *Coefficient, int16_t
 
 	if (e > 0)
 	{
-		*Coefficient = m * DSP1ROM[0x0021 + e] << 1;
+		*Coefficient = m * DSP1ROM[0x0021 + e] * 2;
 
 		if (e < 15)
 			*Coefficient += n * DSP1ROM[0x0040 - e] >> 15;
@@ -807,7 +807,7 @@ static void DSP1_Parameter (int16_t Fx, int16_t Fy, int16_t Fz, int16_t Lfe, int
 		C = Azs - MaxAZS;
 		if (C >= 0)
 			C--;
-		Aux = ~(C << 2);
+		Aux = ~(C * 4);
 
 		C = Aux * DSP1ROM[0x0328] >> 15;
 		C = (C * Aux >> 15) + DSP1ROM[0x0327];
@@ -911,7 +911,7 @@ static void DSP1_Project (int16_t X, int16_t Y, int16_t Z, int16_t *H, int16_t *
 	aux4 = C12; /* de-normalization with 32-bits arithmetic*/
 	refE = 16 - refE; /* refE can be up to 3*/
 	if (refE >= 0)
-		aux4 <<=  (refE);
+		aux4 = (int32_t) ((uint32_t) aux4 << refE);
 	else
 		aux4 >>= -(refE);
 	if (aux4 == -1)
@@ -1124,7 +1124,7 @@ static void DSP1_Target (int16_t H, int16_t V, int16_t *X, int16_t *Y)
 	C1 = C * DSP1.VPlane_C >> 15;
 	E1 = E + DSP1.SecAZS_E1;
 
-	H <<= 8;
+	H = (int16_t) (H * 256);
 
 	DSP1_Normalize(C1, &C, &E);
 
@@ -1133,7 +1133,7 @@ static void DSP1_Target (int16_t H, int16_t V, int16_t *X, int16_t *Y)
 	*X = DSP1.CentreX + (C * DSP1.CosAas >> 15);
 	*Y = DSP1.CentreY - (C * DSP1.SinAas >> 15);
 
-	V <<= 8;
+	V = (int16_t) (V * 256);
 
 	DSP1_Normalize(C1 * DSP1.SecAZS_C1 >> 15, &C, &E1);
 
@@ -1168,7 +1168,9 @@ static void DSP1_Op2B (void)
 
 static void DSP1_Op08 (void)
 {
-	int32_t	op08Size = (DSP1.Op08X * DSP1.Op08X + DSP1.Op08Y * DSP1.Op08Y + DSP1.Op08Z * DSP1.Op08Z) << 1;
+	/* 32-bit result, wrapping like the DSP-1 */
+	uint32_t	op08Size = ((uint32_t) (DSP1.Op08X * DSP1.Op08X) +
+		(uint32_t) (DSP1.Op08Y * DSP1.Op08Y) + (uint32_t) (DSP1.Op08Z * DSP1.Op08Z)) << 1;
 	DSP1.Op08Ll =  op08Size        & 0xffff;
 	DSP1.Op08Lh = (op08Size >> 16) & 0xffff;
 

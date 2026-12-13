@@ -56,3 +56,7 @@ ever edited in this core.
 - `sh tools/feature-macro-check.sh` - every source the packaging builds
   compiles under each strict feature profile with no implicit
   declaration.
+- `tools/dsp1_test.c` - runs a generated DSP-1 ROM through every DSP-1
+  maths command and checks the results against the known digest. Run it
+  against a normal build and a UBSan build of the core (see its header):
+  both must pass.
