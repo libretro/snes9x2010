@@ -4,7 +4,10 @@
  * with operands that take the normalize, projection, target and radius
  * paths through negative and full-range values, and stores the results
  * in WRAM. The last command is read once more than it returns, and the
- * data register then reads $80, as on the DSP-1. Their digest must match the known one: the results are
+ * data register then reads $80, as on the DSP-1. A generated sweep of
+ * projections follows, from full-range and near operands, which covers
+ * the projection's normalize and saturate paths. Their digest must match
+ * the known one: the results are
  * bit-exact with the DSP-1, so any change to them is a regression. Built
  * with -fsanitize=undefined it also catches shifts of negative values
  * and signed overflow in those paths.
@@ -33,11 +36,13 @@
 #define SCRIPT        0x1000      /* ROM offset of the script, at $9000 */
 #define RESULTS       0x0200      /* WRAM */
 #define RESULT_COUNT  0x0100      /* WRAM, 16-bit */
-#define FRAMES        4
+#define FRAMES        8
+#define SWEEP_SETS    8           /* parameter sets in the projection sweep */
+#define SWEEP_POINTS  24          /* projections per set */
 
 /* Digest and length of the results the DSP-1 returns for the script */
-#define EXPECT_COUNT  219
-#define EXPECT_DIGEST 0x523c8771UL
+#define EXPECT_COUNT  1497
+#define EXPECT_DIGEST 0xdfe29009UL
 
 static struct
 {
@@ -188,9 +193,59 @@ static const dsp1_cmd script[] = {
    { 0x06, 3, 6, { 0x7000, 0x9000, 0x0000 } },
    { 0x02, 7, 8, { 0x0100, 0x0100, 0x0100, 0x0080, 0x0080, 0x8000, 0x4000 } },
    { 0x06, 3, 6, { 0xf000, 0x1000, 0x8000 } },
+   /* a projected coordinate that truncates to zero, one that saturates
+    * with the exponent past 16, and a dot product of -1 */
+   { 0x02, 7, 8, { 0x6b40, 0x4e27, 0xf5d8, 0x00e8, 0x0281, 0x5536, 0xadb1 } },
+   { 0x06, 3, 6, { 0xa292, 0x8167, 0x7acb } },
+   { 0x06, 3, 6, { 0xb08f, 0xe30a, 0xd06c } },
+   { 0x02, 7, 8, { 0x62e4, 0xe270, 0xe38a, 0x020e, 0x0198, 0x720d, 0xcda7 } },
+   { 0x06, 3, 6, { 0xfeac, 0xfe6e, 0xfebf } },
+   { 0x02, 7, 8, { 0x078c, 0x1efc, 0x1cf3, 0x02c7, 0x002a, 0xbb3b, 0xc40a } },
+   { 0x06, 3, 6, { 0xfe90, 0x00d6, 0x0111 } },
+   { 0x02, 7, 8, { 0x1e50, 0x0750, 0xc4ee, 0x1c16, 0x5962, 0xb079, 0x665c } },
+   { 0x06, 3, 6, { 0x00f6, 0x0074, 0xfec4 } },
    /* one read past the result: the data register then reads $80 */
    { 0x00, 2, 3, { 0x4000, 0x1234 } },
 };
+
+static unsigned char *emit_cmd(unsigned char *s, unsigned char cmd,
+      unsigned nparams, const unsigned short *params, unsigned nread,
+      unsigned *reads)
+{
+   unsigned j;
+
+   *s++ = 0;
+   *s++ = cmd;
+   for (j = 0; j < nparams; j++)
+   {
+      *s++ = 0;
+      *s++ = (unsigned char)(params[j] & 0xFF);
+      *s++ = 0;
+      *s++ = (unsigned char)(params[j] >> 8);
+   }
+   for (j = 0; j < nread; j++)
+   {
+      *s++ = 2;
+      *s++ = 0;
+   }
+   *reads += nread;
+   /* The raster keeps returning lines until a write ends it */
+   if (cmd == 0x0A)
+      for (j = 0; j < 8; j++)
+      {
+         *s++ = 0;
+         *s++ = 0;
+      }
+   return s;
+}
+
+static unsigned long sweep_seed = 12345UL;
+
+static unsigned short sweep_rand(void)
+{
+   sweep_seed = (sweep_seed * 1103515245UL + 12345UL) & 0xFFFFFFFFUL;
+   return (unsigned short)(sweep_seed >> 8);
+}
 
 /* LoROM image with a DSP-1 (map $20, type $03). The program runs the
  * script: kind 0 writes a byte to the DSP-1 data register at $30:8000,
@@ -224,35 +279,43 @@ static unsigned rom_build(unsigned char *rom)
    unsigned char *s   = rom + SCRIPT;
    unsigned reads     = 0;
    unsigned sum       = 0;
+   unsigned last      = sizeof(script) / sizeof(script[0]) - 1;
    unsigned i, j;
 
    memset(rom, 0xFF, ROM_SIZE);
    memcpy(rom, prog, sizeof(prog));
-   for (i = 0; i < sizeof(script) / sizeof(script[0]); i++)
+   /* The script's last command, the read past the result, goes last */
+   for (i = 0; i < last; i++)
+      s = emit_cmd(s, script[i].cmd, script[i].nparams, script[i].params,
+            script[i].nread, &reads);
+   for (i = 0; i < SWEEP_SETS; i++)
    {
-      *s++ = 0;
-      *s++ = script[i].cmd;
-      for (j = 0; j < script[i].nparams; j++)
+      unsigned short p[7];
+
+      for (j = 0; j < 7; j++)
+         p[j] = sweep_rand();
+      /* Every other set: the eye near the origin, with a near clip plane
+       * and screen, so near points give small differences */
+      if (i & 1)
+         for (j = 0; j < 5; j++)
+            p[j] &= 0x3FF;
+      s = emit_cmd(s, 0x02, 7, p, 8, &reads);
+      for (j = 0; j < SWEEP_POINTS; j++)
       {
-         *s++ = 0;
-         *s++ = (unsigned char)(script[i].params[j] & 0xFF);
-         *s++ = 0;
-         *s++ = (unsigned char)(script[i].params[j] >> 8);
-      }
-      for (j = 0; j < script[i].nread; j++)
-      {
-         *s++ = 2;
-         *s++ = 0;
-         reads++;
-      }
-      /* The raster keeps returning lines until a write ends it */
-      if (script[i].cmd == 0x0A)
-         for (j = 0; j < 8; j++)
+         unsigned k;
+
+         for (k = 0; k < 3; k++)
          {
-            *s++ = 0;
-            *s++ = 0;
+            p[k] = sweep_rand();
+            /* Every other point: near the origin */
+            if (j & 1)
+               p[k] = (unsigned short)(p[k] & 0x8000 ? p[k] | 0xFE00 : p[k] & 0x01FF);
          }
+         s = emit_cmd(s, 0x06, 3, p, 6, &reads);
+      }
    }
+   s = emit_cmd(s, script[last].cmd, script[last].nparams,
+         script[last].params, script[last].nread, &reads);
    *s++ = 0xFF;
    *s++ = 0;
 
@@ -323,7 +386,7 @@ int main(int argc, char **argv)
 
    wram  = (const unsigned char*)core.get_memory_data(RETRO_MEMORY_SYSTEM_RAM);
    count = wram[RESULT_COUNT] | (wram[RESULT_COUNT + 1] << 8);
-   for (i = 0; i < count && i < 0x1000; i++)
+   for (i = 0; i < count && i < 0x1E00; i++)
       digest = ((digest ^ wram[RESULTS + i]) * 16777619UL) & 0xFFFFFFFFUL;
 
    ok = count == reads && count == EXPECT_COUNT && digest == EXPECT_DIGEST;
