@@ -54,6 +54,12 @@
  *   --option K=V   answer the core's request for option K with V.
  *                  Repeatable.  Anything not named keeps the core's
  *                  own default, so a plain run stays reproducible.
+ *   --bench        time the run instead of hashing it: the callbacks
+ *                  drop what the core hands them, and the last line
+ *                  is the frames per second of CPU time the core took
+ *                  for the frames after load.  For comparing the speed
+ *                  of two builds on the same machine; run it a few
+ *                  times and take the best.
  *   --quiet        digests only, no core log output
  *
  * The digest is FNV-1a over the visible pixels only -- width * 2 bytes
@@ -66,6 +72,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -109,6 +116,7 @@ static fh_u64   audio_hash = FNV_OFFSET;
 static unsigned frame_no;
 static int      opt_swfb;
 static int      opt_quiet;
+static int      opt_bench;
 static unsigned opt_start;
 
 #define FH_MAX_OPTIONS 16
@@ -223,6 +231,9 @@ static void fh_video(const void *data, unsigned width, unsigned height,
    size_t row = (size_t)width * sizeof(unsigned short);
    unsigned y;
 
+   if (opt_bench)
+      return;
+
    if (!data)
    {
       /* Duplicate frame: the frontend shows the previous one again. */
@@ -254,6 +265,8 @@ static void fh_video(const void *data, unsigned width, unsigned height,
 static void fh_audio_sample(int16_t l, int16_t r)
 {
    int16_t pair[2];
+   if (opt_bench)
+      return;
    pair[0] = l;
    pair[1] = r;
    fh_hash(&audio_hash, pair, sizeof(pair));
@@ -261,7 +274,8 @@ static void fh_audio_sample(int16_t l, int16_t r)
 
 static size_t fh_audio_batch(const int16_t *data, size_t frames)
 {
-   fh_hash(&audio_hash, data, frames * 2 * sizeof(int16_t));
+   if (!opt_bench)
+      fh_hash(&audio_hash, data, frames * 2 * sizeof(int16_t));
    return frames;
 }
 
@@ -408,7 +422,7 @@ static void usage(void)
    fprintf(stderr,
       "usage: framehash <core> <rom> [--frames N] [--interval N]\n"
       "                 [--start N] [--replay N] [--option K=V]\n"
-      "                 [--swfb] [--quiet]\n");
+      "                 [--swfb] [--bench] [--quiet]\n");
 }
 
 int main(int argc, char **argv)
@@ -423,6 +437,7 @@ int main(int argc, char **argv)
    unsigned                  frames   = 3600;
    unsigned                  interval = 60;
    unsigned                  replay   = 0;
+   clock_t                   bench_t0;
    unsigned char            *state    = NULL;
    size_t                    state_size = 0;
    int                       i;
@@ -464,6 +479,8 @@ int main(int argc, char **argv)
          opt_ppm = argv[++i];
       else if (!strcmp(argv[i], "--swfb"))
          opt_swfb = 1;
+      else if (!strcmp(argv[i], "--bench"))
+         opt_bench = 1;
       else if (!strcmp(argv[i], "--quiet"))
          opt_quiet = 1;
       else
@@ -576,6 +593,8 @@ int main(int argc, char **argv)
       }
    }
 
+   bench_t0 = clock();
+
    for (frame_no = 1; frame_no <= frames; frame_no++)
    {
       core.run();
@@ -634,13 +653,21 @@ int main(int argc, char **argv)
          }
       }
 
-      if ((frame_no % interval) == 0)
+      if (!opt_bench && (frame_no % interval) == 0)
          printf("frame %6u  video %016llx  audio %016llx\n",
                frame_no, video_hash, audio_hash);
    }
 
-   printf("total  %6u  video %016llx  audio %016llx\n",
-         frames, video_hash, audio_hash);
+   if (opt_bench)
+   {
+      double secs = (double)(clock() - bench_t0) / (double)CLOCKS_PER_SEC;
+
+      printf("bench  %6u frames  %.3f s  %.1f fps\n",
+            frames, secs, secs > 0.0 ? (double)frames / secs : 0.0);
+   }
+   else
+      printf("total  %6u  video %016llx  audio %016llx\n",
+            frames, video_hash, audio_hash);
 
    if (replay_video_differs)
       printf("# %u replay windows differed in video only: the frame "
