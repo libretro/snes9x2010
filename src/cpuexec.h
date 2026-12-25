@@ -282,6 +282,17 @@ void S9xLibretroSwFbAbort (void);
 			? SLOW_ONE_CYCLE \
 			: ((((addr) - 0x4000) & 0x7e00) ? ONE_CYCLE : TWO_CYCLES)))
 
+/* The same answer for a whole block of the memory map, read from
+ * Memory.BlockSpeed.  The one block whose speed changes inside it,
+ * $4000-$4FFF of the system banks, holds 0 there and is worked out
+ * from the address. */
+#define memory_speed_block(block, addr) \
+	(Memory.BlockSpeed[block] ? (int32_t) Memory.BlockSpeed[block] : memory_speed(addr))
+
+/* Refills Memory.BlockSpeed.  Called whenever the ROM speed or the
+ * cycle lengths change. */
+void S9xUpdateMemorySpeeds (void);
+
 static INLINE void S9xFixCycles (void)
 {
 	if (CheckEmulation())

@@ -221,6 +221,7 @@ typedef struct
 	uint8_t	*WriteMap[MEMMAP_NUM_BLOCKS];
 	uint8_t	BlockIsRAM[MEMMAP_NUM_BLOCKS];
 	uint8_t	BlockIsROM[MEMMAP_NUM_BLOCKS];
+	uint8_t	BlockSpeed[MEMMAP_NUM_BLOCKS];
 	uint8_t	ExtendedFormat;
 
 	char	ROMName[ROM_NAME_LEN];

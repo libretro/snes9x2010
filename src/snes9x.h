@@ -255,9 +255,12 @@ void S9xSetStreamBuffer(uint8_t *buffer, uint64_t size);
 #define SNES_MAX_PAL_VCOUNTER	312
 #define SNES_HCOUNTER_MAX	341
 
-#define ONE_CYCLE						(overclock_cycles ? one_c : 6)
-#define SLOW_ONE_CYCLE				(overclock_cycles ? slow_one_c : 8)
-#define TWO_CYCLES					(overclock_cycles ? two_c : 12)
+/* The three bus speeds in master clocks: 6, 8 and 12 on the console, less
+ * when the overclock option shortens them.  Always valid, so a cycle add
+ * is one load. */
+#define ONE_CYCLE						one_c
+#define SLOW_ONE_CYCLE				slow_one_c
+#define TWO_CYCLES					two_c
 #define	ONE_DOT_CYCLE		4
 #define ONE_DOT_CYCLE_DIV_2	2
 

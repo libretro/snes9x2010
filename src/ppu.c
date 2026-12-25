@@ -5760,6 +5760,7 @@ void S9xSetCPU (uint8_t Byte, uint16_t Address)
 					CPU.FastROMSpeed = SLOW_ONE_CYCLE;
 					if (Byte & 1)
 						CPU.FastROMSpeed -= 2;
+					S9xUpdateMemorySpeeds();
 				}
 
 				break;

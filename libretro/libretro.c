@@ -348,7 +348,7 @@ extern uint32_t SuperFXHwTimingPct;
 bool reduce_sprite_flicker = false;
 bool pseudo_hires_blend = false;
 extern uint16_t joypad[8];
-int one_c, slow_one_c, two_c;
+int one_c = 6, slow_one_c = 8, two_c = 12;
 
 static struct
 {
@@ -635,8 +635,15 @@ static void check_variables(bool first_run)
 			two_c = 12;
 		}
 		else
+		{
 			overclock_cycles = false;
+			one_c = 6;
+			slow_one_c = 8;
+			two_c = 12;
+		}
 	}
+
+	S9xUpdateMemorySpeeds();
 
 	var.key = "snes9x_2010_blargg";
 	var.value = NULL;

@@ -202,6 +202,21 @@ static uint8_t idle_loop_elimination_enable;
 
 static uint8_t finishedFrame = false;
 
+void S9xUpdateMemorySpeeds (void)
+{
+	uint32_t block;
+
+	for (block = 0; block < MEMMAP_NUM_BLOCKS; block++)
+	{
+		uint32_t address = block << MEMMAP_SHIFT;
+
+		if (!(address & 0x408000) && (address & 0xf000) == 0x4000)
+			Memory.BlockSpeed[block] = 0;
+		else
+			Memory.BlockSpeed[block] = (uint8_t) memory_speed(address);
+	}
+}
+
 void S9xMainLoop (void)
 {
 	do

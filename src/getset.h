@@ -177,7 +177,7 @@ static INLINE uint8_t S9xGetByte (uint32_t Address)
 	if (GetAddress >= (uint8_t *) MAP_LAST)
 	{
       uint8_t byte;
-      int32_t    speed    = memory_speed(Address);
+      int32_t    speed    = memory_speed_block(block, Address);
 	#ifdef CPU_SHUTDOWN
 		if (Memory.BlockIsRAM[block])
 			CPU.WaitAddress = CPU.PBPCAtOpcodeStart;
@@ -233,7 +233,7 @@ static INLINE uint16_t S9xGetWord (uint32_t Address, uint32_t w)
 			CPU.WaitAddress = CPU.PBPCAtOpcodeStart;
 	#endif
 		word  = READ_WORD(GetAddress + (Address & 0xffff));
-		speed = memory_speed(Address);
+		speed = memory_speed_block(block, Address);
 		addCyclesInMemoryAccess_x2;
 		return (word);
 	}
@@ -254,7 +254,7 @@ static INLINE void S9xSetByte (uint8_t Byte, uint32_t Address)
 	/* Fast path: direct RAM/ROM write. */
 	if (SetAddress >= (uint8_t *) MAP_LAST)
 	{
-		int32_t speed = memory_speed(Address);
+		int32_t speed = memory_speed_block(block, Address);
 	#ifdef CPU_SHUTDOWN
 		SetAddress += (Address & 0xffff);
 		*SetAddress = Byte;
@@ -319,7 +319,7 @@ static INLINE void S9xSetWord_Write0(uint16_t Word, uint32_t Address, uint32_t w
 	if (SetAddress >= (uint8_t *) MAP_LAST)
 	{
 		WRITE_WORD(SetAddress + (Address & 0xffff), Word);
-		speed = memory_speed(Address);
+		speed = memory_speed_block(block, Address);
 		addCyclesInMemoryAccess_x2;
 		return;
 	}
@@ -367,7 +367,7 @@ static INLINE void S9xSetWord_Write1(uint16_t Word, uint32_t Address, uint32_t w
 	if (SetAddress >= (uint8_t *) MAP_LAST)
 	{
 		WRITE_WORD(SetAddress + (Address & 0xffff), Word);
-		speed = memory_speed(Address);
+		speed = memory_speed_block(block, Address);
 		addCyclesInMemoryAccess_x2;
 		return;
 	}
@@ -456,7 +456,7 @@ static INLINE void S9xSetPCBase (uint32_t Address)
 	block          = ((Address & 0xffffff) >> MEMMAP_SHIFT);
 	GetAddress     = Memory.Map[block];
 
-	CPU.MemSpeed   = memory_speed(Address);
+	CPU.MemSpeed   = memory_speed_block(block, Address);
 	CPU.MemSpeedx2 = CPU.MemSpeed << 1;
 
 	if (GetAddress >= (uint8_t *) MAP_LAST)
