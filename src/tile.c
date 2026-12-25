@@ -1278,7 +1278,7 @@ static uint8_t ConvertTile4h_even (uint8_t *pCache, uint32_t TileAddr, uint32_t 
 #if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
 static INLINE void tile_draw_row_nomath_n1x1(uint8_t *db, uint16_t *s,
 		const uint8_t *bp, int hflip,
-		uint8_t Z1, uint8_t Z2,
+		unsigned Z1, unsigned Z2,
 		const uint16_t *palette)
 {
 #if defined(TILE_HAVE_SSE2)
@@ -1366,6 +1366,225 @@ static INLINE void tile_draw_row_nomath_n1x1(uint8_t *db, uint16_t *s,
     vst1q_u16(s, s_new);
 #endif
 }
+/* One row of an unclipped DrawTile16 Normal2x1 NOMATH tile: each of the
+ * 8 tile pixels covers two output pixels.  A pixel is drawn when it is
+ * not transparent and Z1 beats the depth at its first output pixel; it
+ * then takes both colours and both depths. */
+static INLINE void tile_draw_row_nomath_n2x1(uint8_t *db, uint16_t *s,
+		const uint8_t *bp, int hflip,
+		unsigned Z1, unsigned Z2,
+		const uint16_t *palette)
+{
+#if defined(TILE_HAVE_SSE2)
+    __m128i zero, pix, pix16, db_load, mask16, colors, newdb;
+    __m128i mask_lo, mask_hi, col_lo, col_hi, s_lo, s_hi;
+    unsigned p01, p23, p45, p67;
+
+    zero = _mm_setzero_si128();
+    pix  = _mm_loadl_epi64((const __m128i *)bp);
+    if (hflip)
+    {
+        pix = _mm_shufflelo_epi16(pix, _MM_SHUFFLE(0, 1, 2, 3));
+        pix = _mm_or_si128(_mm_slli_epi16(pix, 8), _mm_srli_epi16(pix, 8));
+    }
+    pix16   = _mm_unpacklo_epi8(pix, zero);
+    db_load = _mm_loadu_si128((const __m128i *)db);
+
+    /* One 16-bit lane per tile pixel: the low byte is the depth that
+     * is tested, and both bytes of the lane are that pixel's two
+     * depth cells. */
+    mask16 = _mm_andnot_si128(_mm_cmpeq_epi16(pix16, zero),
+        _mm_cmpgt_epi16(_mm_set1_epi16((short)Z1),
+            _mm_and_si128(db_load, _mm_set1_epi16(0x00ff))));
+
+    p01 = (unsigned)_mm_extract_epi16(pix, 0);
+    p23 = (unsigned)_mm_extract_epi16(pix, 1);
+    p45 = (unsigned)_mm_extract_epi16(pix, 2);
+    p67 = (unsigned)_mm_extract_epi16(pix, 3);
+    colors = _mm_cvtsi32_si128((int)(unsigned)palette[p01 & 0xFF]);
+    colors = _mm_insert_epi16(colors, palette[(p01 >> 8) & 0xFF], 1);
+    colors = _mm_insert_epi16(colors, palette[p23        & 0xFF], 2);
+    colors = _mm_insert_epi16(colors, palette[(p23 >> 8) & 0xFF], 3);
+    colors = _mm_insert_epi16(colors, palette[p45        & 0xFF], 4);
+    colors = _mm_insert_epi16(colors, palette[(p45 >> 8) & 0xFF], 5);
+    colors = _mm_insert_epi16(colors, palette[p67        & 0xFF], 6);
+    colors = _mm_insert_epi16(colors, palette[(p67 >> 8) & 0xFF], 7);
+
+    newdb = _mm_or_si128(_mm_and_si128(mask16, _mm_set1_epi8((char)Z2)),
+                         _mm_andnot_si128(mask16, db_load));
+    _mm_storeu_si128((__m128i *)db, newdb);
+
+    mask_lo = _mm_unpacklo_epi16(mask16, mask16);
+    mask_hi = _mm_unpackhi_epi16(mask16, mask16);
+    col_lo  = _mm_unpacklo_epi16(colors, colors);
+    col_hi  = _mm_unpackhi_epi16(colors, colors);
+    s_lo    = _mm_loadu_si128((const __m128i *)s);
+    s_hi    = _mm_loadu_si128((const __m128i *)(s + 8));
+    _mm_storeu_si128((__m128i *)s,
+        _mm_or_si128(_mm_and_si128(mask_lo, col_lo), _mm_andnot_si128(mask_lo, s_lo)));
+    _mm_storeu_si128((__m128i *)(s + 8),
+        _mm_or_si128(_mm_and_si128(mask_hi, col_hi), _mm_andnot_si128(mask_hi, s_hi)));
+#else /* TILE_HAVE_NEON */
+    uint16_t     col_buf[8] __attribute__((aligned(16)));
+    uint8_t      pix_buf[8] __attribute__((aligned(16)));
+    uint8x8_t    pix, mask8;
+    uint8x8x2_t  cells;
+    uint16x8_t   mask16, colors;
+    uint16x8x2_t mask2, col2;
+
+    pix = vld1_u8(bp);
+    if (hflip)
+        pix = vrev64_u8(pix);
+
+    /* val[0] holds the eight tested depths, val[1] their neighbours. */
+    cells = vld2_u8(db);
+    mask8 = vand_u8(vmvn_u8(vceq_u8(pix, vdup_n_u8(0))),
+                    vcgt_u8(vdup_n_u8(Z1), cells.val[0]));
+
+    vst1_u8(pix_buf, pix);
+    col_buf[0] = palette[pix_buf[0]];
+    col_buf[1] = palette[pix_buf[1]];
+    col_buf[2] = palette[pix_buf[2]];
+    col_buf[3] = palette[pix_buf[3]];
+    col_buf[4] = palette[pix_buf[4]];
+    col_buf[5] = palette[pix_buf[5]];
+    col_buf[6] = palette[pix_buf[6]];
+    col_buf[7] = palette[pix_buf[7]];
+    colors = vld1q_u16(col_buf);
+
+    cells.val[0] = vbsl_u8(mask8, vdup_n_u8(Z2), cells.val[0]);
+    cells.val[1] = vbsl_u8(mask8, vdup_n_u8(Z2), cells.val[1]);
+    vst2_u8(db, cells);
+
+    mask16 = vreinterpretq_u16_s16(vmovl_s8(vreinterpret_s8_u8(mask8)));
+    mask2  = vzipq_u16(mask16, mask16);
+    col2   = vzipq_u16(colors, colors);
+    vst1q_u16(s,     vbslq_u16(mask2.val[0], col2.val[0], vld1q_u16(s)));
+    vst1q_u16(s + 8, vbslq_u16(mask2.val[1], col2.val[1], vld1q_u16(s + 8)));
+#endif
+}
+
+/* One row of an unclipped DrawTile16 Hires NOMATH tile away from the
+ * line edges.  Tile pixel n tests the depth at 2n and, when drawn,
+ * puts its colour at 2n+1, the subscreen's colour (black under a
+ * colour window) at 2n+2, and its depth at 2n and 2n+1.  No two pixels
+ * touch the same cell, so the sixteen colours at s[1..16] are read
+ * once, merged and written back.  sub is the subscreen row, or NULL
+ * for black. */
+static INLINE void tile_draw_row_nomath_hires(uint8_t *db, uint16_t *s,
+		const uint16_t *sub, const uint8_t *bp, int hflip,
+		unsigned Z1, unsigned Z2,
+		const uint16_t *palette)
+{
+#if defined(TILE_HAVE_SSE2)
+    __m128i zero, pix, pix16, db_load, mask16, colors, newdb, odd;
+    __m128i mask_lo, mask_hi, val_lo, val_hi, s_lo, s_hi, sub_lo, sub_hi;
+    unsigned p01, p23, p45, p67;
+
+    zero = _mm_setzero_si128();
+    pix  = _mm_loadl_epi64((const __m128i *)bp);
+    if (hflip)
+    {
+        pix = _mm_shufflelo_epi16(pix, _MM_SHUFFLE(0, 1, 2, 3));
+        pix = _mm_or_si128(_mm_slli_epi16(pix, 8), _mm_srli_epi16(pix, 8));
+    }
+    pix16   = _mm_unpacklo_epi8(pix, zero);
+    db_load = _mm_loadu_si128((const __m128i *)db);
+
+    mask16 = _mm_andnot_si128(_mm_cmpeq_epi16(pix16, zero),
+        _mm_cmpgt_epi16(_mm_set1_epi16((short)Z1),
+            _mm_and_si128(db_load, _mm_set1_epi16(0x00ff))));
+
+    p01 = (unsigned)_mm_extract_epi16(pix, 0);
+    p23 = (unsigned)_mm_extract_epi16(pix, 1);
+    p45 = (unsigned)_mm_extract_epi16(pix, 2);
+    p67 = (unsigned)_mm_extract_epi16(pix, 3);
+    colors = _mm_cvtsi32_si128((int)(unsigned)palette[p01 & 0xFF]);
+    colors = _mm_insert_epi16(colors, palette[(p01 >> 8) & 0xFF], 1);
+    colors = _mm_insert_epi16(colors, palette[p23        & 0xFF], 2);
+    colors = _mm_insert_epi16(colors, palette[(p23 >> 8) & 0xFF], 3);
+    colors = _mm_insert_epi16(colors, palette[p45        & 0xFF], 4);
+    colors = _mm_insert_epi16(colors, palette[(p45 >> 8) & 0xFF], 5);
+    colors = _mm_insert_epi16(colors, palette[p67        & 0xFF], 6);
+    colors = _mm_insert_epi16(colors, palette[(p67 >> 8) & 0xFF], 7);
+
+    newdb = _mm_or_si128(_mm_and_si128(mask16, _mm_set1_epi8((char)Z2)),
+                         _mm_andnot_si128(mask16, db_load));
+    _mm_storeu_si128((__m128i *)db, newdb);
+
+    /* s[1..8] and s[9..16]: even lanes are the cells at 2n+1, odd
+     * lanes the cells at 2n+2, which line up with the same lanes of
+     * the subscreen row. */
+    if (sub)
+    {
+        sub_lo = _mm_loadu_si128((const __m128i *)(sub + 1));
+        sub_hi = _mm_loadu_si128((const __m128i *)(sub + 9));
+    }
+    else
+        sub_lo = sub_hi = zero;
+    odd     = _mm_set1_epi32((int)0xffff0000);
+    val_lo  = _mm_unpacklo_epi16(colors, colors);
+    val_hi  = _mm_unpackhi_epi16(colors, colors);
+    val_lo  = _mm_or_si128(_mm_and_si128(odd, sub_lo), _mm_andnot_si128(odd, val_lo));
+    val_hi  = _mm_or_si128(_mm_and_si128(odd, sub_hi), _mm_andnot_si128(odd, val_hi));
+    mask_lo = _mm_unpacklo_epi16(mask16, mask16);
+    mask_hi = _mm_unpackhi_epi16(mask16, mask16);
+    s_lo    = _mm_loadu_si128((const __m128i *)(s + 1));
+    s_hi    = _mm_loadu_si128((const __m128i *)(s + 9));
+    _mm_storeu_si128((__m128i *)(s + 1),
+        _mm_or_si128(_mm_and_si128(mask_lo, val_lo), _mm_andnot_si128(mask_lo, s_lo)));
+    _mm_storeu_si128((__m128i *)(s + 9),
+        _mm_or_si128(_mm_and_si128(mask_hi, val_hi), _mm_andnot_si128(mask_hi, s_hi)));
+#else /* TILE_HAVE_NEON */
+    static const uint16_t odd_lanes[8] = { 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff };
+    uint16_t     col_buf[8] __attribute__((aligned(16)));
+    uint8_t      pix_buf[8] __attribute__((aligned(16)));
+    uint8x8_t    pix, mask8;
+    uint8x8x2_t  cells;
+    uint16x8_t   mask16, colors, sub_lo, sub_hi, odd;
+    uint16x8x2_t mask2, col2;
+
+    pix = vld1_u8(bp);
+    if (hflip)
+        pix = vrev64_u8(pix);
+
+    cells = vld2_u8(db);
+    mask8 = vand_u8(vmvn_u8(vceq_u8(pix, vdup_n_u8(0))),
+                    vcgt_u8(vdup_n_u8(Z1), cells.val[0]));
+
+    vst1_u8(pix_buf, pix);
+    col_buf[0] = palette[pix_buf[0]];
+    col_buf[1] = palette[pix_buf[1]];
+    col_buf[2] = palette[pix_buf[2]];
+    col_buf[3] = palette[pix_buf[3]];
+    col_buf[4] = palette[pix_buf[4]];
+    col_buf[5] = palette[pix_buf[5]];
+    col_buf[6] = palette[pix_buf[6]];
+    col_buf[7] = palette[pix_buf[7]];
+    colors = vld1q_u16(col_buf);
+
+    cells.val[0] = vbsl_u8(mask8, vdup_n_u8(Z2), cells.val[0]);
+    cells.val[1] = vbsl_u8(mask8, vdup_n_u8(Z2), cells.val[1]);
+    vst2_u8(db, cells);
+
+    if (sub)
+    {
+        sub_lo = vld1q_u16(sub + 1);
+        sub_hi = vld1q_u16(sub + 9);
+    }
+    else
+        sub_lo = sub_hi = vdupq_n_u16(0);
+    odd    = vld1q_u16(odd_lanes);
+    mask16 = vreinterpretq_u16_s16(vmovl_s8(vreinterpret_s8_u8(mask8)));
+    mask2  = vzipq_u16(mask16, mask16);
+    col2   = vzipq_u16(colors, colors);
+    vst1q_u16(s + 1, vbslq_u16(mask2.val[0],
+        vbslq_u16(odd, sub_lo, col2.val[0]), vld1q_u16(s + 1)));
+    vst1q_u16(s + 9, vbslq_u16(mask2.val[1],
+        vbslq_u16(odd, sub_hi, col2.val[1]), vld1q_u16(s + 9)));
+#endif
+}
+
 #endif /* TILE_HAVE_SSE2 || TILE_HAVE_NEON */
 
 /* SSE2 / NEON helpers for the six color-math variants of
@@ -1481,7 +1700,7 @@ static INLINE void tile_draw_row_nomath_n1x1(uint8_t *db, uint16_t *s,
 /* --- REGMATH ADD / SUB ----------------------------------------------- */
 static INLINE void tile_draw_row_regmath_add_n1x1(
     uint8_t *db, uint16_t *s, const uint8_t *bp, int hflip,
-    uint8_t Z1, uint8_t Z2, const uint16_t *palette,
+    unsigned Z1, unsigned Z2, const uint16_t *palette,
     const uint8_t *subzbuf, const uint16_t *subscreen, uint16_t fixed_colour, uint16_t cap)
 {
     uint8_t  pix_buf[8] __attribute__((aligned(16)));
@@ -1512,7 +1731,7 @@ static INLINE void tile_draw_row_regmath_add_n1x1(
 
 static INLINE void tile_draw_row_regmath_sub_n1x1(
     uint8_t *db, uint16_t *s, const uint8_t *bp, int hflip,
-    uint8_t Z1, uint8_t Z2, const uint16_t *palette,
+    unsigned Z1, unsigned Z2, const uint16_t *palette,
     const uint8_t *subzbuf, const uint16_t *subscreen, uint16_t fixed_colour)
 {
     uint8_t  pix_buf[8] __attribute__((aligned(16)));
@@ -1546,7 +1765,7 @@ static INLINE void tile_draw_row_regmath_sub_n1x1(
  * per-pixel operand is always GFX.FixedColour regardless of SD. */
 static INLINE void tile_draw_row_mathf12_add_n1x1(
     uint8_t *db, uint16_t *s, const uint8_t *bp, int hflip,
-    uint8_t Z1, uint8_t Z2, const uint16_t *palette,
+    unsigned Z1, unsigned Z2, const uint16_t *palette,
     uint16_t fixed_colour, int clip_colors)
 {
     uint8_t  pix_buf[8] __attribute__((aligned(16)));
@@ -1573,7 +1792,7 @@ static INLINE void tile_draw_row_mathf12_add_n1x1(
 
 static INLINE void tile_draw_row_mathf12_sub_n1x1(
     uint8_t *db, uint16_t *s, const uint8_t *bp, int hflip,
-    uint8_t Z1, uint8_t Z2, const uint16_t *palette,
+    unsigned Z1, unsigned Z2, const uint16_t *palette,
     uint16_t fixed_colour, int clip_colors)
 {
     uint8_t  pix_buf[8] __attribute__((aligned(16)));
@@ -1603,7 +1822,7 @@ static INLINE void tile_draw_row_mathf12_sub_n1x1(
  * SD-mask between Op_half(Main, Sub) and Op(Main, Fixed). */
 static INLINE void tile_draw_row_maths12_add_n1x1(
     uint8_t *db, uint16_t *s, const uint8_t *bp, int hflip,
-    uint8_t Z1, uint8_t Z2, const uint16_t *palette,
+    unsigned Z1, unsigned Z2, const uint16_t *palette,
     const uint8_t *subzbuf, const uint16_t *subscreen,
     uint16_t fixed_colour, int clip_colors, uint16_t cap)
 {
@@ -1655,7 +1874,7 @@ static INLINE void tile_draw_row_maths12_add_n1x1(
 
 static INLINE void tile_draw_row_maths12_sub_n1x1(
     uint8_t *db, uint16_t *s, const uint8_t *bp, int hflip,
-    uint8_t Z1, uint8_t Z2, const uint16_t *palette,
+    unsigned Z1, unsigned Z2, const uint16_t *palette,
     const uint8_t *subzbuf, const uint16_t *subscreen,
     uint16_t fixed_colour, int clip_colors)
 {
@@ -1720,6 +1939,12 @@ static void DrawTile16_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_t Start
     {
         int hflip = (Tile & H_FLIP) != 0;
         int bp_step;
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         if (!(Tile & V_FLIP))
         {
             bp = pCache + StartLine;
@@ -1730,10 +1955,10 @@ static void DrawTile16_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_t Start
             bp = pCache + 56 - StartLine;
             bp_step = -8;
         }
-        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
         {
-            tile_draw_row_nomath_n1x1(GFX.DB + Offset, GFX.S + Offset, bp,
-                                      hflip, GFX.Z1, GFX.Z2, GFX.ScreenColors);
+            tile_draw_row_nomath_n1x1(db + Offset, sc + Offset, bp,
+                                      hflip, z1, z2, pal);
         }
         (void) Pix; (void) n;
     }
@@ -1799,6 +2024,12 @@ static void DrawTile16Add_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_t St
     {
         int hflip = (Tile & H_FLIP) != 0;
         int bp_step;
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         if (!(Tile & V_FLIP))
         {
             bp = pCache + StartLine;
@@ -1809,10 +2040,10 @@ static void DrawTile16Add_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_t St
             bp = pCache + 56 - StartLine;
             bp_step = -8;
         }
-        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
         {
-            tile_draw_row_regmath_add_n1x1(GFX.DB + Offset, GFX.S + Offset, bp, hflip,
-                                              GFX.Z1, GFX.Z2, GFX.ScreenColors,
+            tile_draw_row_regmath_add_n1x1(db + Offset, sc + Offset, bp, hflip,
+                                              z1, z2, pal,
                                               GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
                                               GFX.FixedColour, 0x1f);
         }
@@ -1880,6 +2111,12 @@ static void DrawTile16AddBrightness_Normal1x1 (uint32_t Tile, uint32_t Offset, u
     {
         int hflip = (Tile & H_FLIP) != 0;
         int bp_step;
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         if (!(Tile & V_FLIP))
         {
             bp = pCache + StartLine;
@@ -1890,10 +2127,10 @@ static void DrawTile16AddBrightness_Normal1x1 (uint32_t Tile, uint32_t Offset, u
             bp = pCache + 56 - StartLine;
             bp_step = -8;
         }
-        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
         {
-            tile_draw_row_regmath_add_n1x1(GFX.DB + Offset, GFX.S + Offset, bp, hflip,
-                                              GFX.Z1, GFX.Z2, GFX.ScreenColors,
+            tile_draw_row_regmath_add_n1x1(db + Offset, sc + Offset, bp, hflip,
+                                              z1, z2, pal,
                                               GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
                                               GFX.FixedColour, brightness_cap[63]);
         }
@@ -1961,6 +2198,12 @@ static void DrawTile16AddF1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_
     {
         int hflip = (Tile & H_FLIP) != 0;
         int bp_step;
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         if (!(Tile & V_FLIP))
         {
             bp = pCache + StartLine;
@@ -1971,10 +2214,10 @@ static void DrawTile16AddF1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_
             bp = pCache + 56 - StartLine;
             bp_step = -8;
         }
-        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
         {
-            tile_draw_row_mathf12_add_n1x1(GFX.DB + Offset, GFX.S + Offset, bp, hflip,
-                                              GFX.Z1, GFX.Z2, GFX.ScreenColors,
+            tile_draw_row_mathf12_add_n1x1(db + Offset, sc + Offset, bp, hflip,
+                                              z1, z2, pal,
                                               GFX.FixedColour, GFX.ClipColors);
         }
         (void) Pix; (void) n;
@@ -2041,6 +2284,12 @@ static void DrawTile16AddS1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_
     {
         int hflip = (Tile & H_FLIP) != 0;
         int bp_step;
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         if (!(Tile & V_FLIP))
         {
             bp = pCache + StartLine;
@@ -2051,10 +2300,10 @@ static void DrawTile16AddS1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_
             bp = pCache + 56 - StartLine;
             bp_step = -8;
         }
-        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
         {
-            tile_draw_row_maths12_add_n1x1(GFX.DB + Offset, GFX.S + Offset, bp, hflip,
-                                              GFX.Z1, GFX.Z2, GFX.ScreenColors,
+            tile_draw_row_maths12_add_n1x1(db + Offset, sc + Offset, bp, hflip,
+                                              z1, z2, pal,
                                               GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
                                               GFX.FixedColour, GFX.ClipColors, 0x1f);
         }
@@ -2122,6 +2371,12 @@ static void DrawTile16AddS1_2Brightness_Normal1x1 (uint32_t Tile, uint32_t Offse
     {
         int hflip = (Tile & H_FLIP) != 0;
         int bp_step;
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         if (!(Tile & V_FLIP))
         {
             bp = pCache + StartLine;
@@ -2132,10 +2387,10 @@ static void DrawTile16AddS1_2Brightness_Normal1x1 (uint32_t Tile, uint32_t Offse
             bp = pCache + 56 - StartLine;
             bp_step = -8;
         }
-        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
         {
-            tile_draw_row_maths12_add_n1x1(GFX.DB + Offset, GFX.S + Offset, bp, hflip,
-                                              GFX.Z1, GFX.Z2, GFX.ScreenColors,
+            tile_draw_row_maths12_add_n1x1(db + Offset, sc + Offset, bp, hflip,
+                                              z1, z2, pal,
                                               GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
                                               GFX.FixedColour, GFX.ClipColors, brightness_cap[63]);
         }
@@ -2203,6 +2458,12 @@ static void DrawTile16Sub_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_t St
     {
         int hflip = (Tile & H_FLIP) != 0;
         int bp_step;
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         if (!(Tile & V_FLIP))
         {
             bp = pCache + StartLine;
@@ -2213,10 +2474,10 @@ static void DrawTile16Sub_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_t St
             bp = pCache + 56 - StartLine;
             bp_step = -8;
         }
-        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
         {
-            tile_draw_row_regmath_sub_n1x1(GFX.DB + Offset, GFX.S + Offset, bp, hflip,
-                                              GFX.Z1, GFX.Z2, GFX.ScreenColors,
+            tile_draw_row_regmath_sub_n1x1(db + Offset, sc + Offset, bp, hflip,
+                                              z1, z2, pal,
                                               GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
                                               GFX.FixedColour);
         }
@@ -2284,6 +2545,12 @@ static void DrawTile16SubF1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_
     {
         int hflip = (Tile & H_FLIP) != 0;
         int bp_step;
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         if (!(Tile & V_FLIP))
         {
             bp = pCache + StartLine;
@@ -2294,10 +2561,10 @@ static void DrawTile16SubF1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_
             bp = pCache + 56 - StartLine;
             bp_step = -8;
         }
-        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
         {
-            tile_draw_row_mathf12_sub_n1x1(GFX.DB + Offset, GFX.S + Offset, bp, hflip,
-                                              GFX.Z1, GFX.Z2, GFX.ScreenColors,
+            tile_draw_row_mathf12_sub_n1x1(db + Offset, sc + Offset, bp, hflip,
+                                              z1, z2, pal,
                                               GFX.FixedColour, GFX.ClipColors);
         }
         (void) Pix; (void) n;
@@ -2364,6 +2631,12 @@ static void DrawTile16SubS1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_
     {
         int hflip = (Tile & H_FLIP) != 0;
         int bp_step;
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         if (!(Tile & V_FLIP))
         {
             bp = pCache + StartLine;
@@ -2374,10 +2647,10 @@ static void DrawTile16SubS1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_
             bp = pCache + 56 - StartLine;
             bp_step = -8;
         }
-        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
         {
-            tile_draw_row_maths12_sub_n1x1(GFX.DB + Offset, GFX.S + Offset, bp, hflip,
-                                              GFX.Z1, GFX.Z2, GFX.ScreenColors,
+            tile_draw_row_maths12_sub_n1x1(db + Offset, sc + Offset, bp, hflip,
+                                              z1, z2, pal,
                                               GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
                                               GFX.FixedColour, GFX.ClipColors);
         }
@@ -2455,6 +2728,34 @@ static void DrawTile16_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t Start
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
+#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
+    {
+        int hflip = (Tile & H_FLIP) != 0;
+        int bp_step;
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
+        if (!(Tile & V_FLIP))
+        {
+            bp = pCache + StartLine;
+            bp_step = 8;
+        }
+        else
+        {
+            bp = pCache + 56 - StartLine;
+            bp_step = -8;
+        }
+        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
+        {
+            tile_draw_row_nomath_n2x1(db + Offset, sc + Offset, bp,
+                                      hflip, z1, z2, pal);
+        }
+        (void) Pix; (void) n;
+    }
+#else
     if (!(Tile & (V_FLIP | H_FLIP)))
     {
         bp = pCache + (StartLine);
@@ -2501,6 +2802,7 @@ static void DrawTile16_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t Start
             }
         }
     }
+#endif
 }
 
 static void DrawTile16Add_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
@@ -3495,6 +3797,37 @@ static void DrawTile16_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartLine
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
     hires_edge = HIRES_EDGE_RUN();
+#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
+    if (!hires_edge)
+    {
+        int hflip = (Tile & H_FLIP) != 0;
+        int bp_step;
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
+        const uint16_t *sub = GFX.ClipColors ? NULL : GFX.SubScreen;
+        if (!(Tile & V_FLIP))
+        {
+            bp = pCache + StartLine;
+            bp_step = 8;
+        }
+        else
+        {
+            bp = pCache + 56 - StartLine;
+            bp_step = -8;
+        }
+        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
+        {
+            tile_draw_row_nomath_hires(db + Offset, sc + Offset,
+                                       sub ? sub + Offset : NULL,
+                                       bp, hflip, z1, z2, pal);
+        }
+        return;
+    }
+#endif
     if (!(Tile & (V_FLIP | H_FLIP)))
     {
         bp = pCache + (StartLine);
@@ -5690,12 +6023,18 @@ static void DrawClippedTile16Add_Normal1x1 (uint32_t Tile, uint32_t Offset, uint
      * genuinely-partial tiles stay on the scalar fallback below. */
     if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
     {
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
         {
             tile_draw_row_regmath_add_n1x1(
-                GFX.DB + Offset, GFX.S + Offset, bp,
-                0, GFX.Z1, GFX.Z2, GFX.ScreenColors,
+                db + Offset, sc + Offset, bp,
+                0, z1, z2, pal,
                 GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
                 GFX.FixedColour, 0x1f);
         }
@@ -5770,12 +6109,18 @@ static void DrawClippedTile16AddBrightness_Normal1x1 (uint32_t Tile, uint32_t Of
      * genuinely-partial tiles stay on the scalar fallback below. */
     if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
     {
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
         {
             tile_draw_row_regmath_add_n1x1(
-                GFX.DB + Offset, GFX.S + Offset, bp,
-                0, GFX.Z1, GFX.Z2, GFX.ScreenColors,
+                db + Offset, sc + Offset, bp,
+                0, z1, z2, pal,
                 GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
                 GFX.FixedColour, brightness_cap[63]);
         }
@@ -5850,12 +6195,18 @@ static void DrawClippedTile16AddF1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, 
      * genuinely-partial tiles stay on the scalar fallback below. */
     if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
     {
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
         {
             tile_draw_row_mathf12_add_n1x1(
-                GFX.DB + Offset, GFX.S + Offset, bp,
-                0, GFX.Z1, GFX.Z2, GFX.ScreenColors,
+                db + Offset, sc + Offset, bp,
+                0, z1, z2, pal,
                 GFX.FixedColour, GFX.ClipColors);
         }
         return;
@@ -5875,12 +6226,18 @@ static void DrawClippedTile16AddF1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, 
      * clip), which together mean the full 8 pixels are written. */
     if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
     {
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
         {
             tile_draw_row_nomath_n1x1(
-                GFX.DB + Offset, GFX.S + Offset, bp,
-                0, GFX.Z1, GFX.Z2, GFX.ScreenColors);
+                db + Offset, sc + Offset, bp,
+                0, z1, z2, pal);
         }
         return;
     }
@@ -5953,12 +6310,18 @@ static void DrawClippedTile16AddS1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, 
      * genuinely-partial tiles stay on the scalar fallback below. */
     if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
     {
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
         {
             tile_draw_row_maths12_add_n1x1(
-                GFX.DB + Offset, GFX.S + Offset, bp,
-                0, GFX.Z1, GFX.Z2, GFX.ScreenColors,
+                db + Offset, sc + Offset, bp,
+                0, z1, z2, pal,
                 GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
                 GFX.FixedColour, GFX.ClipColors, 0x1f);
         }
@@ -6033,12 +6396,18 @@ static void DrawClippedTile16AddS1_2Brightness_Normal1x1 (uint32_t Tile, uint32_
      * genuinely-partial tiles stay on the scalar fallback below. */
     if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
     {
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
         {
             tile_draw_row_maths12_add_n1x1(
-                GFX.DB + Offset, GFX.S + Offset, bp,
-                0, GFX.Z1, GFX.Z2, GFX.ScreenColors,
+                db + Offset, sc + Offset, bp,
+                0, z1, z2, pal,
                 GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
                 GFX.FixedColour, GFX.ClipColors, brightness_cap[63]);
         }
@@ -6113,12 +6482,18 @@ static void DrawClippedTile16Sub_Normal1x1 (uint32_t Tile, uint32_t Offset, uint
      * genuinely-partial tiles stay on the scalar fallback below. */
     if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
     {
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
         {
             tile_draw_row_regmath_sub_n1x1(
-                GFX.DB + Offset, GFX.S + Offset, bp,
-                0, GFX.Z1, GFX.Z2, GFX.ScreenColors,
+                db + Offset, sc + Offset, bp,
+                0, z1, z2, pal,
                 GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
                 GFX.FixedColour);
         }
@@ -6193,12 +6568,18 @@ static void DrawClippedTile16SubF1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, 
      * genuinely-partial tiles stay on the scalar fallback below. */
     if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
     {
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
         {
             tile_draw_row_mathf12_sub_n1x1(
-                GFX.DB + Offset, GFX.S + Offset, bp,
-                0, GFX.Z1, GFX.Z2, GFX.ScreenColors,
+                db + Offset, sc + Offset, bp,
+                0, z1, z2, pal,
                 GFX.FixedColour, GFX.ClipColors);
         }
         return;
@@ -6272,12 +6653,18 @@ static void DrawClippedTile16SubS1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, 
      * genuinely-partial tiles stay on the scalar fallback below. */
     if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
     {
+        const unsigned  z1  = GFX.Z1;
+        const unsigned  z2  = GFX.Z2;
+        const uint16_t *pal = GFX.ScreenColors;
+        uint8_t        *db  = GFX.DB;
+        uint16_t       *sc  = GFX.S;
+        const uint32_t  ppl = S9xCurRenderRegs->PPL;
         bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += S9xCurRenderRegs->PPL)
+        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
         {
             tile_draw_row_maths12_sub_n1x1(
-                GFX.DB + Offset, GFX.S + Offset, bp,
-                0, GFX.Z1, GFX.Z2, GFX.ScreenColors,
+                db + Offset, sc + Offset, bp,
+                0, z1, z2, pal,
                 GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
                 GFX.FixedColour, GFX.ClipColors);
         }
