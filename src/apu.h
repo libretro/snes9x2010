@@ -253,35 +253,43 @@ typedef void (*dsp_copy_func_t)( unsigned char** io, void* state, size_t );
 #define ENV_DECAY	2
 #define ENV_SUSTAIN	3
 
+/* BRR groups a silent voice can owe before they are decoded */
+#define BRR_OWED_MAX		32
+
 typedef struct
 {
 	/* pointer to voice's DSP registers */
 	uint8_t* regs;
-	/* decoded samples (twice the size to simplify wrap handling) */
-	int buf [BRR_BUF_SIZE_X2];
-	/* place in buffer where next samples will be decoded */
-	int buf_pos;
+	/* current envelope level */
+	int env;
+	/* KON delay/current setup phase */
+	int kon_delay;
+	int env_mode;
+	/* bitmask for voice: 0x01 for voice 0, 0x02 for voice 1, etc. */
+	int vbit;
 	/* relative fractional position in sample (0x1000 = 1.0) */
 	int interp_pos;
 	/* address of current BRR block */
 	int brr_addr;
 	/* current decoding offset in BRR block */
 	int brr_offset;
-	/* bitmask for voice: 0x01 for voice 0, 0x02 for voice 1, etc. */
-	int vbit;
-	/* KON delay/current setup phase */
-	int kon_delay;
-	int env_mode;
-	/* current envelope level */
-	int env;
+	/* place in buffer where next samples will be decoded */
+	int buf_pos;
 	/* used by GAIN mode 7, very obscure quirk */
 	int hidden_env;
+	/* groups read but not decoded, and the first of them since KON */
+	int owed;
+	int owed_kon;
+	/* decoded samples (twice the size to simplify wrap handling) */
+	int buf [BRR_BUF_SIZE_X2];
+	/* the groups: buffer position, header, and the four nybbles */
+	uint32_t owed_brr [BRR_OWED_MAX];
 	uint8_t t_envx_out;
 } dsp_voice_t;
 
 typedef struct
 {
-	int (*echo_hist_pos) [2]; /* &echo_hist [0 to 7] */
+	int16_t (*echo_hist_pos) [2]; /* &echo_hist [0 to 7] */
    dsp_voice_t voices [VOICE_COUNT]; /* ptr alignment */
 
 	uint8_t *rom, *hi_ram;
@@ -293,7 +301,10 @@ typedef struct
 	/* Echo history keeps most recent 8 samples 
            (twice the size to simplify wrap handling) */
 
-	int echo_hist [ECHO_HIST_SIZE_X2] [2];
+	int16_t echo_hist [ECHO_HIST_SIZE_X2] [2];
+
+	/* FIR coefficients from the registers, once for each side */
+	int16_t fir [ECHO_HIST_SIZE] [2];
 
 
 	int every_other_sample; /* toggles every sample */

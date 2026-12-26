@@ -195,6 +195,12 @@
 #include "snapshot.h"
 #include "display.h"
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+
 /* The Wii version sometimes has issues with memcpy fnt when optimized, 
    so we remove optimzations from save/load state fnts using this macro */
 #ifdef GEKKO
@@ -804,13 +810,13 @@ static INLINE int dsp_counter_fired ( int rate )
 
 /* Envelope */
 
-static INLINE void dsp_run_envelope( dsp_voice_t* v )
+static INLINE void dsp_run_envelope( dsp_voice_t* v, int adsr0 )
 {
 	int rate;
 	int env      = v->env;
 	int env_data = v->regs[V_ADSR1];
 
-	if ( dsp_m.t_adsr0 & 0x80 ) /* 99% ADSR */
+	if ( adsr0 & 0x80 ) /* 99% ADSR */
 	{
 		if ( v->env_mode >= ENV_DECAY ) /* 99% */
 		{
@@ -818,11 +824,11 @@ static INLINE void dsp_run_envelope( dsp_voice_t* v )
 			env -= env >> 8;
 			rate = env_data & 0x1F;
 			if ( v->env_mode == ENV_DECAY ) /* 1% */
-				rate = (dsp_m.t_adsr0 >> 3 & 0x0E) + 0x10;
+				rate = (adsr0 >> 3 & 0x0E) + 0x10;
 		}
 		else /* ENV_ATTACK */
 		{
-			rate = (dsp_m.t_adsr0 & 0x0F) * 2 + 1;
+			rate = (adsr0 & 0x0F) * 2 + 1;
 			env += rate < 31 ? 0x20 : 0x400;
 		}
 	}
@@ -875,712 +881,589 @@ static INLINE void dsp_run_envelope( dsp_voice_t* v )
 
 /* BRR Decoding */
 
-static INLINE void dsp_decode_brr( dsp_voice_t* v )
+/* Decodes a group of four samples.  brr is its position in the voice's
+ * buffer, its block's header, and its nybbles in 0xABCD order. */
+static void dsp_decode_brr( dsp_voice_t* v, uint32_t brr )
 {
-	int *end;
+	int *pos  = &v->buf [brr >> 24];
+	int left  = (brr >> 20) & 0x0F;       /* Shift sample based on header */
+	int right = 28;
+	int filter = (brr >> 18) & 3;
+	int p1    = pos [BRR_BUF_SIZE - 1];
+	int p2    = pos [BRR_BUF_SIZE - 2] >> 1;
+	int i;
 
-	/* Arrange the four input nybbles in 0xABCD order for easy decoding */
-	int nybbles = dsp_m.t_brr_byte * 0x100 + dsp_m.ram [(v->brr_addr + v->brr_offset + 1) & 0xFFFF];
-	
-	int header = dsp_m.t_brr_header;
-	int filter = header & 0x0C;
-	int shift  = header >> 4;             /* Shift sample based on header */
-	
-	/* Write to next four samples in circular buffer */
-	int *pos = (int*)&v->buf [v->buf_pos];
-
-	if ( (v->buf_pos += 4) >= BRR_BUF_SIZE )
-		v->buf_pos = 0;
-	
-	/* Decode four samples */
-	for ( end = pos + 4; pos < end; pos++)
+	if ( left >= 0xD ) /* invalid range: only the sign is left */
 	{
-		int s     = (int16_t) nybbles >> 12; /* Extract nybble and sign-extend */
-		int p1    = pos [BRR_BUF_SIZE - 1];
-		int p2    = pos [BRR_BUF_SIZE - 2] >> 1;
-
-		/* Left-shifting a negative value is UB; go through unsigned for
-		 * the same two's-complement bit pattern. */
-		s = (int) ((unsigned) s << shift) >> 1;
-		if (shift >= 0xD) /* handle invalid range */
-			s = (s >> 25) * 0x800; /* same as: s = (s < 0 ? -0x800 : 0) */
-		
-      if (filter)
-      {
-         /* Apply IIR filter (8 is the most commonly used) */
-
-         if ( filter >= 8 )
-         {
-            s += p1;
-            s -= p2;
-            if ( filter == 8 ) /* s += p1 * 0.953125 - p2 * 0.46875 */
-            {
-               s += p2 >> 4;
-               s += (p1 * -3) >> 6;
-            }
-            else /* s += p1 * 0.8984375 - p2 * 0.40625 */
-            {
-               s += (p1 * -13) >> 7;
-               s += (p2 * 3) >> 4;
-            }
-         }
-         else /* s += p1 * 0.46875 */
-         {
-            s += p1 >> 1;
-            s += (-p1) >> 5;
-         }
-      }
-		
-		/* Adjust and write sample */
-		CLAMP16( s );
-		s = (int16_t) (s * 2);
-		pos [BRR_BUF_SIZE] = pos [0] = s; /* second copy simplifies wrap-around */
-
-      nybbles = (int) ((unsigned) nybbles << 4);
+		left  = 12;
+		right = 31;
 	}
+	brr <<= 16;
+
+/* Extracts a nybble, sign-extends and scales it, runs filter on it, and
+ * writes it twice, which simplifies wrap-around.  Left-shifting a negative
+ * value is undefined; going through unsigned gives the same bits. */
+#define DECODE_GROUP( filter ) \
+	for ( i = 0; i < 4; i++ ) \
+	{ \
+		int s = (int) ((uint32_t) ((int32_t) brr >> right) << left) >> 1; \
+		brr <<= 4; \
+		filter; \
+		CLAMP16( s ); \
+		s  = (int16_t) (s * 2); \
+		p2 = p1 >> 1; \
+		p1 = s; \
+		pos [BRR_BUF_SIZE + i] = pos [i] = s; \
+	}
+
+	switch ( filter )
+	{
+		case 0:
+			DECODE_GROUP( (void) 0 )
+			break;
+		case 1: /* s += p1 * 0.46875 */
+			DECODE_GROUP( s += (p1 >> 1) + ((-p1) >> 5) )
+			break;
+		case 2: /* s += p1 * 0.953125 - p2 * 0.46875 */
+			DECODE_GROUP( s += p1 - p2 + (p2 >> 4) + ((p1 * -3) >> 6) )
+			break;
+		default: /* s += p1 * 0.8984375 - p2 * 0.40625 */
+			DECODE_GROUP( s += p1 - p2 + ((p1 * -13) >> 7) + ((p2 * 3) >> 4) )
+			break;
+	}
+#undef DECODE_GROUP
 }
 
-/* Misc */
+#define BRR_FILTER( brr )   ((brr) & 0x0C0000)
 
-static INLINE void dsp_misc_30 (void)
+/* Decodes what a voice owes.  A group with filter 0 needs nothing from
+ * before it, and three in a row fill the buffer, so whatever came before
+ * the last such three is never decoded at all. */
+static void dsp_settle_brr( dsp_voice_t* v )
 {
-	if ( dsp_m.every_other_sample )
-	{
-		dsp_m.kon    = dsp_m.new_kon;
-		dsp_m.t_koff = dsp_m.regs[R_KOFF]; 
-	}
-	
-	if ( --dsp_m.counter < 0 )
-		dsp_m.counter = COUNTER_RANGE - 1;
-	
-	/* Noise */
-	if ( dsp_counter_fired( dsp_m.regs[R_FLG] & 0x1F ) )
-	{
-		int feedback = (dsp_m.noise << 13) ^ (dsp_m.noise << 14);
-		dsp_m.noise = (feedback & 0x4000) ^ (dsp_m.noise >> 1);
-	}
+	int i;
+	const int owed = v->owed;
+
+	for ( i = owed - 3; i >= v->owed_kon; i-- )
+		if ( !BRR_FILTER( v->owed_brr [i] ) )
+			break;
+	if ( i < v->owed_kon )
+		i = 0;
+
+	for ( ; i < owed; i++ )
+		dsp_decode_brr( v, v->owed_brr [i] );
+
+	v->owed     = 0;
+	v->owed_kon = 0;
 }
 
 /* Voices */
 
-#define dsp_voice_V1(v) \
-	dsp_m.t_dir_addr = (dsp_m.t_dir * 0x100 + dsp_m.t_srcn * 4) & 0xffff; \
-	dsp_m.t_srcn = v->regs[V_SRCN]
+/* A sample is 32 clocks, and dsp_run is only ever asked for whole ones,
+ * so no register changes while one is worked out.  The hardware overlaps
+ * its voices, starting on the next before the last is done; without
+ * anything changing in between, that is the same as one voice after the
+ * other, and what a voice hands on stays in registers.
+ *
+ * The order of the reads and writes of RAM is the hardware's.  An echo
+ * buffer can lie over samples, or over the directory. */
 
-#define dsp_voice_V2(v) \
+typedef struct
+{
+	int next_addr;  /* from the directory: loop, or start during KON */
+	int adsr0;
+	int pitch;
+	int header;
+	int brr_byte;
+} dsp_fetch_t;
+
+#define DSP_VOICE_PITCH( v ) \
+	((v)->regs [V_PITCHL] | ((v)->regs [V_PITCHH] & 0x3F) << 8)
+
+/* What a voice reads from RAM before its sample. */
+#define DSP_VOICE_FETCH( f, v, dir_addr ) \
 { \
-	uint8_t *entry = (uint8_t*)&dsp_m.ram [dsp_m.t_dir_addr]; \
-	if ( !v->kon_delay ) \
-		entry += 2; \
-	dsp_m.t_brr_next_addr = GET_LE16(entry); \
-	dsp_m.t_adsr0 = v->regs [V_ADSR0]; \
-	dsp_m.t_pitch = v->regs [V_PITCHL]; \
+	const uint8_t *entry_ = &dsp_m.ram [(dir_addr) & 0xFFFF]; \
+	if ( !(v)->kon_delay ) \
+		entry_ += 2; \
+	(f).next_addr = GET_LE16( entry_ ); \
+	(f).adsr0     = (v)->regs [V_ADSR0]; \
+	(f).brr_byte  = dsp_m.ram [((v)->brr_addr + (v)->brr_offset) & 0xFFFF]; \
+	(f).header    = dsp_m.ram [(v)->brr_addr]; \
 }
 
-#define dsp_voice_V3b(v) \
-	dsp_m.t_brr_byte = dsp_m.ram [(v->brr_addr + v->brr_offset) & 0xffff]; \
-	dsp_m.t_brr_header = dsp_m.ram [v->brr_addr]
-
-static void dsp_voice_V3c( dsp_voice_t* v )
+/* Decodes four more samples if the voice has got that far, and applies
+ * the pitch.  Nobody hears a silent voice, so it only takes note of what
+ * was read and owes the rest: the groups matter again after KON, whose
+ * first filter can reach back to them, and in save states.
+ *
+ * Returns the voice's bit if it went on to another block from the end of
+ * its sample. */
+static INLINE int dsp_voice_advance( dsp_voice_t* v, const dsp_fetch_t *f, int silent )
 {
-	int output;
+	int looped     = 0;
+	int interp_pos = v->interp_pos;
 
-	/* Pitch modulation using previous voice's output */
-	if ( dsp_m.t_pmon & v->vbit )
-		dsp_m.t_pitch += ((dsp_m.t_output >> 5) * dsp_m.t_pitch) >> 10;
-	
-	if ( v->kon_delay )
+	if ( interp_pos >= 0x4000 )
 	{
-		/* Get ready to start BRR decoding on next sample */
-		if ( v->kon_delay == 5 )
-		{
-			v->brr_addr    = dsp_m.t_brr_next_addr;
-			v->brr_offset  = 1;
-			v->buf_pos     = 0;
-			dsp_m.t_brr_header = 0; /* header is ignored on this sample */
-		}
-		
-		/* Envelope is never run during KON */
-		v->env        = 0;
-		v->hidden_env = 0;
-		
-		/* Disable BRR decoding until last three samples */
-		v->interp_pos = 0;
-		if ( --v->kon_delay & 3 )
-			v->interp_pos = 0x4000;
-		
-		/* Pitch is never added during KON */
-		dsp_m.t_pitch = 0;
-	}
-	
-	/* dsp_interpolate is a pure function (reads the const gauss table and
-	 * the voice's decode buffer; writes nothing), and its result is used
-	 * in exactly two ways below:
-	 *   1. overwritten entirely when this voice's noise bit is set, or
-	 *   2. multiplied by v->env in the envelope application.
-	 * So when the noise bit is set, or when env == 0 (slot unused, voice
-	 * released to silence, or inside KON delay -- which zeroes env above),
-	 * the gaussian FIR's four multiplies are computed only to be thrown
-	 * away. Skipping them in those cases is bit-exact by construction:
-	 * with env == 0, (output * 0) >> 11 & ~1 == 0 for ANY output value.
-	 * Across a 16-game corpus, env==0 alone covers 24-100% of calls
-	 * (unused voice slots sit at env 0 permanently), and the env==0
-	 * state is sticky, so the added branch predicts near-perfectly. */
-	if ( dsp_m.t_non & v->vbit )
-		output = (int16_t) (dsp_m.noise * 2);
-	else if ( v->env == 0 )
-		output = 0;
-	else if ( dsp_interp_mode == DSP_INTERP_CUBIC )
-		output = dsp_interpolate_cubic( v );
-	else if ( dsp_interp_mode == DSP_INTERP_SINC )
-		output = dsp_interpolate_sinc( v );
-	else
-		output = dsp_interpolate( v );
+		uint32_t brr = (uint32_t) v->buf_pos << 24 | (uint32_t) f->header << 16 |
+			(uint32_t) f->brr_byte << 8 |
+			dsp_m.ram [(v->brr_addr + v->brr_offset + 1) & 0xFFFF];
 
-	/* Apply envelope */
-	dsp_m.t_output = (output * v->env) >> 11 & ~1;
-	v->t_envx_out = (uint8_t) (v->env >> 4);
-	
-	/* Immediate silence due to end of sample or soft reset */
-	if ( dsp_m.regs[R_FLG] & 0x80 || (dsp_m.t_brr_header & 3) == 1 )
-	{
-		v->env_mode = ENV_RELEASE;
-		v->env      = 0;
-	}
-	
-	if ( dsp_m.every_other_sample )
-	{
-		/* KOFF */
-		if ( dsp_m.t_koff & v->vbit )
-			v->env_mode = ENV_RELEASE;
-		
-		/* KON */
-		if ( dsp_m.kon & v->vbit )
+		if ( (v->buf_pos += 4) >= BRR_BUF_SIZE )
+			v->buf_pos = 0;
+
+		if ( silent )
 		{
-			v->kon_delay = 5;
-			v->env_mode  = ENV_ATTACK;
-		}
-	}
-	
-	/* Run envelope for next sample */
-	if ( !v->kon_delay )
-	{
-		int env = v->env;
-		if ( v->env_mode == ENV_RELEASE ) /* 60% */
-		{
-			if ( (env -= 0x8) < 0 )
-				env = 0;
-			v->env = env;
+			v->owed_brr [v->owed] = brr;
+			if ( ++v->owed == BRR_OWED_MAX )
+				dsp_settle_brr( v );
 		}
 		else
-		{
-			dsp_run_envelope( v );
-		}
-	}
-}
+			dsp_decode_brr( v, brr );
 
-static INLINE void dsp_voice_output( dsp_voice_t const* v, int ch )
-{
-	/* Apply left/right volume */
-	int amp = (dsp_m.t_output * (int8_t) VREG(v->regs,VOLL + ch)) >> 7;
-
-	/* Add to output total */
-	dsp_m.t_main_out [ch] += amp;
-	CLAMP16( dsp_m.t_main_out [ch] );
-	
-	/* Optionally add to echo total */
-	if ( dsp_m.t_eon & v->vbit )
-	{
-		dsp_m.t_echo_out [ch] += amp;
-		CLAMP16( dsp_m.t_echo_out [ch] );
-	}
-}
-
-static INLINE void dsp_voice_V4( dsp_voice_t* v )
-{
-	/* Decode BRR */
-	dsp_m.t_looped = 0;
-	if ( v->interp_pos >= 0x4000 )
-	{
-		dsp_decode_brr( v );
-		
 		if ( (v->brr_offset += 2) >= BRR_BLOCK_SIZE )
 		{
 			/* Start decoding next BRR block */
 			v->brr_addr = (v->brr_addr + BRR_BLOCK_SIZE) & 0xFFFF;
-			if ( dsp_m.t_brr_header & 1 )
+			if ( f->header & 1 )
 			{
-				v->brr_addr = dsp_m.t_brr_next_addr;
-				dsp_m.t_looped = v->vbit;
+				v->brr_addr = f->next_addr;
+				looped      = v->vbit;
 			}
 			v->brr_offset = 1;
 		}
 	}
-	
-	/* Apply pitch */
-	v->interp_pos = (v->interp_pos & 0x3FFF) + dsp_m.t_pitch;
-	
+
 	/* Keep from getting too far ahead (when using pitch modulation) */
-	if ( v->interp_pos > 0x7FFF )
-		v->interp_pos = 0x7FFF;
-	
-	/* Output left */
-	dsp_voice_output( v, 0 );
+	interp_pos    = (interp_pos & 0x3FFF) + f->pitch;
+	v->interp_pos = interp_pos > 0x7FFF ? 0x7FFF : interp_pos;
+	return looped;
 }
 
-#define dsp_voice_V5(v) \
+/* Runs a voice for a sample.  Returns its output, and sets looped to its
+ * bit if it went on to another block from the end of its sample. */
+static INLINE int dsp_voice_run( dsp_voice_t* v, dsp_fetch_t *f, int prev_output, int *looped )
+{
+	int output, silent;
+	int env       = v->env;
+	int kon_delay = v->kon_delay;
+	const int vbit = v->vbit;
+
+	/* Pitch modulation using previous voice's output */
+	if ( dsp_m.t_pmon & vbit )
+		f->pitch += ((prev_output >> 5) * f->pitch) >> 10;
+
+	if ( kon_delay )
+	{
+		/* Get ready to start BRR decoding on next sample */
+		if ( kon_delay == 5 )
+		{
+			v->brr_addr    = f->next_addr;
+			v->brr_offset  = 1;
+			v->buf_pos     = 0;
+			f->header      = 0; /* header is ignored on this sample */
+			v->owed_kon    = v->owed;
+		}
+
+		/* Envelope is never run during KON */
+		env           = 0;
+		v->env        = 0;
+		v->hidden_env = 0;
+
+		/* Disable BRR decoding until last three samples */
+		v->kon_delay  = --kon_delay;
+		v->interp_pos = (kon_delay & 3) ? 0x4000 : 0;
+
+		/* Pitch is never added during KON */
+		f->pitch = 0;
+	}
+
+	/* A silent voice is silent whatever it plays: unused ones, released
+	 * ones and those still in KON.  Any other way of working out the
+	 * sample gives something that is multiplied by zero. */
+	output = 0;
+	silent = !env;
+	if ( !silent )
+	{
+		if ( v->owed )
+			dsp_settle_brr( v );
+
+		if ( dsp_m.t_non & vbit )
+			output = (int16_t) (dsp_m.noise * 2);
+		else if ( dsp_interp_mode == DSP_INTERP_GAUSSIAN )
+			output = dsp_interpolate( v );
+		else if ( dsp_interp_mode == DSP_INTERP_CUBIC )
+			output = dsp_interpolate_cubic( v );
+		else
+			output = dsp_interpolate_sinc( v );
+
+		/* Apply envelope */
+		output = (output * env) >> 11 & ~1;
+	}
+	v->t_envx_out = (uint8_t) (env >> 4);
+
+	/* Immediate silence due to end of sample or soft reset */
+	if ( dsp_m.regs[R_FLG] & 0x80 || (f->header & 3) == 1 )
+	{
+		v->env_mode = ENV_RELEASE;
+		v->env      = 0;
+	}
+
+	if ( dsp_m.every_other_sample )
+	{
+		/* KOFF */
+		if ( dsp_m.t_koff & vbit )
+			v->env_mode = ENV_RELEASE;
+
+		/* KON */
+		if ( dsp_m.kon & vbit )
+		{
+			v->kon_delay = kon_delay = 5;
+			v->env_mode  = ENV_ATTACK;
+		}
+	}
+
+	/* Run envelope for next sample */
+	if ( !kon_delay )
+	{
+		if ( v->env_mode == ENV_RELEASE ) /* 60% */
+		{
+			env    = v->env - 0x8;
+			v->env = env < 0 ? 0 : env;
+		}
+		else
+			dsp_run_envelope( v, f->adsr0 );
+	}
+
+	*looped = dsp_voice_advance( v, f, silent );
+	return output;
+}
+
+/* A voice that has been released and has faded out stays silent until
+ * KON, and only moves on through its sample. */
+#define DSP_VOICE_IDLE( v, kon ) \
+	(!((v)->env | (v)->kon_delay | (v)->env_mode) && !((kon) & (v)->vbit))
+
+/* Applies a voice's volume on one side, and adds it to the output and to
+ * the echo. */
+#define DSP_VOICE_OUTPUT( v, ch, output, main_out, echo_out ) \
 { \
-	int endx_buf; \
-	/* Output right */ \
-	dsp_voice_output( v, 1 ); \
-	/* ENDX, OUTX, and ENVX won't update if you wrote to them 1-2 clocks earlier */ \
-	endx_buf = dsp_m.regs[R_ENDX] | dsp_m.t_looped; \
-	/* Clear bit in ENDX if KON just began */ \
-	if ( v->kon_delay == 5 ) \
-		endx_buf &= ~v->vbit; \
-	dsp_m.endx_buf = (uint8_t) endx_buf; \
+	int amp_ = ((output) * (int8_t) (v)->regs [V_VOLL + (ch)]) >> 7; \
+	main_out += amp_; \
+	CLAMP16( main_out ); \
+	if ( dsp_m.t_eon & (v)->vbit ) \
+	{ \
+		echo_out += amp_; \
+		CLAMP16( echo_out ); \
+	} \
 }
 
 /* Echo */
 
-/* Current echo buffer pointer for left/right channel */
-#define ECHO_PTR( ch )      (&dsp_m.ram [dsp_m.t_echo_ptr + ch * 2])
+/* Reads one side of the echo buffer. */
+static INLINE int dsp_echo_read( int addr, int ch )
+{
+	const uint8_t *ptr = &dsp_m.ram [addr + ch * 2];
+	if ( addr >= 0xffc0 && dsp_m.rom_enabled )
+		ptr = &dsp_m.hi_ram [addr + ch * 2 - 0xffc0];
+	return ((int16_t) GET_LE16( ptr )) >> 1;
+}
 
-#define ECHO_READ(ch) \
+static INLINE void dsp_echo_write( int addr, int ch, int data )
+{
+	uint8_t *ptr = &dsp_m.ram [addr + ch * 2];
+	SET_LE16( ptr, data );
+	if ( addr >= 0xffc0 )
+	{
+		SET_LE16( &dsp_m.hi_ram [addr + ch * 2 - 0xffc0], data );
+		if ( dsp_m.rom_enabled )
+			SET_LE16( ptr, GET_LE16( &dsp_m.rom [addr + ch * 2 - 0xffc0] ) );
+	}
+}
+
+/* The eight taps on both sides.  Each is shifted down by itself, the
+ * oldest seven wrap around and the newest is clamped.  Sixteen bits are
+ * enough all the way: the shifted product only ever counts modulo 2^16.
+ *
+ * The newest pair comes in l and r and is put into the history here, twice,
+ * which simplifies wrap-around.  The vectors take it from the registers: a
+ * load over what was just stored in parts would wait for it. */
+static INLINE void dsp_echo_fir( int16_t (*hist) [2], int l, int r, int *in_l, int *in_r )
+{
+#if defined(__SSE2__)
+	__m128i h0 = _mm_loadu_si128( (const __m128i *) hist [1] );
+	__m128i h1 = _mm_loadu_si128( (const __m128i *) hist [5] );
+	__m128i c0 = _mm_loadu_si128( (const __m128i *) dsp_m.fir [0] );
+	__m128i c1 = _mm_loadu_si128( (const __m128i *) dsp_m.fir [4] );
+	__m128i h7 = _mm_cvtsi32_si128( (int) ((uint32_t) r << 16 | (uint16_t) l) );
+	__m128i c7 = _mm_srli_si128( c1, 12 );
+	__m128i p0 = _mm_or_si128( _mm_srli_epi16( _mm_mullo_epi16( h0, c0 ), 6 ),
+			_mm_slli_epi16( _mm_mulhi_epi16( h0, c0 ), 10 ) );
+	__m128i p1 = _mm_or_si128( _mm_srli_epi16( _mm_mullo_epi16( h1, c1 ), 6 ),
+			_mm_slli_epi16( _mm_mulhi_epi16( h1, c1 ), 10 ) );
+	__m128i p7 = _mm_or_si128( _mm_srli_epi16( _mm_mullo_epi16( h7, c7 ), 6 ),
+			_mm_slli_epi16( _mm_mulhi_epi16( h7, c7 ), 10 ) );
+	__m128i s  = _mm_add_epi16( p0, _mm_slli_si128( p1, 4 ) );
+	int     lr = _mm_cvtsi128_si32( h7 );
+
+	memcpy( hist [0], &lr, sizeof lr );
+	memcpy( hist [ECHO_HIST_SIZE], &lr, sizeof lr );
+
+	s     = _mm_add_epi16( s, _mm_srli_si128( s, 8 ) );
+	s     = _mm_add_epi16( s, _mm_srli_si128( s, 4 ) );
+	s     = _mm_adds_epi16( s, p7 );
+	lr    = _mm_cvtsi128_si32( s );
+	*in_l = (int16_t) lr & ~1;
+	*in_r = (lr >> 16) & ~1;
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+	int16x8_t h0 = vld1q_s16( hist [1] );
+	int16x8_t h1 = vld1q_s16( hist [5] );
+	int16x8_t c0 = vld1q_s16( dsp_m.fir [0] );
+	int16x8_t c1 = vld1q_s16( dsp_m.fir [4] );
+	int16x4_t h7 = vset_lane_s16( (int16_t) r, vdup_n_s16( (int16_t) l ), 1 );
+	int16x4_t c7 = vext_s16( vget_high_s16( c1 ), vget_high_s16( c1 ), 2 );
+	int16x4_t s  = vshrn_n_s32( vmull_s16( vget_low_s16( h0 ), vget_low_s16( c0 ) ), 6 );
+	int16x4_t p6 = vshrn_n_s32( vmull_s16( vget_high_s16( h1 ), vget_high_s16( c1 ) ), 6 );
+	int16x4_t p7 = vshrn_n_s32( vmull_s16( h7, c7 ), 6 );
+
+	s     = vadd_s16( s, vshrn_n_s32( vmull_s16( vget_high_s16( h0 ), vget_high_s16( c0 ) ), 6 ) );
+	s     = vadd_s16( s, vshrn_n_s32( vmull_s16( vget_low_s16( h1 ), vget_low_s16( c1 ) ), 6 ) );
+	s     = vadd_s16( s, vext_s16( s, s, 2 ) );
+	s     = vqadd_s16( vadd_s16( s, p6 ), p7 );
+
+	hist [0] [0] = hist [ECHO_HIST_SIZE] [0] = (int16_t) l;
+	hist [0] [1] = hist [ECHO_HIST_SIZE] [1] = (int16_t) r;
+	*in_l = vget_lane_s16( s, 0 ) & ~1;
+	*in_r = vget_lane_s16( s, 1 ) & ~1;
+#else
+	int ch;
+	hist [0] [0] = hist [ECHO_HIST_SIZE] [0] = (int16_t) l;
+	hist [0] [1] = hist [ECHO_HIST_SIZE] [1] = (int16_t) r;
+	for ( ch = 0; ch < 2; ch++ )
+	{
+		int i;
+		int s = 0;
+		for ( i = 0; i < ECHO_HIST_SIZE - 1; i++ )
+			s += (hist [i + 1] [ch] * dsp_m.fir [i] [ch]) >> 6;
+		s  = (int16_t) s;
+		s += (int16_t) ((hist [8] [ch] * dsp_m.fir [7] [ch]) >> 6);
+		CLAMP16( s );
+		*(ch ? in_r : in_l) = s & ~1;
+	}
+#endif
+}
+
+/* The coefficient a register holds, for both sides. */
+#define DSP_SET_FIR( i ) \
+	(dsp_m.fir [i] [0] = dsp_m.fir [i] [1] = (int8_t) dsp_m.regs [R_FIR + (i) * 0x10])
+
+#define ECHO_OUTPUT( main, in, ch ) \
+	((int16_t) (((main) * (int8_t) dsp_m.regs [R_MVOLL + (ch) * 0x10]) >> 7) + \
+	 (int16_t) (((in)   * (int8_t) dsp_m.regs [R_EVOLL + (ch) * 0x10]) >> 7))
+
+#define ECHO_FEEDBACK( out, in ) \
 { \
-   uint8_t *ptr = &dsp_m.ram [dsp_m.t_echo_ptr + ch * 2]; \
-	if ( dsp_m.t_echo_ptr >= 0xffc0 && dsp_m.rom_enabled ) \
-		ptr = (uint8_t*)&dsp_m.hi_ram [dsp_m.t_echo_ptr + ch * 2 - 0xffc0]; \
-	/* second copy simplifies wrap-around handling */ \
-	dsp_m.echo_hist_pos[0][ch] = dsp_m.echo_hist_pos[8][ch] = ((int16_t)GET_LE16(ptr)) >> 1; \
+	out += (int16_t) (((in) * (int8_t) dsp_m.regs [R_EFB]) >> 7); \
+	CLAMP16( out ); \
+	out &= ~1; \
 }
 
-static INLINE void dsp_echo_22 (void)
+/* Runs the DSP for a number of samples. */
+static void dsp_run( int samples )
 {
-	if ( ++dsp_m.echo_hist_pos >= &dsp_m.echo_hist [ECHO_HIST_SIZE] )
-		dsp_m.echo_hist_pos = dsp_m.echo_hist;
-
-	dsp_m.t_echo_ptr = (dsp_m.t_esa * 0x100 + dsp_m.echo_offset) & 0xFFFF;
-
-	ECHO_READ(0);
-
-	dsp_m.t_echo_in [0] = (int)((((dsp_m.echo_hist_pos [0 + 1]) [0] * (int8_t) dsp_m.regs [R_FIR + 0 * 0x10]) >> 6));
-	dsp_m.t_echo_in [1] = (int)((((dsp_m.echo_hist_pos [0 + 1]) [1] * (int8_t) dsp_m.regs [R_FIR + 0 * 0x10]) >> 6));
-}
-
-#define dsp_echo_23() \
-	dsp_m.t_echo_in [0] += (int)((((dsp_m.echo_hist_pos [1 + 1]) [0] * (int8_t) dsp_m.regs [R_FIR + 1 * 0x10]) >> 6) + (((dsp_m.echo_hist_pos [2 + 1]) [0] * (int8_t) dsp_m.regs [R_FIR + 2 * 0x10]) >> 6)); \
-	dsp_m.t_echo_in [1] += (int)((((dsp_m.echo_hist_pos [1 + 1]) [1] * (int8_t) dsp_m.regs [R_FIR + 1 * 0x10]) >> 6) + (((dsp_m.echo_hist_pos [2 + 1]) [1] * (int8_t) dsp_m.regs [R_FIR + 2 * 0x10]) >> 6)); \
-	ECHO_READ(1)
-
-#define dsp_echo_24() \
-	dsp_m.t_echo_in [0] += (int)(((((dsp_m.echo_hist_pos [3 + 1]) [0] * (int8_t) dsp_m.regs [R_FIR + 3 * 0x10]) >> 6) + (((dsp_m.echo_hist_pos [4 + 1]) [0] * (int8_t) dsp_m.regs [R_FIR + 4 * 0x10]) >> 6) + (((dsp_m.echo_hist_pos [5 + 1]) [0] * (int8_t) dsp_m.regs [R_FIR + 5 * 0x10]) >> 6))); \
-	dsp_m.t_echo_in [1] += (int)(((((dsp_m.echo_hist_pos [3 + 1]) [1] * (int8_t) dsp_m.regs [R_FIR + 3 * 0x10]) >> 6) + (((dsp_m.echo_hist_pos [4 + 1]) [1] * (int8_t) dsp_m.regs [R_FIR + 4 * 0x10]) >> 6) + (((dsp_m.echo_hist_pos [5 + 1]) [1] * (int8_t) dsp_m.regs [R_FIR + 5 * 0x10]) >> 6)))
-
-static INLINE void dsp_echo_25 (void)
-{
-	int l = (int16_t)(dsp_m.t_echo_in [0] + (((dsp_m.echo_hist_pos [6 + 1]) [0] * (int8_t) dsp_m.regs [R_FIR + 6 * 0x10]) >> 6));
-	int r = (int16_t)(dsp_m.t_echo_in [1] + (((dsp_m.echo_hist_pos [6 + 1]) [1] * (int8_t) dsp_m.regs [R_FIR + 6 * 0x10]) >> 6));
-
-	l += (int16_t) (((dsp_m.echo_hist_pos [7 + 1]) [0] * (int8_t) dsp_m.regs [R_FIR + 7 * 0x10]) >> 6);
-	r += (int16_t) (((dsp_m.echo_hist_pos [7 + 1]) [1] * (int8_t) dsp_m.regs [R_FIR + 7 * 0x10]) >> 6);
-
-   CLAMP16(l);
-   CLAMP16(r);
-
-   dsp_m.t_echo_in [0] = l & ~1;
-   dsp_m.t_echo_in [1] = r & ~1;
-}
-
-#define ECHO_OUTPUT(var, ch) \
-{ \
-	var = (int16_t) ((dsp_m.t_main_out [ch] * (int8_t) REG(MVOLL + ch * 0x10)) >> 7) + (int16_t) ((dsp_m.t_echo_in [ch] * (int8_t) REG(EVOLL + ch * 0x10)) >> 7); \
-	CLAMP16( var ); \
-}
-
-static INLINE void dsp_echo_26 (void)
-{
-	int l, r;
-
-	ECHO_OUTPUT(dsp_m.t_main_out[0], 0 );
-
-	l = dsp_m.t_echo_out [0] + (int16_t) ((dsp_m.t_echo_in [0] * (int8_t) dsp_m.regs [R_EFB]) >> 7);
-	r = dsp_m.t_echo_out [1] + (int16_t) ((dsp_m.t_echo_in [1] * (int8_t) dsp_m.regs [R_EFB]) >> 7);
-
-   CLAMP16(l);
-   CLAMP16(r);
-
-	dsp_m.t_echo_out [0] = l & ~1;
-	dsp_m.t_echo_out [1] = r & ~1;
-}
-
-static INLINE void dsp_echo_27 (void)
-{
-	int r;
+	dsp_fetch_t f;
+	int main_l, main_r, echo_l, echo_r;
+	int output, looped, endx;
+	int in_l, in_r, echo_addr;
+	int dir_addr, srcn; /* read two voices ahead, and used one ahead */
 	short *out;
+	dsp_voice_t *const v0 = &dsp_m.voices [0];
 
-	int l = dsp_m.t_main_out [0];
-	ECHO_OUTPUT(r, 1);
-	dsp_m.t_main_out [0] = 0;
-	dsp_m.t_main_out [1] = 0;
+	if ( Settings.HardDisableAudio )
+		return;
 
-	if ( dsp_m.regs [R_FLG] & 0x40 )
+	/* What voice 0 left, a sample ahead of the others */
+	main_l = dsp_m.t_main_out [0];
+	main_r = dsp_m.t_main_out [1];
+	echo_l = dsp_m.t_echo_out [0];
+	echo_r = dsp_m.t_echo_out [1];
+	output = dsp_m.t_output;
+	looped = dsp_m.t_looped;
+	out    = dsp_m.out;
+	dir_addr = dsp_m.t_dir_addr;
+	srcn     = dsp_m.t_srcn;
+
+	do
 	{
-		l = 0;
-		r = 0;
-	}
+		int i;
+		int16_t (*hist) [2];
+		const int dir = dsp_m.t_dir * 0x100;
+		const int flg = dsp_m.regs [R_FLG];
+		const int kon = dsp_m.every_other_sample ? dsp_m.kon : 0;
 
-	/* Clamp to the end of landing_buffer. A pathological long frame (e.g.
-	   Top Gear 3000 periodically emits ~2600 stereo samples in one frame,
-	   ~5x the ~530 nominal) can otherwise run the cursor past out_end,
-	   corrupting adjacent globals and eventually crashing. Dropping the
-	   overflow samples is inaudible and DRC absorbs the per-frame count. */
-	out = dsp_m.out;
-	if (out + 2 <= dsp_m.out_end)
-	{
-		out [0] = l;
-		out [1] = r;
-		out += 2;
-		dsp_m.out = out;
-	}
+		/* The rest of voice 0 */
+		DSP_VOICE_OUTPUT( v0, 1, output, main_r, echo_r );
+		endx = dsp_m.regs [R_ENDX] | looped;
+		if ( v0->kon_delay == 5 ) /* KON just began */
+			endx &= ~1;
+		v0->regs [V_OUTX] = (uint8_t) (output >> 8);
+		v0->regs [V_ENVX] = v0->t_envx_out;
+
+		for ( i = 1; i < VOICE_COUNT; i++ )
+		{
+			dsp_voice_t *const v = &dsp_m.voices [i];
+
+			const int dir_addr_ = dir_addr;
+
+			dir_addr = dir + srcn * 4;
+			srcn     = dsp_m.regs [((i + 2) & 7) * 0x10 + V_SRCN];
+
+			if ( DSP_VOICE_IDLE( v, kon ) )
+			{
+				dsp_fetch_t g; /* by itself, it stays in registers */
+				uint8_t *const regs = v->regs;
+
+				g.pitch = DSP_VOICE_PITCH( v );
+				if ( dsp_m.t_pmon & v->vbit )
+					g.pitch += ((output >> 5) * g.pitch) >> 10;
+				if ( v->interp_pos >= 0x4000 )
+					DSP_VOICE_FETCH( g, v, dir_addr_ );
+				endx |= dsp_voice_advance( v, &g, 1 );
+				output         = 0;
+				v->t_envx_out  = 0;
+				regs [V_OUTX]  = 0;
+				regs [V_ENVX]  = 0;
+				continue;
+			}
+
+			f.pitch = DSP_VOICE_PITCH( v );
+			DSP_VOICE_FETCH( f, v, dir_addr_ );
+			output = dsp_voice_run( v, &f, output, &looped );
+			if ( output )
+			{
+				DSP_VOICE_OUTPUT( v, 0, output, main_l, echo_l );
+				DSP_VOICE_OUTPUT( v, 1, output, main_r, echo_r );
+			}
+
+			endx |= looped;
+			if ( v->kon_delay == 5 )
+				endx &= ~v->vbit;
+			v->regs [V_OUTX] = (uint8_t) (output >> 8);
+			v->regs [V_ENVX] = v->t_envx_out;
+		}
+		dsp_m.regs [R_ENDX] = (uint8_t) endx;
+
+		DSP_VOICE_FETCH( f, v0, dir_addr );
+		f.pitch = DSP_VOICE_PITCH( v0 );
+		srcn = dsp_m.regs [0x10 + V_SRCN];
+
+		/* Echo */
+		hist = dsp_m.echo_hist_pos + 1;
+		if ( hist >= &dsp_m.echo_hist [ECHO_HIST_SIZE] )
+			hist = dsp_m.echo_hist;
+		dsp_m.echo_hist_pos = hist;
+
+		echo_addr = (dsp_m.t_esa * 0x100 + dsp_m.echo_offset) & 0xFFFF;
+		dsp_echo_fir( hist, dsp_echo_read( echo_addr, 0 ), dsp_echo_read( echo_addr, 1 ),
+				&in_l, &in_r );
+
+		main_l = ECHO_OUTPUT( main_l, in_l, 0 );
+		main_r = ECHO_OUTPUT( main_r, in_r, 1 );
+		CLAMP16( main_l );
+		CLAMP16( main_r );
+		if ( flg & 0x40 )
+			main_l = main_r = 0;
+
+		/* A frame can hold more than the buffer does: Top Gear 3000 has
+		 * some of about five times the usual length.  What does not fit
+		 * is dropped. */
+		if ( out + 2 <= dsp_m.out_end )
+		{
+			out [0] = (short) main_l;
+			out [1] = (short) main_r;
+			out += 2;
+		}
+		main_l = 0;
+		main_r = 0;
+
+		ECHO_FEEDBACK( echo_l, in_l );
+		ECHO_FEEDBACK( echo_r, in_r );
+
+		dsp_m.t_pmon = dsp_m.regs [R_PMON] & 0xFE; /* voice 0 doesn't support PMON */
+		dsp_m.t_non  = dsp_m.regs [R_NON];
+		dsp_m.t_eon  = dsp_m.regs [R_EON];
+		dsp_m.t_dir  = dsp_m.regs [R_DIR];
+		dsp_m.t_esa  = dsp_m.regs [R_ESA];
+
+		if ( !dsp_m.echo_offset )
+			dsp_m.echo_length = (dsp_m.regs [R_EDL] & 0x0F) * 0x800;
+		dsp_m.echo_offset += 4;
+		if ( dsp_m.echo_offset >= dsp_m.echo_length )
+			dsp_m.echo_offset = 0;
+
+		if ( !(flg & 0x20) )
+		{
+			dsp_echo_write( echo_addr, 0, echo_l );
+			dsp_echo_write( echo_addr, 1, echo_r );
+		}
+		echo_l = 0;
+		echo_r = 0;
+
+		/* KON and KOFF are read every other sample */
+		if ( (dsp_m.every_other_sample ^= 1) != 0 )
+		{
+			dsp_m.new_kon &= ~dsp_m.kon; /* clears KON 63 clocks after it was last read */
+			dsp_m.kon      = dsp_m.new_kon;
+			dsp_m.t_koff   = dsp_m.regs [R_KOFF];
+		}
+
+		if ( --dsp_m.counter < 0 )
+			dsp_m.counter = COUNTER_RANGE - 1;
+
+		/* Noise */
+		if ( dsp_counter_fired( flg & 0x1F ) )
+		{
+			int feedback = (dsp_m.noise << 13) ^ (dsp_m.noise << 14);
+			dsp_m.noise = (feedback & 0x4000) ^ (dsp_m.noise >> 1);
+		}
+
+		/* Voice 0 of the next sample, up to its left side */
+		output = dsp_voice_run( v0, &f, 0, &looped );
+		DSP_VOICE_OUTPUT( v0, 0, output, main_l, echo_l );
+		dir_addr = dsp_m.t_dir * 0x100 + srcn * 4;
+		srcn     = dsp_m.regs [0x20 + V_SRCN];
+	} while ( --samples );
+
+	/* What the next run goes on from */
+	dsp_m.out            = out;
+	dsp_m.t_dir_addr     = dir_addr & 0xFFFF;
+	dsp_m.t_srcn         = srcn;
+	dsp_m.t_output       = output;
+	dsp_m.t_looped       = looped;
+	dsp_m.t_main_out [0] = main_l;
+	dsp_m.t_main_out [1] = main_r;
+	dsp_m.t_echo_out [0] = echo_l;
+	dsp_m.t_echo_out [1] = echo_r;
+
+	/* The rest is there for save states */
+	dsp_m.t_echo_in [0]   = in_l;
+	dsp_m.t_echo_in [1]   = in_r;
+	dsp_m.t_echo_ptr      = echo_addr;
+	dsp_m.t_echo_enabled  = dsp_m.regs [R_FLG];
+	dsp_m.t_brr_next_addr = f.next_addr;
+	dsp_m.t_adsr0         = f.adsr0;
+	dsp_m.t_brr_header    = f.header;
+	dsp_m.t_brr_byte      = f.brr_byte;
+	dsp_m.t_pitch         = f.pitch;
+	dsp_m.endx_buf        = dsp_m.regs [R_ENDX];
+	dsp_m.envx_buf        = dsp_m.voices [VOICE_COUNT - 1].t_envx_out;
+	dsp_m.outx_buf        = dsp_m.voices [VOICE_COUNT - 1].regs [V_OUTX];
 }
-
-#define ECHO_28() dsp_m.t_echo_enabled = dsp_m.regs [R_FLG];
-
-#define ECHO_WRITE(ch) \
-	if ( !(dsp_m.t_echo_enabled & 0x20) ) \
-	{ \
-		SET_LE16( ECHO_PTR( ch ), dsp_m.t_echo_out [ch] ); \
-		if ( dsp_m.t_echo_ptr >= 0xffc0 ) \
-		{ \
-			SET_LE16( &dsp_m.hi_ram [dsp_m.t_echo_ptr + ch * 2 - 0xffc0], dsp_m.t_echo_out [ch] ); \
-			if ( dsp_m.rom_enabled ) \
-				SET_LE16( ECHO_PTR( ch ), GET_LE16( &dsp_m.rom [dsp_m.t_echo_ptr + ch * 2 - 0xffc0] ) ); \
-		} \
-	} \
-	dsp_m.t_echo_out [ch] = 0;
-
-static INLINE void dsp_echo_29 (void)
-{
-	dsp_m.t_esa = dsp_m.regs [R_ESA];
-
-	if ( !dsp_m.echo_offset )
-		dsp_m.echo_length = (dsp_m.regs [R_EDL] & 0x0F) * 0x800;
-
-	dsp_m.echo_offset += 4;
-	if ( dsp_m.echo_offset >= dsp_m.echo_length )
-		dsp_m.echo_offset = 0;
-
-
-	ECHO_WRITE(0);
-
-	dsp_m.t_echo_enabled = dsp_m.regs [R_FLG];
-}
-
-/* Timing */
-
-/* Execute clock for a particular voice */
-
-/* The most common sequence of clocks uses composite operations
-for efficiency. For example, the following are equivalent to the
-individual steps on the right:
-
-V(V7_V4_V1,2) -> V(V7,2) V(V4,3) V(V1,5)
-V(V8_V5_V2,2) -> V(V8,2) V(V5,3) V(V2,4)
-V(V9_V6_V3,2) -> V(V9,2) V(V6,3) V(V3,4) */
-
-/* Voice      0      1      2      3      4      5      6      7 */
-
-/* Runs DSP for specified number of clocks (~1024000 per second). Every 32 clocks
-   a pair of samples is be generated. */
-
-/* dsp_run uses intentional case fallthroughs to advance the SPC-DSP through
-   its 32-cycle phase schedule one tick at a time. Silence the warning
-   locally rather than annotating each of the 32 sites. */
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
-#endif
-
-static void dsp_run( int clocks_remain )
-{
-   dsp_voice_t *v0, *v1, *v2;
-   int phase;
-   if (Settings.HardDisableAudio)
-      return;
-   phase = dsp_m.phase;
-   dsp_m.phase = (phase + clocks_remain) & 31;
-
-   /* The 32-phase fallthrough ladder below originally had an
-      `if (!--clocks_remain) break;` between each pair of cases, plus a
-      bare `--clocks_remain` after case 31. That structure handled the
-      general case where clocks_remain could be any positive value and
-      phase any value in [0, 31]: the dispatcher would jump in mid-cycle
-      and break out as soon as the budget ran out.
-
-      In practice the only caller (the RUN_DSP macro at line ~1492)
-      always passes clock_count = (count & ~31) + 32 - a multiple of 32 -
-      and dsp_m.phase only gets updated by this function as
-      (0 + multiple_of_32) & 31 == 0, so phase is always 0 on entry.
-      Empirically verified across 1.3M+ calls in synthetic-ROM testing:
-      zero violations of the invariant phase==0, clocks_remain%32==0.
-
-      Given the invariant, the 31 inner `if (!--clocks_remain) break;`
-      checks are dead - they never fire - and the per-phase decrements
-      are pure overhead. They've been replaced with one batch decrement
-      after case 31: `clocks_remain -= 32 - phase` (equals 32 in the
-      common path) and `phase = 0` so subsequent iterations dispatch to
-      case 0.
-
-      Edge case: a savestate loaded from a hypothetical corrupt source
-      where dsp_m.phase != 0 enters the slow path naturally - the switch
-      still dispatches at the saved phase. Behavior in this case differs
-      slightly from the original (which would stick at the saved phase
-      indefinitely, never wrapping to 0 - itself non-physical for a
-      sample-accurate DSP); the new code finishes the partial cycle from
-      `phase` to 31 and then runs full 0..31 cycles for the remainder.
-      Audio output is bit-identical to the original in the always-taken
-      common path, verified by hashing 533K samples across NTSC and PAL
-      ROMs. */
-   for (; clocks_remain > 0;)
-   {
-      switch ( phase )
-      {
-         case 0:
-         v0 = (dsp_voice_t*)&dsp_m.voices[0];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         dsp_voice_V5(v0);
-         dsp_voice_V2(v1);
-         case 1:
-         v0 = (dsp_voice_t*)&dsp_m.voices[0];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         dsp_m.outx_buf = (uint8_t) (dsp_m.t_output >> 8);
-         dsp_m.t_pitch += (v1->regs [V_PITCHH] & 0x3F) << 8;
-         dsp_voice_V3b(v1);
-         dsp_voice_V3c(v1);
-         case 2:
-         v0 = (dsp_voice_t*)&dsp_m.voices[0];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 3);
-	 dsp_m.regs[R_ENDX] = dsp_m.endx_buf;
-	 dsp_m.envx_buf = v0->t_envx_out;
-         dsp_voice_V1(v2);
-         dsp_voice_V4(v1);
-         case 3:
-         v0 = (dsp_voice_t*)&dsp_m.voices[0];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 2);
-         v0->regs [V_OUTX] = dsp_m.outx_buf;
-         dsp_voice_V5(v1);
-         dsp_voice_V2(v2);
-         case 4:
-         v0 = (dsp_voice_t*)&dsp_m.voices[0];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 2);
-         v0->regs [V_ENVX] = dsp_m.envx_buf;
-         dsp_m.outx_buf = (uint8_t) (dsp_m.t_output >> 8);
-         dsp_m.t_pitch += (v2->regs [V_PITCHH] & 0x3F) << 8;
-         dsp_voice_V3b(v2);
-         dsp_voice_V3c(v2);
-         case 5:
-         v0 = (dsp_voice_t*)&dsp_m.voices[1];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 3);
-	 dsp_m.regs[R_ENDX] = dsp_m.endx_buf;
-	 dsp_m.envx_buf = v0->t_envx_out;
-         dsp_voice_V1(v2);
-         dsp_voice_V4(v1);
-         case 6:
-         v0 = (dsp_voice_t*)&dsp_m.voices[1];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 2);
-         v0->regs [V_OUTX] = dsp_m.outx_buf;
-         dsp_voice_V5(v1);
-         dsp_voice_V2(v2);
-         case 7:
-         v0 = (dsp_voice_t*)&dsp_m.voices[1];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 2);
-         v0->regs [V_ENVX] = dsp_m.envx_buf;
-         dsp_m.outx_buf = (uint8_t) (dsp_m.t_output >> 8);
-         dsp_m.t_pitch += (v2->regs [V_PITCHH] & 0x3F) << 8;
-         dsp_voice_V3b(v2);
-         dsp_voice_V3c(v2);
-         case 8:
-         v0 = (dsp_voice_t*)&dsp_m.voices[2];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 3);
-	 dsp_m.regs[R_ENDX] = dsp_m.endx_buf;
-	 dsp_m.envx_buf = v0->t_envx_out;
-         dsp_voice_V1(v2);
-         dsp_voice_V4(v1);
-         case 9:
-         v0 = (dsp_voice_t*)&dsp_m.voices[2];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 2);
-         v0->regs [V_OUTX] = dsp_m.outx_buf;
-         dsp_voice_V5(v1);
-         dsp_voice_V2(v2);
-         case 10:
-         v0 = (dsp_voice_t*)&dsp_m.voices[2];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 2);
-         v0->regs [V_ENVX] = dsp_m.envx_buf;
-         dsp_m.outx_buf = (uint8_t) (dsp_m.t_output >> 8);
-         dsp_m.t_pitch += (v2->regs [V_PITCHH] & 0x3F) << 8;
-         dsp_voice_V3b(v2);
-         dsp_voice_V3c(v2);
-         case 11:
-         v0 = (dsp_voice_t*)&dsp_m.voices[3];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 3);
-	 dsp_m.regs[R_ENDX] = dsp_m.endx_buf;
-	 dsp_m.envx_buf = v0->t_envx_out;
-         dsp_voice_V1(v2);
-         dsp_voice_V4(v1);
-         case 12:
-         v0 = (dsp_voice_t*)&dsp_m.voices[3];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 2);
-         v0->regs [V_OUTX] = dsp_m.outx_buf;
-         dsp_voice_V5(v1);
-         dsp_voice_V2(v2);
-         case 13:
-         v0 = (dsp_voice_t*)&dsp_m.voices[3];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 2);
-         v0->regs [V_ENVX] = dsp_m.envx_buf;
-         dsp_m.outx_buf = (uint8_t) (dsp_m.t_output >> 8);
-         dsp_m.t_pitch += (v2->regs [V_PITCHH] & 0x3F) << 8;
-         dsp_voice_V3b(v2);
-         dsp_voice_V3c(v2);
-         case 14:
-         v0 = (dsp_voice_t*)&dsp_m.voices[4];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 3);
-	 dsp_m.regs[R_ENDX] = dsp_m.endx_buf;
-	 dsp_m.envx_buf = v0->t_envx_out;
-         dsp_voice_V1(v2);
-         dsp_voice_V4(v1);
-         case 15:
-         v0 = (dsp_voice_t*)&dsp_m.voices[4];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 2);
-         v0->regs [V_OUTX] = dsp_m.outx_buf;
-         dsp_voice_V5(v1);
-         dsp_voice_V2(v2);
-         case 16:
-         v0 = (dsp_voice_t*)&dsp_m.voices[4];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 2);
-         v0->regs [V_ENVX] = dsp_m.envx_buf;
-         dsp_m.outx_buf = (uint8_t) (dsp_m.t_output >> 8);
-         dsp_m.t_pitch += (v2->regs [V_PITCHH] & 0x3F) << 8;
-         dsp_voice_V3b(v2);
-         dsp_voice_V3c(v2);
-         case 17:
-         v0 = (dsp_voice_t*)&dsp_m.voices[0];
-         v1 = (dsp_voice_t*)(v0 + 5);
-         v2 = (dsp_voice_t*)(v0 + 6);
-         dsp_voice_V1(v0);
-	 dsp_m.regs[R_ENDX] = dsp_m.endx_buf;
-	 dsp_m.envx_buf = v1->t_envx_out;
-         dsp_voice_V4(v2);
-         case 18:
-         v0 = (dsp_voice_t*)&dsp_m.voices[5];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 2);
-         v0->regs [V_OUTX] = dsp_m.outx_buf;
-         dsp_voice_V5(v1);
-         dsp_voice_V2(v2);
-         case 19:
-         v0 = (dsp_voice_t*)&dsp_m.voices[5];
-         v1 = (dsp_voice_t*)(v0 + 1);
-         v2 = (dsp_voice_t*)(v0 + 2);
-         v0->regs [V_ENVX] = dsp_m.envx_buf;
-         dsp_m.outx_buf = (uint8_t) (dsp_m.t_output >> 8);
-         dsp_m.t_pitch += (v2->regs [V_PITCHH] & 0x3F) << 8;
-         dsp_voice_V3b(v2);
-         dsp_voice_V3c(v2);
-         case 20:
-         v0 = (dsp_voice_t*)&dsp_m.voices[1];
-         v1 = (dsp_voice_t*)(v0 + 5);
-         v2 = (dsp_voice_t*)(v0 + 6);
-         dsp_voice_V1(v0);
-	 dsp_m.regs[R_ENDX] = dsp_m.endx_buf;
-	 dsp_m.envx_buf = v1->t_envx_out;
-         dsp_voice_V4(v2);
-         case 21:
-         v2 = (dsp_voice_t*)&dsp_m.voices[0];
-         v0 = (dsp_voice_t*)(v2 + 6);
-         v1 = (dsp_voice_t*)(v2 + 7);
-         v0->regs [V_OUTX] = dsp_m.outx_buf;
-         dsp_voice_V5(v1);
-         dsp_voice_V2(v2);
-         case 22:
-         v0 = (dsp_voice_t*)&dsp_m.voices[0];
-         v1 = (dsp_voice_t*)(v0 + 6);
-         v2 = (dsp_voice_t*)(v0 + 7);
-         dsp_m.t_pitch += (v0->regs [V_PITCHH] & 0x3F) << 8;
-         v1->regs [V_ENVX] = dsp_m.envx_buf;
-         dsp_m.outx_buf = (uint8_t) (dsp_m.t_output >> 8);
-         dsp_echo_22();
-         case 23:
-         v0 = (dsp_voice_t*)&dsp_m.voices[7];
-	 dsp_m.regs[R_ENDX] = dsp_m.endx_buf;
-	 dsp_m.envx_buf = v0->t_envx_out;
-         dsp_echo_23();
-         case 24:
-         v0 = (dsp_voice_t*)&dsp_m.voices[7];
-         v0->regs [V_OUTX] = dsp_m.outx_buf;
-         dsp_echo_24();
-         case 25:
-         v0 = (dsp_voice_t*)&dsp_m.voices[0];
-         v1 = (dsp_voice_t*)(v0 + 7);
-         dsp_voice_V3b(v0);
-         v1->regs [V_ENVX] = dsp_m.envx_buf;
-         dsp_echo_25();
-         case 26:
-         dsp_echo_26();
-         case 27:
-         dsp_m.t_pmon = dsp_m.regs[R_PMON] & 0xFE;
-         dsp_echo_27();
-         case 28:
-	 dsp_m.t_non = dsp_m.regs[R_NON];
-	 dsp_m.t_eon = dsp_m.regs[R_EON];
-	 dsp_m.t_dir = dsp_m.regs[R_DIR];
-         ECHO_28();
-         case 29:
-	 /* voice 0 doesn't support PMON */
-	 if ( (dsp_m.every_other_sample ^= 1) != 0 )
-		 dsp_m.new_kon &= ~dsp_m.kon; /* clears KON 63 clocks after it was last read */
-         dsp_echo_29();
-         case 30:
-         v0 = (dsp_voice_t*)&dsp_m.voices[0];
-         dsp_misc_30();
-         dsp_voice_V3c(v0);
-         ECHO_WRITE(1);
-         case 31:
-         v0 = (dsp_voice_t*)&dsp_m.voices[0];
-         v1 = (dsp_voice_t*)(v0 + 2);
-         dsp_voice_V4(v0);
-         dsp_voice_V1(v1);
-
-         /* Batch decrement for the phases just run (32-phase in the
-            common path with phase==0). See header comment. */
-         clocks_remain -= 32 - phase;
-         phase = 0;
-      }
-   }
-}
-
-#if defined(__GNUC__) || defined(__clang__)
-#pragma GCC diagnostic pop
-#endif
 
 /* Sets destination for output samples. The caller is responsible for
    passing a real buffer; with the bsnes-style audio path this is always
-   landing_buffer. A pathological long frame can exceed this; dsp_echo_27
+   landing_buffer. A pathological long frame can exceed this; dsp_run
    clamps the write cursor at out_end so an overrun drops samples instead
    of corrupting adjacent memory. */
 
@@ -1624,6 +1507,8 @@ static void dsp_reset (void)
 
 	/* Resets DSP and uses supplied values to initialize registers */
    memcpy(dsp_m.regs,initial_regs,REGISTER_COUNT);
+	for ( i = 0; i < ECHO_HIST_SIZE; i++ )
+		DSP_SET_FIR( i );
 	
 	/* Internal state */
 	for ( i = VOICE_COUNT; --i >= 0; )
@@ -1705,6 +1590,8 @@ static void NO_OPTIMIZE dsp_copy_state( unsigned char** io, dsp_copy_func_t copy
 	
 	/* DSP registers */
 	spc_copier_copy(&copier, dsp_m.regs, REGISTER_COUNT );
+	for ( i = 0; i < ECHO_HIST_SIZE; i++ )
+		DSP_SET_FIR( i );
 	
 	/* Internal state */
 	
@@ -1714,6 +1601,8 @@ static void NO_OPTIMIZE dsp_copy_state( unsigned char** io, dsp_copy_func_t copy
 		dsp_voice_t *v = (dsp_voice_t*)&dsp_m.voices [i];
 		
 		/* BRR buffer */
+		if ( v->owed )
+			dsp_settle_brr( v );
 		for ( j = 0; j < BRR_BUF_SIZE; j++ )
 		{
 			int s;
@@ -1902,10 +1791,9 @@ void spc_enable_rom( int enable )
 	int count = (time) - (offset) - m.dsp_time; \
 	if ( count >= 0 ) \
 	{ \
-		int clock_count; \
-		clock_count = (count & ~(CLOCKS_PER_SAMPLE - 1)) + CLOCKS_PER_SAMPLE; \
-		m.dsp_time += clock_count; \
-		dsp_run( clock_count ); \
+		count = count / CLOCKS_PER_SAMPLE + 1; \
+		m.dsp_time += count * CLOCKS_PER_SAMPLE; \
+		dsp_run( count ); \
 	}
 
 static INLINE void spc_dsp_write( const uint8_t data )
@@ -1933,6 +1821,10 @@ static INLINE void spc_dsp_write( const uint8_t data )
 				dsp_m.endx_buf = 0;
 				dsp_m.regs [R_ENDX] = 0;
 			}
+			break;
+
+		case R_FIR:
+			DSP_SET_FIR( addr >> 4 );
 			break;
 	}
 	/* dprintf( "SPC wrote to DSP register > $7F\n" ); */

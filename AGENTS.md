@@ -108,6 +108,16 @@ check bounds before the access rather than after it.
   renderer. Wider is not faster by itself: a 1x1 row is eight pixels, and
   drawing two at a time under AVX2 loses to SSE4.1 one at a time.
 
+## Sound
+
+- **`dsp_run` works on whole samples.** Nothing outside it runs in between,
+  so what a voice passes on is kept in locals and only written back at the
+  end, where save states look for it. The order of its RAM reads and
+  writes is the hardware's and has to stay: echo can lie over samples.
+- **A silent voice owes its samples.** It notes the BRR bytes it passes and
+  `dsp_settle_brr` decodes what is still of use when it is heard again.
+  Anything new that reads a voice's buffer has to settle it first.
+
 ## Tests
 
 - `tools/framehash.c` - a headless host that prints digests of the
@@ -129,6 +139,10 @@ check bounds before the access rather than after it.
   random tiles. Run it on a CPU that has them all; it says which it could
   not run. `-DTILE_SIMD_MAX=0` to `4` builds a core that stops at a
   lower tier, for `framehash`.
+- `tools/dsp_run_test.c` - the S-DSP on random registers, samples and echo
+  buffers, in every interpolation mode, against the digests of the same
+  DSP run clock by clock. Games use a small part of what it can do; run
+  this after any change to the DSP, and once with SIMD off.
 - `sh tools/no-libm-check.sh` - no source of the core calls a libm
   function. The core is linked without libm; such a call links where the
   compiler expands it inline and leaves an undefined symbol where it
