@@ -157,8 +157,11 @@ check bounds before the access rather than after it.
   DSP run clock by clock. Games use a small part of what it can do; run
   this after any change to the DSP, and once with SIMD off.
 - `tools/state_test.c` - save states that are cut short or damaged are
-  refused and leave the game as it was. Run it against an
-  AddressSanitizer build of the core too.
+  refused and leave the game as it was, and a run-ahead loop shows what
+  plain running shows. Run it against an AddressSanitizer build of the
+  core too.
+- `tools/frame_test.c` - every `retro_run` shows one frame, writes all of it,
+  and nothing past the end of the buffer the frontend lent.
 - `sh tools/no-libm-check.sh` - no source of the core calls a libm
   function. The core is linked without libm; such a call links where the
   compiler expands it inline and leaves an undefined symbol where it

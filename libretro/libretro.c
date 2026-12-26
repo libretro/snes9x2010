@@ -1798,7 +1798,7 @@ void S9xLibretroSwFbAbort(void)
 /* Release the redirect after S9xMainLoop completes successfully (no
    abort). Restores GFX.* without copying back, since S9xDeinitUpdate
    already called video_cb on fb.data. */
-static void sw_fb_release_after_frame(void)
+static void sw_fb_release(void)
 {
 	if (!sw_fb_active)
 		return;
@@ -1894,7 +1894,6 @@ void retro_run(void)
 	report_buttons();
 
 	S9xMainLoop();
-	sw_fb_release_after_frame();
 
 	audio_upload_samples();
 }
@@ -2572,6 +2571,7 @@ void S9xDeinitUpdate(int width, int height)
 			   present it. video_cb gets exactly the (data, width,
 			   height, pitch) values returned by the env call. No copy. */
 			video_cb(sw_fb_data, sw_fb_width, sw_fb_height, sw_fb_pitch);
+			sw_fb_release();
 		}
 		else
 		{

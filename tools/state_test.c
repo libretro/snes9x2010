@@ -1,4 +1,6 @@
-/* state_test.c - damaged save states are refused and change nothing.
+/* state_test.c - save states: damaged ones, and run-ahead.
+ *
+ * Damaged states are refused and change nothing.
  *
  * Runs a ROM in a core, takes a state, and hands it back cut short at many
  * lengths and with its block headers damaged.  Each has to be refused, and
@@ -6,6 +8,13 @@
  * are exactly as long as the core is told, so an AddressSanitizer build of
  * the core and of this shows any read past the end.  Then the whole state
  * has to load, and save as it was.
+ *
+ * Then the same frames twice from one state: once plainly, and once the way
+ * run-ahead does it, saving after every frame, running on, and loading.
+ * It runs up to five frames on: a tile the next frame writes again anyway
+ * would not show that it was left stale.  The core keeps what it can over
+ * such a load, decoded tiles above all, and both have to show and play the
+ * same.
  *
  *   cc -O2 -Ilibretro/libretro-common/include -o state_test \
  *      tools/state_test.c -ldl
@@ -37,8 +46,24 @@ static size_t (*p_retro_serialize_size) (void);
 static bool (*p_retro_serialize) (void *, size_t);
 static bool (*p_retro_unserialize) (const void *, size_t);
 
+static int      context = RETRO_SAVESTATE_CONTEXT_NORMAL;
+static int      listening;
+static uint32_t heard;
+
+static void digest(const void *data, size_t n)
+{
+	const unsigned char *p = (const unsigned char *) data;
+	while (n--)
+		heard = (heard ^ *p++) * 16777619u;
+}
+
 static bool environment(unsigned cmd, void *data)
 {
+	if (cmd == RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT)
+	{
+		*(int *) data = context;
+		return true;
+	}
 	if (cmd == RETRO_ENVIRONMENT_SET_PIXEL_FORMAT)
 		return true;
 	if (cmd == RETRO_ENVIRONMENT_GET_VARIABLE)
@@ -46,11 +71,27 @@ static bool environment(unsigned cmd, void *data)
 	return false;
 }
 
-static void video(const void *d, unsigned w, unsigned h, size_t p) { (void) d; (void) w; (void) h; (void) p; }
+static void video(const void *d, unsigned w, unsigned h, size_t p)
+{
+	unsigned y;
+	if (listening && d)
+		for (y = 0; y < h; y++)
+			digest((const char *) d + y * p, w * 2);
+}
 static void sample(int16_t l, int16_t r) { (void) l; (void) r; }
-static size_t batch(const int16_t *d, size_t n) { (void) d; return n; }
+static size_t batch(const int16_t *d, size_t n)
+{
+	if (listening)
+		digest(d, n * 4);
+	return n;
+}
 static void poll(void) { }
-static int16_t input(unsigned p, unsigned d, unsigned i, unsigned id) { (void) p; (void) d; (void) i; (void) id; return 0; }
+static int frame;
+static int16_t input(unsigned p, unsigned d, unsigned i, unsigned id)
+{
+	(void) d; (void) i;
+	return !p && id == RETRO_DEVICE_ID_JOYPAD_START && frame % 90 < 8;
+}
 
 static unsigned char *before, *after;
 static size_t size;
@@ -86,7 +127,8 @@ int main(int argc, char **argv)
 	FILE *f;
 	long len;
 	size_t pos;
-	int i, blocks = 0, cuts = 0;
+	int i, pass, blocks = 0, cuts = 0;
+	uint32_t shown[2];
 
 	if (argc < 3)
 	{
@@ -204,6 +246,40 @@ int main(int argc, char **argv)
 	}
 
 	printf("%d blocks, %d cuts: ok\n", blocks, cuts);
+
+	for (pass = 0; pass < 2; pass++)
+	{
+		frame   = 0;
+		context = RETRO_SAVESTATE_CONTEXT_NORMAL;
+		p_retro_unserialize(before, size);
+		p_retro_run(); /* a state has no picture; begin with a new one */
+		context = RETRO_SAVESTATE_CONTEXT_RUNAHEAD_SAME_INSTANCE;
+		heard   = 2166136261u;
+		for (i = 0; i < 1200; i++)
+		{
+			int ahead;
+			frame     = i;
+			listening = 1;
+			p_retro_run();
+			listening = 0;
+			if (pass)
+			{
+				if (!p_retro_serialize(after, size))
+					return 1;
+				for (ahead = i % 5; ahead >= 0; ahead--, frame++)
+					p_retro_run();
+				if (!p_retro_unserialize(after, size))
+					return 1;
+			}
+		}
+		shown[pass] = heard;
+	}
+	if (shown[0] != shown[1])
+	{
+		printf("run-ahead shows something else than running does\n");
+		return 1;
+	}
+	printf("run-ahead: ok\n");
 	p_retro_unload_game();
 	p_retro_deinit();
 	free(before);

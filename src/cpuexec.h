@@ -228,6 +228,7 @@ void S9xDeinitUpdate (int width, int height);
    to no-ops. Definitions live in libretro/libretro.c. */
 void S9xLibretroSwFbAcquire (int width, int height);
 void S9xLibretroSwFbAbort (void);
+void S9xResumeScreenRefresh (void);
 
 #define S9X_CLEAR_IRQ(source) \
 	CPU.IRQActive &= ~source; \

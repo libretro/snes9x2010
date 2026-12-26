@@ -201,6 +201,8 @@ static uint32_t idle_loop_target_pc;
 static uint8_t idle_loop_elimination_enable;
 
 static uint8_t finishedFrame = false;
+/* Set when a frame has started in a run that has already shown one. */
+static uint8_t AcquireLate = FALSE;
 
 /* What an opcode may do inside a loop that is collapsed.  1: it reads
  * memory or works on registers, and writes nothing - loads, compares,
@@ -486,6 +488,14 @@ void S9xUpdateMemorySpeeds (void)
 
 void S9xMainLoop (void)
 {
+	if (AcquireLate)
+	{
+		AcquireLate = FALSE;
+		if (IPPU.RenderThisFrame && IPPU.PreviousLine == 0
+				&& CPU.V_Counter >= FIRST_VISIBLE_LINE && CPU.V_Counter < PPU.ScreenHeight + FIRST_VISIBLE_LINE)
+			S9xLibretroSwFbAcquire(IPPU.RenderedScreenWidth, IPPU.RenderedScreenHeight);
+	}
+
 	do
 	{
 		do
@@ -715,7 +725,10 @@ static void S9xEndScreenRefresh (void)
 
 	if (!(GFX.DoInterlace && GFX.InterlaceFrame == 0))
 	{
-		S9xDeinitUpdate(IPPU.RenderedScreenWidth, IPPU.RenderedScreenHeight);
+		/* A run shows one frame.  A DMA of more than a frame's length
+		   can end two in one instruction. */
+		if (!finishedFrame)
+			S9xDeinitUpdate(IPPU.RenderedScreenWidth, IPPU.RenderedScreenHeight);
 		finishedFrame = true;
 	}
 	PPU.GunVLatch = 1000; /* i.e., never latch */
@@ -732,7 +745,138 @@ static void S9xEndScreenRefresh (void)
 	S9xApplyCheats();
 }
 
-static void RenderLine (uint8_t C)
+/* Starts a frame at its first line. */
+static void S9xStartScreenRefresh (void)
+{
+	GFX.InterlaceFrame = !GFX.InterlaceFrame;
+
+	if (!GFX.DoInterlace || !GFX.InterlaceFrame)
+	{
+		/* S9x Start Screen Refresh */
+		uint8_t cond_1, cond_2, cond_q;
+
+		GFX.DoInterlace -= (GFX.DoInterlace == TRUE);
+
+		IPPU.Interlace    = Memory.FillRAM[0x2133] & 1;
+		IPPU.InterlaceOBJ = Memory.FillRAM[0x2133] & 2;
+		IPPU.PseudoHires = Memory.FillRAM[0x2133] & 8;
+
+		/* cond_1: this frame should render at 2x or wider.
+		   Triggered by Mode 5/6 / PseudoHires as on hardware,
+		   plus the Mode7Hires option which forces a wider
+		   buffer when the frame starts in Mode 7 so the
+		   M7Hires/M7HR4X renderers have room to write into.
+
+		   cond_q: this frame should render at 4x. Only set
+		   for Mode 7 with the 4x hires setting. */
+		cond_1 = (Settings.SupportHiRes && (PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.PseudoHires
+				|| (Settings.Mode7Hires && PPU.BGMode == 7)));
+		cond_q = (Settings.SupportHiRes && PPU.BGMode == 7 && Settings.Mode7Hires == 4);
+		cond_2 = (Settings.SupportHiRes && IPPU.Interlace);
+
+		GFX.RealPPL = GFX.Pitch >> 1;
+		/* Width factor: 4 for Mode 7 + 4x hires, 2 for any
+		   other hires path, 1 for native. */
+		{
+			int width_factor = cond_q ? 4 : (cond_1 ? 2 : 1);
+			IPPU.RenderedScreenWidth = SNES_WIDTH * width_factor;
+		}
+		IPPU.RenderedScreenHeight = PPU.ScreenHeight << cond_2;
+		IPPU.DoubleWidthPixels = cond_1;
+		IPPU.QuadWidthPixels = cond_q;
+		IPPU.DoubleHeightPixels = cond_2;
+
+		GFX.PPL = GFX.RealPPL << cond_2;
+		GFX.DoInterlace += cond_2;
+
+		/* M7 vertical-2x post-pass: arm if the user opted
+		 * in and the frame begins in BG mode 7 with hires
+		 * enabled. M7VertStartY = 0 means the entire
+		 * 0..PPU.ScreenHeight range gets bilinear-Y
+		 * interpolation at end-of-frame. Frames that
+		 * switch to mode 7 mid-frame are armed by the
+		 * mode-switch hook in ppu.c. */
+		IPPU.M7VertStartY = -1;
+		if (cond_1
+		 && PPU.BGMode == 7
+		 && Settings.Mode7HiresVertical)
+			IPPU.M7VertStartY = 0;
+
+		/* Backend hook: try to redirect GFX.Screen at the
+		   frontend's swapchain buffer for zero-copy
+		   presentation. May silently rewrite GFX.Screen,
+		   GFX.Pitch, GFX.RealPPL and GFX.PPL. No-op when
+		   redirect is not possible (NTSC filter on,
+		   frontend doesn't support sw_fb, etc.).
+
+		   One instruction can end a frame and start the
+		   next, if it starts a DMA long enough.  The
+		   buffer for the next is the next run's to ask
+		   for, and S9xMainLoop does. */
+		if (finishedFrame)
+			AcquireLate = TRUE;
+		else
+			S9xLibretroSwFbAcquire(IPPU.RenderedScreenWidth,
+					IPPU.RenderedScreenHeight);
+	}
+
+	PPU.MosaicStart = 0;
+	PPU.RecomputeClipWindows = TRUE;
+	IPPU.PreviousLine = IPPU.CurrentLine = 0;
+#if defined(HAVE_THREADS)
+	S9xRenderFrameBegin();
+#endif
+
+	/* Clear only the byte range the renderer actually touches.
+
+	   Every render path in ppu.c / tile.c iterates
+	   `for (Y = StartY; Y <= EndY; Y++) Offset = Y * GFX.PPL`,
+	   with EndY clamped to PPU.ScreenHeight - 1, so the
+	   number of scanlines the renderer writes to the
+	   Z-buffers is IPPU.RenderedScreenHeight (which equals
+	   PPU.ScreenHeight in non-interlaced modes and twice
+	   that with interlace, because the interlaced renderer
+	   writes twice as many scanlines into the same buffer).
+	   Each scanline is RealPPL bytes (the buffer's true row
+	   stride, before the interlace PPL doubling).
+
+	   For non-interlaced 224-line NTSC content this is
+	   ~229 KB instead of GFX.ScreenSize's ~489 KB - a ~53%
+	   reduction. Doubled because we clear two buffers (Z
+	   and SubZ), so ~520 KB / frame avoided. At 60 fps
+	   that's ~31 MB/sec less zero-writing on weak hardware.
+	   Interlaced and ticks=4 hires modes hit the buffer's
+	   full extent, so the savings shrink to a few percent
+	   in those cases - the optimization just gracefully
+	   degrades to the full clear.
+
+	   high_water tracks the running max over the session
+	   so a transition from a wider footprint (interlace,
+	   bigger sw_fb pitch) to a narrower one still clears
+	   any stale Z values at byte positions that were
+	   written by the wider footprint. Never decreases;
+	   in pathological cases this means we keep clearing
+	   the high-water size after a one-time hires frame,
+	   which matches the behavior before this change. */
+	{
+		static size_t high_water = 0;
+		size_t footprint = (size_t)IPPU.RenderedScreenHeight * GFX.RealPPL;
+		if (footprint > high_water)
+			high_water = footprint;
+		if (high_water > GFX.ScreenSize)
+			high_water = GFX.ScreenSize;
+		S9xRenderClearDepth(high_water);
+	}
+}
+
+/* Belongs in the event handler, which runs it for every line.  It has a
+ * second caller, for states, and GCC would keep it apart for that: 2% of a
+ * whole game with the render thread on. */
+#if defined(__GNUC__)
+static INLINE __attribute__((always_inline)) void RenderLine (uint8_t C)
+#else
+static INLINE void RenderLine (uint8_t C)
+#endif
 {
 	if (IPPU.RenderThisFrame)
 	{
@@ -775,6 +919,33 @@ static void RenderLine (uint8_t C)
 			SetupOBJ();
 		PPU.RangeTimeOver |= GFX.OBJLines[C].RTOFlags;
 	}
+}
+
+/* Takes up the picture of a state that was saved in the middle of a frame,
+ * which happens when the last instruction of a run was a DMA that went on
+ * into it.  What the lines before had for registers is not in the state; the
+ * ones it does have are as close as it gets, and are the same unless HDMA
+ * changed them. */
+void S9xResumeScreenRefresh (void)
+{
+	uint8_t	mosaic_start = PPU.MosaicStart;
+	int	lines = CPU.V_Counter - FIRST_VISIBLE_LINE;
+	int	i;
+
+	if (lines < 0 || lines >= PPU.ScreenHeight)
+		return;
+
+	/* The current line as well if its time to be drawn has passed. */
+	if (CPU.NextEvent > Timings.RenderPos)
+		lines++;
+
+	finishedFrame = true; /* no buffer outside of a run */
+	S9xStartScreenRefresh();
+	finishedFrame = false;
+	PPU.MosaicStart = mosaic_start;
+
+	for (i = 0; i < lines; i++)
+		RenderLine((uint8_t) i);
 }
 
 static INLINE void S9xReschedule (void)
@@ -1397,119 +1568,7 @@ void S9xDoHEventProcessing (void)
 			if (CPU.V_Counter == FIRST_VISIBLE_LINE)
 			{
 				if (IPPU.RenderThisFrame)
-				{
-					GFX.InterlaceFrame = !GFX.InterlaceFrame;
-
-					if (!GFX.DoInterlace || !GFX.InterlaceFrame)
-					{
-						/* S9x Start Screen Refresh */
-						uint8_t cond_1, cond_2, cond_q;
-
-						GFX.DoInterlace -= (GFX.DoInterlace == TRUE);
-
-						IPPU.Interlace    = Memory.FillRAM[0x2133] & 1;
-						IPPU.InterlaceOBJ = Memory.FillRAM[0x2133] & 2;
-						IPPU.PseudoHires = Memory.FillRAM[0x2133] & 8;
-
-						/* cond_1: this frame should render at 2x or wider.
-						   Triggered by Mode 5/6 / PseudoHires as on hardware,
-						   plus the Mode7Hires option which forces a wider
-						   buffer when the frame starts in Mode 7 so the
-						   M7Hires/M7HR4X renderers have room to write into.
-
-						   cond_q: this frame should render at 4x. Only set
-						   for Mode 7 with the 4x hires setting. */
-						cond_1 = (Settings.SupportHiRes && (PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.PseudoHires
-								|| (Settings.Mode7Hires && PPU.BGMode == 7)));
-						cond_q = (Settings.SupportHiRes && PPU.BGMode == 7 && Settings.Mode7Hires == 4);
-						cond_2 = (Settings.SupportHiRes && IPPU.Interlace);
-
-						GFX.RealPPL = GFX.Pitch >> 1;
-						/* Width factor: 4 for Mode 7 + 4x hires, 2 for any
-						   other hires path, 1 for native. */
-						{
-							int width_factor = cond_q ? 4 : (cond_1 ? 2 : 1);
-							IPPU.RenderedScreenWidth = SNES_WIDTH * width_factor;
-						}
-						IPPU.RenderedScreenHeight = PPU.ScreenHeight << cond_2;
-						IPPU.DoubleWidthPixels = cond_1;
-						IPPU.QuadWidthPixels = cond_q;
-						IPPU.DoubleHeightPixels = cond_2;
-
-						GFX.PPL = GFX.RealPPL << cond_2;
-						GFX.DoInterlace += cond_2;
-
-						/* M7 vertical-2x post-pass: arm if the user opted
-						 * in and the frame begins in BG mode 7 with hires
-						 * enabled. M7VertStartY = 0 means the entire
-						 * 0..PPU.ScreenHeight range gets bilinear-Y
-						 * interpolation at end-of-frame. Frames that
-						 * switch to mode 7 mid-frame are armed by the
-						 * mode-switch hook in ppu.c. */
-						IPPU.M7VertStartY = -1;
-						if (cond_1
-						 && PPU.BGMode == 7
-						 && Settings.Mode7HiresVertical)
-							IPPU.M7VertStartY = 0;
-
-						/* Backend hook: try to redirect GFX.Screen at the
-						   frontend's swapchain buffer for zero-copy
-						   presentation. May silently rewrite GFX.Screen,
-						   GFX.Pitch, GFX.RealPPL and GFX.PPL. No-op when
-						   redirect is not possible (NTSC filter on,
-						   frontend doesn't support sw_fb, etc.). */
-						S9xLibretroSwFbAcquire(IPPU.RenderedScreenWidth,
-								IPPU.RenderedScreenHeight);
-					}
-
-					PPU.MosaicStart = 0;
-					PPU.RecomputeClipWindows = TRUE;
-					IPPU.PreviousLine = IPPU.CurrentLine = 0;
-#if defined(HAVE_THREADS)
-					S9xRenderFrameBegin();
-#endif
-
-					/* Clear only the byte range the renderer actually touches.
-
-					   Every render path in ppu.c / tile.c iterates
-					   `for (Y = StartY; Y <= EndY; Y++) Offset = Y * GFX.PPL`,
-					   with EndY clamped to PPU.ScreenHeight - 1, so the
-					   number of scanlines the renderer writes to the
-					   Z-buffers is IPPU.RenderedScreenHeight (which equals
-					   PPU.ScreenHeight in non-interlaced modes and twice
-					   that with interlace, because the interlaced renderer
-					   writes twice as many scanlines into the same buffer).
-					   Each scanline is RealPPL bytes (the buffer's true row
-					   stride, before the interlace PPL doubling).
-
-					   For non-interlaced 224-line NTSC content this is
-					   ~229 KB instead of GFX.ScreenSize's ~489 KB - a ~53%
-					   reduction. Doubled because we clear two buffers (Z
-					   and SubZ), so ~520 KB / frame avoided. At 60 fps
-					   that's ~31 MB/sec less zero-writing on weak hardware.
-					   Interlaced and ticks=4 hires modes hit the buffer's
-					   full extent, so the savings shrink to a few percent
-					   in those cases - the optimization just gracefully
-					   degrades to the full clear.
-
-					   high_water tracks the running max over the session
-					   so a transition from a wider footprint (interlace,
-					   bigger sw_fb pitch) to a narrower one still clears
-					   any stale Z values at byte positions that were
-					   written by the wider footprint. Never decreases;
-					   in pathological cases this means we keep clearing
-					   the high-water size after a one-time hires frame,
-					   which matches the behavior before this change. */
-					{
-						static size_t high_water = 0;
-						size_t footprint = (size_t)IPPU.RenderedScreenHeight * GFX.RealPPL;
-						if (footprint > high_water)
-							high_water = footprint;
-						if (high_water > GFX.ScreenSize)
-							high_water = GFX.ScreenSize;
-						S9xRenderClearDepth(high_water);
-					}
-				}
+					S9xStartScreenRefresh();
 			}
 
 			CPU.NextEvent = -1;

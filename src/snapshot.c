@@ -1807,6 +1807,8 @@ uint8_t S9xUnfreezeGame (void)
 	if (b[B_BSX].data)
 		S9xBSXPostLoadState();
 
+	S9xResumeScreenRefresh();
+
 	return (TRUE);
 }
 
