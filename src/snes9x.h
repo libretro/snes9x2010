@@ -344,7 +344,13 @@ struct SCPUState
  * directly mapped memory.  A read of a status register that only reports
  * the time is a plain read as long as the answer cannot change: Limit is
  * the earliest point on the clock at which one read in the last trip
- * could. */
+ * could.
+ *
+ * A trip that read nothing but memory takes as long after the next event
+ * as before it.  Trip is kept until something other than the CPU writes to
+ * memory, which HDMA can through $2180 or in reverse; those set it to 0.
+ * One that read a status register is good for the rest of its scanline,
+ * and one that read $4212 for as long as that gives the same answer. */
 struct SIdleLoop
 {
 	uint32_t	Effects;
@@ -354,6 +360,10 @@ struct SIdleLoop
 	uint32_t	LastPC;
 	int32_t	HeadCycles;
 	int32_t	Limit;
+	int32_t	Trip;		/* cycles, or 0 if it is not known */
+	int32_t	TripLine;	/* the scanline it is good for, or -1 for any */
+	uint32_t	Reads;		/* of status registers */
+	uint32_t	HeadReads;
 	uint32_t	WorkPC;
 	int32_t	WorkLines;
 	uint32_t	Flags;
@@ -366,9 +376,12 @@ struct SIdleLoop
 	uint8_t	HeadEvent;
 	uint8_t	Armed;
 	uint8_t	Misses;
+	uint8_t	Answer;		/* H-blank in $4212 as last read, or S9X_IDLE_NO_ANSWER */
+	uint8_t	TripAnswer;	/* and in the trip that was measured */
 };
 
 #define S9X_IDLE_NO_LIMIT	0x7fffffff
+#define S9X_IDLE_NO_ANSWER	2
 #define S9X_IDLE_NO_PC		0x80000000
 #define S9X_IDLE_WORK_LINES	262
 #define S9X_IDLE_REACH		24	/* longest loop, in bytes */

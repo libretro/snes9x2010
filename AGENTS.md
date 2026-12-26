@@ -65,6 +65,10 @@ the frames and samples must come out exactly as if it had not.
 - **A register read is only treated as a plain read** when a second read
   finds the same state, and then with the point on the clock where its
   answer can change recorded in `IdleLoop.Limit`, as `$4212` does.
+- **A trip that has been measured is kept past an event**
+  (`IdleLoop.Trip`) while nothing but the CPU has written to memory. HDMA
+  through `$2180` or in reverse, and cheats, set it to 0. Anything new
+  that writes memory while the CPU waits has to do the same.
 - **Nothing for this goes in an opcode, a bus access or an event.** The
   detector asks once a scanline and runs on the main loop's
   `CPU.Flags` path. A few cycles in every event is 1% of a frame.
@@ -143,6 +147,10 @@ check bounds before the access rather than after it.
 - `tools/gen_framehash_rom.c` with `--blank-header` after the file name -
   the same ROM with no cartridge header. It has to load and give the same
   digests.
+- `tools/gen_framehash_rom.c` with `--hdma-wait` after the file name - waits
+  on a byte that HDMA changes and on H-blank, with the dot each one ended
+  on as the backdrop. Run it after any change to the idle loops: the other
+  ROMs do not notice a trip that is kept too long.
 - `tools/sprite_limit_test.c` - a full line draws its 32 sprites and
   stops. Build it at `-O2`: what it guards against is a loop the
   optimiser may take the limit out of.

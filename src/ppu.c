@@ -3835,6 +3835,7 @@ static void S9xSetSuperFX (uint8_t byte, uint16_t address)
 
 #define REGISTER_2180(Byte) do { \
 	Memory.RAM[PPU.WRAM++] = Byte; \
+	IdleLoop.Trip = 0; \
 	PPU.WRAM &= 0x1ffff; \
 } while (0)
 

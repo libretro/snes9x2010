@@ -16,6 +16,14 @@
  * the NMI handler sets, on HVBJOY and with WAI, which is what the CPU
  * core's idle loop collapsing has to count exactly.
  *
+ * With --hdma-wait after the file name it writes another program instead,
+ * which waits for a byte in WRAM that HDMA changes every third line, then
+ * for H-blank in HVBJOY, and shows the dot at which each wait ended as the
+ * backdrop colour.  A wait that is cut short or drawn out by one trip
+ * round its loop gives another colour.  It has to give the same digests
+ * from a core that collapses no loops, which one is with the line that
+ * sets IDLE_PROBE_FLAG in S9xIdleLoopLook taken out.
+ *
  * 128 KB because memmap.c rejects anything reporting less than 2^7 KB.
  *
  *   cc -O2 -o gen_framehash_rom tools/gen_framehash_rom.c
@@ -74,6 +82,74 @@ static void patch(unsigned at, unsigned target)
    rom[at + 1] = (unsigned char)((target - (at + 2)) & 0xFF);
 }
 
+static void bit(int addr)   /* BIT abs */
+{
+   e(0x2C); w(addr);
+}
+
+/* Latches the H counter and makes the colour of its low byte. */
+static void show_dot(void)
+{
+   e(0xAD); w(0x2137);               /* LDA $2137  latch           */
+   e(0xAD); w(0x213F);               /* LDA $213F  low byte first  */
+   e(0xAD); w(0x213C);               /* LDA $213C                  */
+   e(0x9C); w(0x2121);               /* STZ $2121                  */
+   sta(0x2122);
+   e(0x29); e(0x7F);                 /* AND #$7F                   */
+   sta(0x2122);
+}
+
+/* The --hdma-wait program.  Returns the NMI handler, which it does not
+ * use. */
+static unsigned hdma_wait(void)
+{
+   unsigned L, top, i;
+
+   e(0x78); e(0x18); e(0xFB);        /* SEI ; CLC ; XCE            */
+   e(0xE2); e(0x30);                 /* SEP #$30   8-bit A,X,Y     */
+   e(0x9C); w(0x4200);               /* no NMI                     */
+   lda_sta(0x0F, 0x2100);
+   e(0x9C); w(0x212C);               /* backdrop only              */
+   e(0x9C); w(0x212D);
+   e(0x9C); w(0x2131);
+   e(0x9C); w(0x2182);               /* WRAM port at $7E:00xx      */
+   e(0x9C); w(0x2183);
+   for (i = 0; i < 2; i++)
+   {
+      e(0x9C); w(0x4300 + i * 0x10);               /* one register  */
+      lda_sta(i ? 0x80 : 0x81, 0x4301 + i * 0x10); /* $2181, $2180  */
+      lda_sta(0x00, 0x4302 + i * 0x10);            /* its table     */
+      lda_sta(i ? 0xF4 : 0xF0, 0x4303 + i * 0x10);
+      e(0x9C); w(0x4304 + i * 0x10);
+   }
+   lda_sta(0x03, 0x420C);
+
+   top = n;
+   L = n;
+   e(0xA5); e(0x10);                 /* LDA $10                    */
+   e(0xC5); e(0x11);                 /* CMP $11                    */
+   e(0xF0); e((int)((L - (n + 1)) & 0xFF)); /* BEQ L               */
+   e(0x85); e(0x11);                 /* STA $11                    */
+   show_dot();
+   L = n;
+   bit(0x4212);
+   e(0x50); e((int)((L - (n + 1)) & 0xFF)); /* BVC L               */
+   show_dot();
+   bra(top);
+
+   for (i = 0; i < 74; i++)
+   {
+      rom[0x7000 + i * 2]     = 3;
+      rom[0x7000 + i * 2 + 1] = 0x10;
+      rom[0x7400 + i * 2]     = 3;
+      rom[0x7400 + i * 2 + 1] = (unsigned char)(i * 37 + 1);
+   }
+
+   L = n;
+   e(0x40);                          /* RTI                        */
+   return L;
+}
+
 int main(int argc, char **argv)
 {
    const char *out = (argc > 1) ? argv[1] : "framehash_test.sfc";
@@ -87,6 +163,13 @@ int main(int argc, char **argv)
    FILE       *f;
 
    memset(rom, 0, sizeof(rom));
+
+   if (argc > 2 && !strcmp(argv[2], "--hdma-wait"))
+   {
+      M   = 0;
+      nmi = hdma_wait();
+      goto header;
+   }
 
    /* --- init --------------------------------------------------- */
    e(0x78);                          /* SEI                        */
@@ -328,6 +411,7 @@ int main(int argc, char **argv)
       *t = 0;
    }
 
+header:
    memcpy(rom + 0x7FC0, title, 21);
    rom[0x7FD5] = 0x20;   /* LoROM, slow ROM                           */
    rom[0x7FD6] = 0x00;   /* ROM only, no coprocessor                  */

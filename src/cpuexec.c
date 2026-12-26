@@ -268,6 +268,16 @@ static INLINE bool S9xIdleLoopSameState (void)
 		&& IdleLoop.WaitingForInterrupt == CPU.WaitingForInterrupt;
 }
 
+/* A trip starts here, in the state that is on record. */
+static INLINE void S9xIdleLoopHead (void)
+{
+	IdleLoop.HeadEffects = IdleLoop.Effects;
+	IdleLoop.HeadReads   = IdleLoop.Reads;
+	IdleLoop.HeadEvent   = CPU.WhichEvent;
+	IdleLoop.HeadCycles  = CPU.Cycles;
+	IdleLoop.Limit       = S9X_IDLE_NO_LIMIT;
+}
+
 static void S9xIdleLoopRecord (void)
 {
 	IdleLoop.Regs        = Registers;
@@ -280,10 +290,26 @@ static void S9xIdleLoopRecord (void)
 	IdleLoop.IRQPending  = CPU.IRQPending;
 	IdleLoop.IRQActive   = CPU.IRQActive;
 	IdleLoop.WaitingForInterrupt = CPU.WaitingForInterrupt;
-	IdleLoop.HeadEffects = IdleLoop.Effects;
-	IdleLoop.HeadEvent   = CPU.WhichEvent;
-	IdleLoop.HeadCycles  = CPU.Cycles;
-	IdleLoop.Limit       = S9X_IDLE_NO_LIMIT;
+	IdleLoop.Trip        = 0;
+	IdleLoop.Answer      = S9X_IDLE_NO_ANSWER;
+	S9xIdleLoopHead();
+}
+
+/* The H-blank bit of $4212 now, and in change the next time it is another. */
+static INLINE uint8_t S9xIdleLoopHBlank (int32_t *change)
+{
+	*change = S9X_IDLE_NO_LIMIT;
+	if (CPU.Cycles < Timings.HBlankEnd)
+	{
+		*change = Timings.HBlankEnd;
+		return 1;
+	}
+	if (CPU.Cycles < Timings.HBlankStart)
+	{
+		*change = Timings.HBlankStart;
+		return 0;
+	}
+	return 1;
 }
 
 /* A read that leaves directly mapped memory, while a trip is being
@@ -294,18 +320,18 @@ void S9xIdleLoopRead (const uint8_t *GetAddress, uint32_t Address)
 {
 	if ((intptr_t) GetAddress == MAP_CPU && (Address & 0xffff) == 0x4212)
 	{
-		int32_t change = S9X_IDLE_NO_LIMIT;
+		int32_t change;
 
-		if (CPU.Cycles < Timings.HBlankEnd)
-			change = Timings.HBlankEnd;
-		else if (CPU.Cycles < Timings.HBlankStart)
-			change = Timings.HBlankStart;
+		IdleLoop.Answer = S9xIdleLoopHBlank(&change);
 		if (change < IdleLoop.Limit)
 			IdleLoop.Limit = change;
+		IdleLoop.Reads++;
 	}
 	else if ((intptr_t) GetAddress != MAP_CPU || (Address & 0xffff) != 0x4210
 			|| Memory.FillRAM[0x4210] != MAX_5A22_VERSION)
 		IdleLoop.Effects++;
+	else
+		IdleLoop.Reads++;
 }
 
 /* Finds the loop Registers.PCw is in: a straight run of read-only
@@ -372,10 +398,10 @@ static bool S9xIdleLoopFind (void)
  * added to the clock.  The one that reaches it is executed, so an event
  * is taken at the access it has always been taken at.
  *
- * The flag stays up for as long as the CPU stays in the loop, and each
- * event starts a new recording.  An event is seen by CPU.WhichEvent
- * having moved on: there are several to a scanline, and a trip is a few
- * instructions.
+ * The flag stays up for as long as the CPU stays in the loop.  An event
+ * starts a new recording, unless the trip is known to be the same after
+ * it.  It is seen by CPU.WhichEvent having moved on: there are several to
+ * a scanline, and a trip is a few instructions.
  *
  * Kept out of S9xMainLoop, whose registers and size are the cost of every
  * instruction. */
@@ -403,7 +429,8 @@ static void S9xIdleLoopProbe (void)
 		CPU.Flags     &= ~IDLE_PROBE_FLAG;
 		return;
 	}
-	else if (IdleLoop.HeadEvent != CPU.WhichEvent)
+	else if (IdleLoop.HeadEvent != CPU.WhichEvent
+			&& (!IdleLoop.Trip || (IdleLoop.TripLine >= 0 && IdleLoop.TripLine != CPU.V_Counter)))
 	{
 		S9xIdleLoopRecord();
 		return;
@@ -412,14 +439,39 @@ static void S9xIdleLoopProbe (void)
 		return;
 	else if (IdleLoop.Effects == IdleLoop.HeadEffects && S9xIdleLoopSameState())
 	{
-		int32_t trip  = CPU.Cycles - IdleLoop.HeadCycles;
-		int32_t until = CPU.NextEvent < IdleLoop.Limit ? CPU.NextEvent : IdleLoop.Limit;
+		int32_t trip = CPU.Cycles - IdleLoop.HeadCycles;
+		int32_t until;
+
+		if (IdleLoop.HeadEvent != CPU.WhichEvent)
+		{
+			/* This trip had an event in it and took longer for that.
+			   The one that was measured is what the next will be, if
+			   it gets the same answer. */
+			trip = IdleLoop.Trip;
+			IdleLoop.Limit = S9X_IDLE_NO_LIMIT;
+			if (IdleLoop.Answer != S9X_IDLE_NO_ANSWER
+					&& IdleLoop.TripAnswer != S9xIdleLoopHBlank(&IdleLoop.Limit))
+			{
+				S9xIdleLoopRecord();
+				return;
+			}
+		}
+		else if (CPU.Cycles < IdleLoop.Limit && !Settings.SuperFX)
+		{
+			IdleLoop.Trip       = trip;
+			IdleLoop.TripAnswer = IdleLoop.Answer;
+			IdleLoop.TripLine   = IdleLoop.Reads == IdleLoop.HeadReads ? -1 : CPU.V_Counter;
+		}
+		else
+			IdleLoop.Trip = 0;
+
+		until = CPU.NextEvent < IdleLoop.Limit ? CPU.NextEvent : IdleLoop.Limit;
 
 		if (trip > 0 && CPU.Cycles < until)
 			CPU.Cycles += ((until - 1 - CPU.Cycles) / trip) * trip;
 
 		IdleLoop.Misses = 0;
-		S9xIdleLoopRecord();
+		S9xIdleLoopHead();
 		return;
 	}
 	else if (++IdleLoop.Misses < 3)
@@ -743,6 +795,7 @@ static void S9xEndScreenRefresh (void)
 		speedhacks_manager();
 
 	S9xApplyCheats();
+	IdleLoop.Trip = 0; /* cheats write to memory */
 }
 
 /* Starts a frame at its first line. */
@@ -1191,6 +1244,9 @@ static uint8_t S9xDoHDMA (uint8_t byte)
 					PPU.OAMFlip = 0;
 				}
 
+
+				if (p->ReverseTransfer)
+					IdleLoop.Trip = 0;
 
 				if (!p->ReverseTransfer)
 				{
