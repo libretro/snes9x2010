@@ -281,7 +281,7 @@ typedef struct
 	int owed;
 	int owed_kon;
 	/* decoded samples (twice the size to simplify wrap handling) */
-	int buf [BRR_BUF_SIZE_X2];
+	int16_t buf [BRR_BUF_SIZE_X2];
 	/* the groups: buffer position, header, and the four nybbles */
 	uint32_t owed_brr [BRR_OWED_MAX];
 	uint8_t t_envx_out;

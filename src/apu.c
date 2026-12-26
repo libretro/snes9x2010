@@ -639,23 +639,51 @@ static const short sinc [2048] =
 
 /* Gaussian interpolation */
 
+/* The four coefficients of each phase together, for the samples in their
+ * order: the table above has them 256 apart, in two directions.  Filled in
+ * by S9xInitAPU. */
+static int16_t gauss_phase [256] [4];
+
+static void dsp_init_gauss( void )
+{
+	int i;
+	for ( i = 0; i < 256; i++ )
+	{
+		gauss_phase [i] [0] = gauss [255 - i];
+		gauss_phase [i] [1] = gauss [511 - i];
+		gauss_phase [i] [2] = gauss [256 + i];
+		gauss_phase [i] [3] = gauss [i];
+	}
+}
+
+/* The oldest three wrap around and the newest is clamped, as in the echo
+ * filter, and sixteen bits are enough here for the same reason. */
 static INLINE int dsp_interpolate( dsp_voice_t *v )
 {
-	/* Make pointers into gaussian based on fractional position between samples */
-	int offset = v->interp_pos >> 4 & 0xFF;
-	const short *fwd = gauss + 255 - offset;
-	const short *rev = gauss + offset; /* mirror left half of gaussian */
-	
-	int *in  = (int*)&v->buf[(v->interp_pos >> 12) + v->buf_pos];
-	int out = (fwd [  0] * in [0]) >> 11;
-	out += (fwd [256] * in [1]) >> 11;
-	out += (rev [256] * in [2]) >> 11;
-	out = (int16_t) out;
-	out += (rev [  0] * in [3]) >> 11;
-	
+	const int16_t *coef = gauss_phase [v->interp_pos >> 4 & 0xFF];
+	const int16_t *in   = &v->buf [(v->interp_pos >> 12) + v->buf_pos];
+#if defined(__SSE2__)
+	__m128i s = _mm_loadl_epi64( (const __m128i *) in );
+	__m128i c = _mm_loadl_epi64( (const __m128i *) coef );
+	__m128i p = _mm_or_si128( _mm_srli_epi16( _mm_mullo_epi16( s, c ), 11 ),
+			_mm_slli_epi16( _mm_mulhi_epi16( s, c ), 5 ) );
+
+	s = _mm_add_epi16( p, _mm_srli_epi64( p, 16 ) );
+	s = _mm_add_epi16( s, _mm_srli_epi64( p, 32 ) );
+	s = _mm_adds_epi16( s, _mm_srli_epi64( p, 48 ) );
+	return (int16_t) _mm_cvtsi128_si32( s ) & ~1;
+#else
+	int out;
+
+	out  = (coef [0] * in [0]) >> 11;
+	out += (coef [1] * in [1]) >> 11;
+	out += (coef [2] * in [2]) >> 11;
+	out  = (int16_t) out;
+	out += (coef [3] * in [3]) >> 11;
+
 	CLAMP16( out );
-	out &= ~1;
-	return out;
+	return out & ~1;
+#endif
 }
 
 /* DSP voice interpolation mode (core option). 0 = gaussian (accurate,
@@ -690,7 +718,7 @@ int dsp_interp_mode = DSP_INTERP_GAUSSIAN;
  * is needed. */
 static INLINE int dsp_interpolate_cubic( dsp_voice_t *v )
 {
-	int *in  = (int*)&v->buf[(v->interp_pos >> 12) + v->buf_pos];
+	const int16_t *in = &v->buf[(v->interp_pos >> 12) + v->buf_pos];
 	int f    = (v->interp_pos >> 4) & 0xFF;
 	int s0   = in[0];
 	int s1   = in[1];
@@ -721,10 +749,17 @@ static INLINE int dsp_interpolate_cubic( dsp_voice_t *v )
  * mirror buf[0..11] every decode cycle (see dsp_decode_brr). */
 static INLINE int dsp_interpolate_sinc( dsp_voice_t *v )
 {
-	int *in            = (int*)&v->buf[(v->interp_pos >> 12) + v->buf_pos];
+	const int16_t *in  = &v->buf[(v->interp_pos >> 12) + v->buf_pos];
 	const short *filt  = sinc + ((v->interp_pos & 0xFF0) >> 1);
 	int out;
 
+#if defined(__SSE2__)
+	__m128i s = _mm_madd_epi16( _mm_loadu_si128( (const __m128i *) in ),
+			_mm_loadu_si128( (const __m128i *) filt ) );
+	s    = _mm_add_epi32( s, _mm_shuffle_epi32( s, 0x4E ) );
+	s    = _mm_add_epi32( s, _mm_shuffle_epi32( s, 0xB1 ) );
+	out  = _mm_cvtsi128_si32( s );
+#else
 	out  = filt[0] * in[0];
 	out += filt[1] * in[1];
 	out += filt[2] * in[2];
@@ -733,6 +768,7 @@ static INLINE int dsp_interpolate_sinc( dsp_voice_t *v )
 	out += filt[5] * in[5];
 	out += filt[6] * in[6];
 	out += filt[7] * in[7];
+#endif
 	out >>= 14;
 
 	CLAMP16( out );
@@ -885,7 +921,7 @@ static INLINE void dsp_run_envelope( dsp_voice_t* v, int adsr0 )
  * buffer, its block's header, and its nybbles in 0xABCD order. */
 static void dsp_decode_brr( dsp_voice_t* v, uint32_t brr )
 {
-	int *pos  = &v->buf [brr >> 24];
+	int16_t *pos = &v->buf [brr >> 24];
 	int left  = (brr >> 20) & 0x0F;       /* Shift sample based on header */
 	int right = 28;
 	int filter = (brr >> 18) & 3;
@@ -913,7 +949,7 @@ static void dsp_decode_brr( dsp_voice_t* v, uint32_t brr )
 		s  = (int16_t) (s * 2); \
 		p2 = p1 >> 1; \
 		p1 = s; \
-		pos [BRR_BUF_SIZE + i] = pos [i] = s; \
+		pos [BRR_BUF_SIZE + i] = pos [i] = (int16_t) s; \
 	}
 
 	switch ( filter )
@@ -1609,7 +1645,7 @@ static void NO_OPTIMIZE dsp_copy_state( unsigned char** io, dsp_copy_func_t copy
 
 			s = v->buf [j];
 			SPC_COPY(  int16_t, s );
-			v->buf [j] = v->buf [j + BRR_BUF_SIZE] = s;
+			v->buf [j] = v->buf [j + BRR_BUF_SIZE] = (int16_t) s;
 		}
 		
 		SPC_COPY( uint16_t, v->interp_pos );
@@ -1617,6 +1653,10 @@ static void NO_OPTIMIZE dsp_copy_state( unsigned char** io, dsp_copy_func_t copy
 		SPC_COPY( uint16_t, v->env );
 		SPC_COPY(  int16_t, v->hidden_env );
 		SPC_COPY(  uint8_t, v->buf_pos );
+		/* Both index the buffer, so not from a damaged state */
+		v->interp_pos &= 0x7FFF;
+		if ( v->buf_pos != 4 && v->buf_pos != 8 )
+			v->buf_pos = 0;
 		SPC_COPY(  uint8_t, v->brr_offset );
 		SPC_COPY(  uint8_t, v->kon_delay );
 		{
@@ -3597,6 +3637,8 @@ uint8_t S9xInitAPU (void)
         0x28,0x47,0x34,0x36,0x24,0x53,0x43,0x40, /* E */
         0x48,0x47,0x45,0x56,0x34,0x54,0x22,0x60, /* F */
     };
+
+	dsp_init_gauss();
 
 	memset( &m, 0, sizeof m );
 	dsp_init( m.ram.ram );
