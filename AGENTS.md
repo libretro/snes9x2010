@@ -117,6 +117,9 @@ check bounds before the access rather than after it.
 - `sh tools/feature-macro-check.sh` - every source the packaging builds
   compiles under each strict feature profile with no implicit
   declaration.
+- `tools/gen_framehash_rom.c` with `--blank-header` after the file name -
+  the same ROM with no cartridge header. It has to load and give the same
+  digests.
 - `tools/sprite_limit_test.c` - a full line draws its 32 sprites and
   stops. Build it at `-O2`: what it guards against is a loop the
   optimiser may take the limit out of.

@@ -354,6 +354,11 @@ int main(int argc, char **argv)
    rom[0x7FDE] = (unsigned char)(checksum & 0xFF);
    rom[0x7FDF] = (unsigned char)(checksum >> 8);
 
+   /* --blank-header leaves $FFC0-$FFDF zero, as some unlicensed
+    * cartridges do.  The core has to load it and play it the same. */
+   if (argc > 2 && !strcmp(argv[2], "--blank-header"))
+      memset(rom + 0x7FC0, 0, 0x20);
+
    if (!(f = fopen(out, "wb")))
    {
       fprintf(stderr, "gen_framehash_rom: cannot write %s\n", out);

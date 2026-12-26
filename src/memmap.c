@@ -1935,6 +1935,16 @@ static uint8_t is_SufamiTurbo_Combined (uint8_t *data, uint32_t size)
 	return TRUE;
 }
 
+/* $FFC0-$FFDF, title to checksum, all zero. */
+static uint8_t is_BlankHeader (const uint8_t *header)
+{
+	int i;
+	for (i = 0; i < 0x20; i++)
+		if (header[i])
+			return FALSE;
+	return TRUE;
+}
+
 static uint8_t InitROM (void)
 {
 	int p;
@@ -2035,6 +2045,19 @@ static uint8_t InitROM (void)
 			p++;
 		Memory.ROMSize  = p - 10;
 		Memory.SRAMSize = 5;
+	}
+
+	/* An unlicensed cartridge can leave the header blank and still have the
+	 * vectors behind it, which are all the console needs: Super 3D Noah's
+	 * Ark is one.  The image says how large it is, and the rest of a blank
+	 * header reads as what such a cartridge has, plain ROM and no SRAM.
+	 * Code or noise where the header belongs is still turned away below. */
+	if (is_BlankHeader(RomHeader + 0x10) && (RomHeader[0x4C] | (RomHeader[0x4D] << 8)) >= 0x8000)
+	{
+		p = 7;
+		while ((0x400U << p) < Memory.CalculatedSize)
+			p++;
+		Memory.ROMSize = p;
 	}
 
 	if (Memory.SRAMSize > 16 || Memory.ROMSize < 7 || Memory.ROMSize - 7 > 23)
