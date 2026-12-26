@@ -37738,6 +37738,7 @@ void S9xSelectTileRenderers_SFXSpeedup (void)
 	GFX.DrawTileNomath        = Renderers_DrawTile16Normal1x1[0];
 	GFX.DrawClippedTileNomath = Renderers_DrawClippedTile16Normal1x1[0];
 	GFX.DrawBackdropNomath    = Renderers_DrawBackdrop16Normal1x1[0];
+	GFX.BackdropShift         = 0;
 
 	i = (S9xRenderFillRAM(0x2131) & 0x80) ? 4 : 1;
 	if (S9xRenderFillRAM(0x2131) & 0x40)
@@ -37875,8 +37876,18 @@ void S9xSelectTileRenderers (int BGMode, uint8_t sub, uint8_t obj)
 	   Mosaic falls through unchanged at all hires levels -- mosaic
 	   is intentionally unrefined. Subscreen also falls through:
 	   color math composition stays at native sample rate. */
+	GFX.BackdropShift = 0;
 	if (BGMode == 7 && !sub)
 	{
+		/* A plane sampled finer than a pixel can end within one, so the
+		   backdrop goes by each of the parts and not by the first. */
+		if (Settings.Mode7Hires && (DB == Renderers_DrawBackdrop16Normal2x1
+				|| DB == Renderers_DrawBackdrop16Normal4x1))
+		{
+			GFX.BackdropShift = (DB == Renderers_DrawBackdrop16Normal4x1) ? 2 : 1;
+			DB = Renderers_DrawBackdrop16Normal1x1;
+		}
+
 		if (Settings.Mode7Hires == 4 && S9xCurRenderRegs->QuadWidthPixels)
 		{
 			if (Settings.Mode7HiresBilinear)

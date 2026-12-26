@@ -638,6 +638,7 @@ struct SGFX
 
 	void	(*DrawBackdropMath) (uint32_t, uint32_t, uint32_t);
 	void	(*DrawBackdropNomath) (uint32_t, uint32_t, uint32_t);
+	uint32_t	BackdropShift;	/* what these take their ends in: pixels << BackdropShift */
 	void	(*DrawTileMath) (uint32_t, uint32_t, uint32_t, uint32_t);
 	void	(*DrawTileNomath) (uint32_t, uint32_t, uint32_t, uint32_t);
 	void	(*DrawClippedTileMath) (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);

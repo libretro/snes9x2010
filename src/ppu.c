@@ -1003,7 +1003,7 @@ static void DrawBackground (int bg, uint8_t Zh, uint8_t Zl)
 	for ( clip = 0; clip < GFX.Clip[5].Count; clip++) \
 	{ \
 		GFX.ClipColors = !(GFX.Clip[5].DrawMode[clip] & 1); \
-		GFX.DrawBackdropNomath(Offset, GFX.Clip[5].Left[clip], GFX.Clip[5].Right[clip]); \
+		GFX.DrawBackdropNomath(Offset, GFX.Clip[5].Left[clip] << GFX.BackdropShift, GFX.Clip[5].Right[clip] << GFX.BackdropShift); \
 	}
 
 #define DrawBackdrop() \
@@ -1014,9 +1014,9 @@ static void DrawBackground (int bg, uint8_t Zh, uint8_t Zl)
 		GFX.ClipColors = !(GFX.Clip[5].DrawMode[clip] & 1); \
 		\
 		if (BG.EnableMath && (GFX.Clip[5].DrawMode[clip] & 2)) \
-			GFX.DrawBackdropMath(Offset, GFX.Clip[5].Left[clip], GFX.Clip[5].Right[clip]); \
+			GFX.DrawBackdropMath(Offset, GFX.Clip[5].Left[clip] << GFX.BackdropShift, GFX.Clip[5].Right[clip] << GFX.BackdropShift); \
 		else \
-			GFX.DrawBackdropNomath(Offset, GFX.Clip[5].Left[clip], GFX.Clip[5].Right[clip]); \
+			GFX.DrawBackdropNomath(Offset, GFX.Clip[5].Left[clip] << GFX.BackdropShift, GFX.Clip[5].Right[clip] << GFX.BackdropShift); \
 	}
 
 static void DrawBackgroundMosaic (int bg, uint8_t Zh, uint8_t Zl)
