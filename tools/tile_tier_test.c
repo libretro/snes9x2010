@@ -1,4 +1,7 @@
-/* tile_tier_test.c - checks the run-time selected tile renderers.
+/* tile_tier_test.c - checks the SIMD renderers against what they replace.
+ *
+ * The hires backdrop, on SSE2 and on NEON, against a pixel at a
+ * time; then the run-time selected tile renderers.
  *
  * On x86 the core carries tile renderers for SSSE3, SSE4.1, AVX2 and
  * AVX-512 and picks one set when it starts (S9xInstallTileRenderers in
@@ -16,7 +19,7 @@
  *      -D__LIBRETRO__ -DHAVE_THREADS -DINLINE=inline -lpthread
  *   ./tile_tier_test
  *
- * Prints one line a tier and exits non-zero on the first difference. */
+ * Prints one line for each and exits non-zero on the first difference. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,20 +27,13 @@
 
 #include "../src/tile.c"
 
-#if !defined(TILE_HAVE_X86_TIERS)
-int main(void)
-{
-   printf("no run-time selected renderers in this build\n");
-   return 0;
-}
-#else
-
 #define T_PPL    1024
 #define T_ROWS   12
 #define T_CELLS  (T_PPL * T_ROWS)
 #define T_TILES  64
 #define T_ROUNDS 60000
 
+#if defined(TILE_HAVE_X86_TIERS)
 typedef void (*draw_fn)(uint32_t, uint32_t, uint32_t, uint32_t);
 
 struct tier
@@ -71,9 +67,11 @@ static const char *const fn_name[11] =
    "1x1 add sub half brightness", "2x1", "hires"
 };
 
+static uint8_t  cache[2][T_TILES * 64], cached[2][T_TILES];
+#endif
+
 static uint8_t  depth[3][T_CELLS], subz[T_CELLS];
 static uint16_t pixels[3][T_CELLS], subs[T_CELLS];
-static uint8_t  cache[2][T_TILES * 64], cached[2][T_TILES];
 static struct SRenderRegs regs;
 
 static uint32_t rnd_state = 0x2010;
@@ -86,46 +84,109 @@ static uint32_t rnd(void)
    return rnd_state;
 }
 
-static void run(draw_fn fn, int out, uint32_t tile, uint32_t offset,
-      uint32_t start, uint32_t lines)
+static int differ(void)
+{
+   return memcmp(depth[1], depth[2], sizeof(depth[1]))
+       || memcmp(pixels[1], pixels[2], sizeof(pixels[1]));
+}
+
+static void target(int out)
 {
    memcpy(depth[out],  depth[0],  sizeof(depth[0]));
    memcpy(pixels[out], pixels[0], sizeof(pixels[0]));
    GFX.DB = depth[out];
    GFX.S  = pixels[out];
+}
+
+/* A hires backdrop pixel at a time, as src/tile.c draws the ones at the
+ * edges of a line. */
+static void backdrop_reference(uint32_t offset, uint32_t left, uint32_t right)
+{
+   uint16_t main_color = GFX.ClipColors ? 0 : GFX.RealScreenColors[0];
+   uint32_t l, x;
+
+   for (l = regs.StartY; l <= regs.EndY; l++, offset += regs.PPL)
+   {
+      for (x = left; x < right; x++)
+      {
+         uint32_t at = offset + 2 * x;
+
+         if (GFX.DB[at])
+            continue;
+         GFX.S[at + 1] = main_color;
+         if (x != 255)
+            GFX.S[at + 2] = GFX.ClipColors ? 0 : GFX.SubScreen[at + 2];
+         if (x == 0)
+            GFX.S[at] = GFX.ClipColors ? 0 : GFX.SubScreen[at];
+         GFX.DB[at] = GFX.DB[at + 1] = 1;
+      }
+   }
+}
+
+static int test_backdrop(const uint16_t *palette)
+{
+   unsigned round;
+
+   GFX.RealScreenColors = palette;
+   for (round = 0; round < T_ROUNDS / 4; round++)
+   {
+      uint32_t left = rnd() % 257, right = rnd() % 257, i;
+
+      if (left > right)
+      {
+         i     = left;
+         left  = right;
+         right = i;
+      }
+      /* Whole lines are the common case and the one with both edges. */
+      if (!(rnd() & 3))
+         left = 0;
+      if (!(rnd() & 3))
+         right = 256;
+
+      /* From nearly covered to nearly open. */
+      for (i = 0; i < T_PPL; i++)
+         depth[0][T_PPL * 2 + i] = (uint8_t) ((rnd() & 7) < (round & 7) ? 0 : rnd());
+
+      GFX.ClipColors = (uint8_t) (rnd() & 1);
+      regs.StartY    = 0;
+      regs.EndY      = rnd() % 4;
+
+      target(1);
+      backdrop_reference(T_PPL * 2, left, right);
+      target(2);
+      DrawBackdrop16_Hires(T_PPL * 2, left, right);
+
+      if (differ())
+      {
+         printf("backdrop FAIL: round %u left %u right %u clip %u\n", round,
+               (unsigned) left, (unsigned) right, (unsigned) GFX.ClipColors);
+         return 1;
+      }
+   }
+
+   printf("backdrop ok, %u spans\n", (unsigned) (T_ROUNDS / 4));
+   return 0;
+}
+
+#if defined(TILE_HAVE_X86_TIERS)
+static void run(draw_fn fn, int out, uint32_t tile, uint32_t offset,
+      uint32_t start, uint32_t lines)
+{
+   target(out);
    fn(tile, offset, start, lines);
 }
 
-int main(void)
+static int test_tiers(uint16_t *palette)
 {
    uint64_t cpu = cpu_features_get();
-   uint16_t *palette;
    unsigned t, i, k, round;
 
-   /* On the heap, so a sanitizer build sees a read past its end. */
-   if (!(palette = (uint16_t*)malloc(256 * sizeof(*palette))))
-      return 1;
-
-   S9xCurRenderRegs  = &regs;
-   regs.ScreenColors = palette;
-   regs.PPL          = T_PPL;
-   regs.RealPPL      = T_PPL;
-   GFX.SubScreen     = subs;
-   GFX.SubZBuffer    = subz;
    BG.Buffer         = cache[0];
    BG.BufferFlip     = cache[1];
    BG.Buffered       = cached[0];
    BG.BufferedFlip   = cached[1];
    memset(cached, 1, sizeof(cached));
-
-   for (i = 0; i < T_CELLS; i++)
-   {
-      /* Mostly the depths a frame holds, and every byte value too. */
-      depth[0][i]  = (uint8_t) ((rnd() & 3) ? rnd() & 0x2f : rnd());
-      subz[i]      = (uint8_t) rnd();
-      pixels[0][i] = (uint16_t) rnd();
-      subs[i]      = (uint16_t) rnd();
-   }
 
    for (t = 0; t < sizeof(tiers) / sizeof(tiers[0]); t++)
    {
@@ -169,8 +230,7 @@ int main(void)
          run(base_fn[k],     1, tile, offset, start, lines);
          run(tiers[t].fn[k], 2, tile, offset, start, lines);
 
-         if (memcmp(depth[1], depth[2], sizeof(depth[1]))
-               || memcmp(pixels[1], pixels[2], sizeof(pixels[1])))
+         if (differ())
          {
             printf("%-8s FAIL %s: round %u tile %04x shift %u start %u lines %u z1 %u clip %u\n",
                   tiers[t].name, fn_name[k], round, (unsigned) tile, (unsigned) BG.TileShift,
@@ -182,7 +242,47 @@ int main(void)
       printf("%-8s ok, %u tiles\n", tiers[t].name, (unsigned) T_ROUNDS);
    }
 
-   free(palette);
    return 0;
 }
 #endif
+
+int main(void)
+{
+   uint16_t *palette;
+   unsigned i;
+   int failed;
+
+   /* On the heap, so a sanitizer build sees a read past its end. */
+   if (!(palette = (uint16_t*)malloc(256 * sizeof(*palette))))
+      return 1;
+
+   S9xCurRenderRegs  = &regs;
+   regs.ScreenColors = palette;
+   regs.PPL          = T_PPL;
+   regs.RealPPL      = T_PPL;
+   GFX.SubScreen     = subs;
+   GFX.SubZBuffer    = subz;
+
+   for (i = 0; i < T_CELLS; i++)
+   {
+      /* Mostly the depths a frame holds, and every byte value too. */
+      depth[0][i]  = (uint8_t) ((rnd() & 3) ? rnd() & 0x2f : rnd());
+      subz[i]      = (uint8_t) rnd();
+      pixels[0][i] = (uint16_t) rnd();
+      subs[i]      = (uint16_t) rnd();
+   }
+
+   for (i = 0; i < 256; i++)
+      palette[i] = (uint16_t) rnd();
+
+   failed = test_backdrop(palette);
+#if defined(TILE_HAVE_X86_TIERS)
+   if (!failed)
+      failed = test_tiers(palette);
+#else
+   printf("no run-time selected renderers in this build\n");
+#endif
+
+   free(palette);
+   return failed;
+}

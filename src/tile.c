@@ -13240,13 +13240,100 @@ static void (*Renderers_DrawBackdrop16Normal4x1[9]) (uint32_t, uint32_t, uint32_
 };
 
 /* DrawBackdrop16 NAME2 = Hires: 7 math variants. */
+/* Eight backdrop pixels away from the line edges.  Pixel n shows where
+ * the depth at 2n is still zero: the backdrop colour goes to 2n+1, the
+ * subscreen's (black under a colour window) to 2n+2, and depth 1 to 2n
+ * and 2n+1.  Most runs under a full background show nowhere, and those
+ * are left after the test. */
+#if defined(TILE_HAVE_SSE2)
+static INLINE void backdrop_run_hires(uint8_t *db, uint16_t *s, const uint16_t *sub, __m128i color)
+{
+    const __m128i zero = _mm_setzero_si128();
+    __m128i old, mask, m0, m1, v0, v1;
+
+    old  = _mm_loadu_si128((const __m128i *)db);
+    mask = _mm_cmpeq_epi16(_mm_and_si128(old, _mm_set1_epi16(0x00ff)), zero);
+    if (!_mm_movemask_epi8(mask))
+        return;
+
+    _mm_storeu_si128((__m128i *)db,
+        _mm_or_si128(_mm_and_si128(mask, _mm_set1_epi8(1)), _mm_andnot_si128(mask, old)));
+
+    /* color holds the backdrop in its even lanes and zero in the odd. */
+    v0 = v1 = color;
+    if (sub)
+    {
+        const __m128i odd = _mm_set1_epi32((int)0xffff0000);
+        v0 = _mm_or_si128(v0, _mm_and_si128(odd, _mm_loadu_si128((const __m128i *)(sub + 1))));
+        v1 = _mm_or_si128(v1, _mm_and_si128(odd, _mm_loadu_si128((const __m128i *)(sub + 9))));
+    }
+    m0 = _mm_unpacklo_epi16(mask, mask);
+    m1 = _mm_unpackhi_epi16(mask, mask);
+    _mm_storeu_si128((__m128i *)(s + 1), _mm_or_si128(_mm_and_si128(m0, v0),
+        _mm_andnot_si128(m0, _mm_loadu_si128((const __m128i *)(s + 1)))));
+    _mm_storeu_si128((__m128i *)(s + 9), _mm_or_si128(_mm_and_si128(m1, v1),
+        _mm_andnot_si128(m1, _mm_loadu_si128((const __m128i *)(s + 9)))));
+}
+#elif defined(TILE_HAVE_NEON)
+static INLINE void backdrop_run_hires(uint8_t *db, uint16_t *s, const uint16_t *sub, uint16_t color)
+{
+    const uint16x8_t vcolor = vdupq_n_u16(color);
+    uint8x8x2_t  cells = vld2_u8(db);
+    uint8x8_t    mask8 = vceq_u8(cells.val[0], vdup_n_u8(0));
+    uint16x8_t   mask16, sub_even;
+    uint16x8x2_t px;
+
+    if (!vget_lane_u64(vreinterpret_u64_u8(mask8), 0))
+        return;
+
+    cells.val[0] = vbsl_u8(mask8, vdup_n_u8(1), cells.val[0]);
+    cells.val[1] = vbsl_u8(mask8, vdup_n_u8(1), cells.val[1]);
+    vst2_u8(db, cells);
+
+    mask16    = vreinterpretq_u16_s16(vmovl_s8(vreinterpret_s8_u8(mask8)));
+    sub_even  = sub ? vld2q_u16(sub + 1).val[1] : vdupq_n_u16(0);
+    px        = vld2q_u16(s + 1);
+    px.val[0] = vbslq_u16(mask16, vcolor,   px.val[0]);
+    px.val[1] = vbslq_u16(mask16, sub_even, px.val[1]);
+    vst2q_u16(s + 1, px);
+}
+#endif
+
 static void DrawBackdrop16_Hires (uint32_t Offset, uint32_t Left, uint32_t Right)
 {
     uint32_t l, x;
+#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
+    uint32_t last;
+#if defined(TILE_HAVE_SSE2)
+    __m128i color;
+#else
+    uint16_t color;
+#endif
+#endif
     GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
+#if defined(TILE_HAVE_SSE2)
+    color = _mm_set1_epi32((int)(unsigned)GFX.ScreenColors[0]);
+#elif defined(TILE_HAVE_NEON)
+    color = GFX.ScreenColors[0];
+#endif
+#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
+    /* The first and the last pixel of a line have rules of their own. */
+    last  = Right < SNES_WIDTH - 1 ? Right : SNES_WIDTH - 1;
+#endif
     for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
     {
-        for (x = Left; x < Right; x++)
+        x = Left;
+#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
+        if (x == 0 && x < Right)
+        {
+            BACKDROP_PIXEL_H2x1(x, NOMATH, ADD)
+            x++;
+        }
+        for (; x + 8 <= last; x += 8)
+            backdrop_run_hires(GFX.DB + Offset + 2 * x, GFX.S + Offset + 2 * x,
+                GFX.ClipColors ? NULL : GFX.SubScreen + Offset + 2 * x, color);
+#endif
+        for (; x < Right; x++)
             BACKDROP_PIXEL_H2x1(x, NOMATH, ADD)
     }
 }
@@ -14148,8 +14235,8 @@ static void DrawMode7BG1_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -14229,8 +14316,8 @@ static void DrawMode7BG1Add_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -14310,8 +14397,8 @@ static void DrawMode7BG1AddBrightness_Normal1x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -14391,8 +14478,8 @@ static void DrawMode7BG1AddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -14472,8 +14559,8 @@ static void DrawMode7BG1AddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -14553,8 +14640,8 @@ static void DrawMode7BG1AddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t Rig
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -14634,8 +14721,8 @@ static void DrawMode7BG1Sub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -14715,8 +14802,8 @@ static void DrawMode7BG1SubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -14796,8 +14883,8 @@ static void DrawMode7BG1SubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -14891,8 +14978,8 @@ static void DrawMode7BG1_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -14972,8 +15059,8 @@ static void DrawMode7BG1Add_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -15053,8 +15140,8 @@ static void DrawMode7BG1AddBrightness_Normal2x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -15134,8 +15221,8 @@ static void DrawMode7BG1AddF1_2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -15215,8 +15302,8 @@ static void DrawMode7BG1AddS1_2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -15296,8 +15383,8 @@ static void DrawMode7BG1AddS1_2Brightness_Normal2x1 (uint32_t Left, uint32_t Rig
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -15377,8 +15464,8 @@ static void DrawMode7BG1Sub_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -15458,8 +15545,8 @@ static void DrawMode7BG1SubF1_2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -15539,8 +15626,8 @@ static void DrawMode7BG1SubS1_2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -15634,8 +15721,8 @@ static void DrawMode7BG1_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -15715,8 +15802,8 @@ static void DrawMode7BG1Add_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -15796,8 +15883,8 @@ static void DrawMode7BG1AddBrightness_Hires (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -15877,8 +15964,8 @@ static void DrawMode7BG1AddF1_2_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -15958,8 +16045,8 @@ static void DrawMode7BG1AddS1_2_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16039,8 +16126,8 @@ static void DrawMode7BG1AddS1_2Brightness_Hires (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16120,8 +16207,8 @@ static void DrawMode7BG1Sub_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16201,8 +16288,8 @@ static void DrawMode7BG1SubF1_2_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16282,8 +16369,8 @@ static void DrawMode7BG1SubS1_2_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16371,8 +16458,8 @@ static void DrawMode7BG2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16446,8 +16533,8 @@ static void DrawMode7BG2Add_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16521,8 +16608,8 @@ static void DrawMode7BG2AddBrightness_Normal1x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16596,8 +16683,8 @@ static void DrawMode7BG2AddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16671,8 +16758,8 @@ static void DrawMode7BG2AddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16746,8 +16833,8 @@ static void DrawMode7BG2AddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t Rig
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16821,8 +16908,8 @@ static void DrawMode7BG2Sub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16896,8 +16983,8 @@ static void DrawMode7BG2SubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -16971,8 +17058,8 @@ static void DrawMode7BG2SubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17060,8 +17147,8 @@ static void DrawMode7BG2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17135,8 +17222,8 @@ static void DrawMode7BG2Add_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17210,8 +17297,8 @@ static void DrawMode7BG2AddBrightness_Normal2x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17285,8 +17372,8 @@ static void DrawMode7BG2AddF1_2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17360,8 +17447,8 @@ static void DrawMode7BG2AddS1_2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17435,8 +17522,8 @@ static void DrawMode7BG2AddS1_2Brightness_Normal2x1 (uint32_t Left, uint32_t Rig
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17510,8 +17597,8 @@ static void DrawMode7BG2Sub_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17585,8 +17672,8 @@ static void DrawMode7BG2SubF1_2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17660,8 +17747,8 @@ static void DrawMode7BG2SubS1_2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17749,8 +17836,8 @@ static void DrawMode7BG2_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17824,8 +17911,8 @@ static void DrawMode7BG2Add_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17899,8 +17986,8 @@ static void DrawMode7BG2AddBrightness_Hires (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -17974,8 +18061,8 @@ static void DrawMode7BG2AddF1_2_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -18049,8 +18136,8 @@ static void DrawMode7BG2AddS1_2_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -18124,8 +18211,8 @@ static void DrawMode7BG2AddS1_2Brightness_Hires (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -18199,8 +18286,8 @@ static void DrawMode7BG2Sub_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -18274,8 +18361,8 @@ static void DrawMode7BG2SubF1_2_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -18349,8 +18436,8 @@ static void DrawMode7BG2SubS1_2_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = Right - 1;
@@ -18482,8 +18569,8 @@ static void DrawMode7MosaicBG1_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -18608,8 +18695,8 @@ static void DrawMode7MosaicBG1Add_Normal1x1 (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -18734,8 +18821,8 @@ static void DrawMode7MosaicBG1AddBrightness_Normal1x1 (uint32_t Left, uint32_t R
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -18860,8 +18947,8 @@ static void DrawMode7MosaicBG1AddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -18986,8 +19073,8 @@ static void DrawMode7MosaicBG1AddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -19112,8 +19199,8 @@ static void DrawMode7MosaicBG1AddS1_2Brightness_Normal1x1 (uint32_t Left, uint32
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -19238,8 +19325,8 @@ static void DrawMode7MosaicBG1Sub_Normal1x1 (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -19364,8 +19451,8 @@ static void DrawMode7MosaicBG1SubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -19490,8 +19577,8 @@ static void DrawMode7MosaicBG1SubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -19630,8 +19717,8 @@ static void DrawMode7MosaicBG1_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -19756,8 +19843,8 @@ static void DrawMode7MosaicBG1Add_Normal2x1 (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -19882,8 +19969,8 @@ static void DrawMode7MosaicBG1AddBrightness_Normal2x1 (uint32_t Left, uint32_t R
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -20008,8 +20095,8 @@ static void DrawMode7MosaicBG1AddF1_2_Normal2x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -20134,8 +20221,8 @@ static void DrawMode7MosaicBG1AddS1_2_Normal2x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -20260,8 +20347,8 @@ static void DrawMode7MosaicBG1AddS1_2Brightness_Normal2x1 (uint32_t Left, uint32
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -20386,8 +20473,8 @@ static void DrawMode7MosaicBG1Sub_Normal2x1 (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -20512,8 +20599,8 @@ static void DrawMode7MosaicBG1SubF1_2_Normal2x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -20638,8 +20725,8 @@ static void DrawMode7MosaicBG1SubS1_2_Normal2x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -20778,8 +20865,8 @@ static void DrawMode7MosaicBG1_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -20904,8 +20991,8 @@ static void DrawMode7MosaicBG1Add_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -21030,8 +21117,8 @@ static void DrawMode7MosaicBG1AddBrightness_Hires (uint32_t Left, uint32_t Right
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -21156,8 +21243,8 @@ static void DrawMode7MosaicBG1AddF1_2_Hires (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -21282,8 +21369,8 @@ static void DrawMode7MosaicBG1AddS1_2_Hires (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -21408,8 +21495,8 @@ static void DrawMode7MosaicBG1AddS1_2Brightness_Hires (uint32_t Left, uint32_t R
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -21534,8 +21621,8 @@ static void DrawMode7MosaicBG1Sub_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -21660,8 +21747,8 @@ static void DrawMode7MosaicBG1SubF1_2_Hires (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -21786,8 +21873,8 @@ static void DrawMode7MosaicBG1SubS1_2_Hires (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -21920,8 +22007,8 @@ static void DrawMode7MosaicBG2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -22040,8 +22127,8 @@ static void DrawMode7MosaicBG2Add_Normal1x1 (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -22160,8 +22247,8 @@ static void DrawMode7MosaicBG2AddBrightness_Normal1x1 (uint32_t Left, uint32_t R
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -22280,8 +22367,8 @@ static void DrawMode7MosaicBG2AddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -22400,8 +22487,8 @@ static void DrawMode7MosaicBG2AddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -22520,8 +22607,8 @@ static void DrawMode7MosaicBG2AddS1_2Brightness_Normal1x1 (uint32_t Left, uint32
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -22640,8 +22727,8 @@ static void DrawMode7MosaicBG2Sub_Normal1x1 (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -22760,8 +22847,8 @@ static void DrawMode7MosaicBG2SubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -22880,8 +22967,8 @@ static void DrawMode7MosaicBG2SubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -23014,8 +23101,8 @@ static void DrawMode7MosaicBG2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -23134,8 +23221,8 @@ static void DrawMode7MosaicBG2Add_Normal2x1 (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -23254,8 +23341,8 @@ static void DrawMode7MosaicBG2AddBrightness_Normal2x1 (uint32_t Left, uint32_t R
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -23374,8 +23461,8 @@ static void DrawMode7MosaicBG2AddF1_2_Normal2x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -23494,8 +23581,8 @@ static void DrawMode7MosaicBG2AddS1_2_Normal2x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -23614,8 +23701,8 @@ static void DrawMode7MosaicBG2AddS1_2Brightness_Normal2x1 (uint32_t Left, uint32
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -23734,8 +23821,8 @@ static void DrawMode7MosaicBG2Sub_Normal2x1 (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -23854,8 +23941,8 @@ static void DrawMode7MosaicBG2SubF1_2_Normal2x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -23974,8 +24061,8 @@ static void DrawMode7MosaicBG2SubS1_2_Normal2x1 (uint32_t Left, uint32_t Right, 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -24108,8 +24195,8 @@ static void DrawMode7MosaicBG2_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -24228,8 +24315,8 @@ static void DrawMode7MosaicBG2Add_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -24348,8 +24435,8 @@ static void DrawMode7MosaicBG2AddBrightness_Hires (uint32_t Left, uint32_t Right
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -24468,8 +24555,8 @@ static void DrawMode7MosaicBG2AddF1_2_Hires (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -24588,8 +24675,8 @@ static void DrawMode7MosaicBG2AddS1_2_Hires (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -24708,8 +24795,8 @@ static void DrawMode7MosaicBG2AddS1_2Brightness_Hires (uint32_t Left, uint32_t R
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -24828,8 +24915,8 @@ static void DrawMode7MosaicBG2Sub_Hires (uint32_t Left, uint32_t Right, int D)
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -24948,8 +25035,8 @@ static void DrawMode7MosaicBG2SubF1_2_Hires (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -25068,8 +25155,8 @@ static void DrawMode7MosaicBG2SubS1_2_Hires (uint32_t Left, uint32_t Right, int 
         if (S9xCurRenderRegs->Mode7VFlip)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX << 8);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY << 8);
+        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
         if (S9xCurRenderRegs->Mode7HFlip)
         {
             startx = MRight - 1;
@@ -25238,9 +25325,9 @@ static void DrawMode7BG1HR_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -25404,9 +25491,9 @@ static void DrawMode7BG1HRAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -25570,9 +25657,9 @@ static void DrawMode7BG1HRAddBrightness_Normal1x1 (uint32_t Left, uint32_t Right
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -25736,9 +25823,9 @@ static void DrawMode7BG1HRAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -25902,9 +25989,9 @@ static void DrawMode7BG1HRAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -26068,9 +26155,9 @@ static void DrawMode7BG1HRAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t R
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -26234,9 +26321,9 @@ static void DrawMode7BG1HRSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -26400,9 +26487,9 @@ static void DrawMode7BG1HRSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -26566,9 +26653,9 @@ static void DrawMode7BG1HRSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -26741,9 +26828,9 @@ static void DrawMode7BG2HR_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -26901,9 +26988,9 @@ static void DrawMode7BG2HRAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -27061,9 +27148,9 @@ static void DrawMode7BG2HRAddBrightness_Normal1x1 (uint32_t Left, uint32_t Right
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -27221,9 +27308,9 @@ static void DrawMode7BG2HRAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -27381,9 +27468,9 @@ static void DrawMode7BG2HRAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -27541,9 +27628,9 @@ static void DrawMode7BG2HRAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t R
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -27701,9 +27788,9 @@ static void DrawMode7BG2HRSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -27861,9 +27948,9 @@ static void DrawMode7BG2HRSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -28021,9 +28108,9 @@ static void DrawMode7BG2HRSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -28248,9 +28335,9 @@ static void DrawMode7BG1HR4X_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -28396,9 +28483,9 @@ static void DrawMode7BG1HR4XAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -28544,9 +28631,9 @@ static void DrawMode7BG1HR4XAddBrightness_Normal1x1 (uint32_t Left, uint32_t Rig
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -28692,9 +28779,9 @@ static void DrawMode7BG1HR4XAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -28840,9 +28927,9 @@ static void DrawMode7BG1HR4XAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -28988,9 +29075,9 @@ static void DrawMode7BG1HR4XAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -29136,9 +29223,9 @@ static void DrawMode7BG1HR4XSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -29284,9 +29371,9 @@ static void DrawMode7BG1HR4XSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -29432,9 +29519,9 @@ static void DrawMode7BG1HR4XSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -29593,9 +29680,9 @@ static void DrawMode7BG2HR4X_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -29735,9 +29822,9 @@ static void DrawMode7BG2HR4XAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -29877,9 +29964,9 @@ static void DrawMode7BG2HR4XAddBrightness_Normal1x1 (uint32_t Left, uint32_t Rig
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -30019,9 +30106,9 @@ static void DrawMode7BG2HR4XAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -30161,9 +30248,9 @@ static void DrawMode7BG2HR4XAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -30303,9 +30390,9 @@ static void DrawMode7BG2HR4XAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -30445,9 +30532,9 @@ static void DrawMode7BG2HR4XSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -30587,9 +30674,9 @@ static void DrawMode7BG2HR4XSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -30729,9 +30816,9 @@ static void DrawMode7BG2HR4XSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -30952,9 +31039,9 @@ static void DrawMode7BG1BL_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -31088,9 +31175,9 @@ static void DrawMode7BG1BLAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -31224,9 +31311,9 @@ static void DrawMode7BG1BLAddBrightness_Normal1x1 (uint32_t Left, uint32_t Right
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -31360,9 +31447,9 @@ static void DrawMode7BG1BLAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -31496,9 +31583,9 @@ static void DrawMode7BG1BLAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -31632,9 +31719,9 @@ static void DrawMode7BG1BLAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t R
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -31768,9 +31855,9 @@ static void DrawMode7BG1BLSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -31904,9 +31991,9 @@ static void DrawMode7BG1BLSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -32040,9 +32127,9 @@ static void DrawMode7BG1BLSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -32185,9 +32272,9 @@ static void DrawMode7BG2BL_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -32315,9 +32402,9 @@ static void DrawMode7BG2BLAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -32445,9 +32532,9 @@ static void DrawMode7BG2BLAddBrightness_Normal1x1 (uint32_t Left, uint32_t Right
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -32575,9 +32662,9 @@ static void DrawMode7BG2BLAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -32705,9 +32792,9 @@ static void DrawMode7BG2BLAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -32835,9 +32922,9 @@ static void DrawMode7BG2BLAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t R
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -32965,9 +33052,9 @@ static void DrawMode7BG2BLSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -33095,9 +33182,9 @@ static void DrawMode7BG2BLSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -33225,9 +33312,9 @@ static void DrawMode7BG2BLSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -33420,9 +33507,9 @@ static void DrawMode7BG1BL4X_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -33533,9 +33620,9 @@ static void DrawMode7BG1BL4XAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -33646,9 +33733,9 @@ static void DrawMode7BG1BL4XAddBrightness_Normal1x1 (uint32_t Left, uint32_t Rig
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -33759,9 +33846,9 @@ static void DrawMode7BG1BL4XAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -33872,9 +33959,9 @@ static void DrawMode7BG1BL4XAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -33985,9 +34072,9 @@ static void DrawMode7BG1BL4XAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -34098,9 +34185,9 @@ static void DrawMode7BG1BL4XSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -34211,9 +34298,9 @@ static void DrawMode7BG1BL4XSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -34324,9 +34411,9 @@ static void DrawMode7BG1BL4XSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -34447,9 +34534,9 @@ static void DrawMode7BG2BL4X_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -34554,9 +34641,9 @@ static void DrawMode7BG2BL4XAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -34661,9 +34748,9 @@ static void DrawMode7BG2BL4XAddBrightness_Normal1x1 (uint32_t Left, uint32_t Rig
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -34768,9 +34855,9 @@ static void DrawMode7BG2BL4XAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -34875,9 +34962,9 @@ static void DrawMode7BG2BL4XAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -34982,9 +35069,9 @@ static void DrawMode7BG2BL4XAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -35089,9 +35176,9 @@ static void DrawMode7BG2BL4XSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -35196,9 +35283,9 @@ static void DrawMode7BG2BL4XSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -35303,9 +35390,9 @@ static void DrawMode7BG2BL4XSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -35474,9 +35561,9 @@ static void DrawMode7BG1BL1X_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -35573,9 +35660,9 @@ static void DrawMode7BG1BL1XAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -35672,9 +35759,9 @@ static void DrawMode7BG1BL1XAddBrightness_Normal1x1 (uint32_t Left, uint32_t Rig
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -35771,9 +35858,9 @@ static void DrawMode7BG1BL1XAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -35870,9 +35957,9 @@ static void DrawMode7BG1BL1XAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -35969,9 +36056,9 @@ static void DrawMode7BG1BL1XAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -36068,9 +36155,9 @@ static void DrawMode7BG1BL1XSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -36167,9 +36254,9 @@ static void DrawMode7BG1BL1XSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -36266,9 +36353,9 @@ static void DrawMode7BG1BL1XSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -36374,9 +36461,9 @@ static void DrawMode7BG2BL1X_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -36467,9 +36554,9 @@ static void DrawMode7BG2BL1XAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -36560,9 +36647,9 @@ static void DrawMode7BG2BL1XAddBrightness_Normal1x1 (uint32_t Left, uint32_t Rig
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -36653,9 +36740,9 @@ static void DrawMode7BG2BL1XAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -36746,9 +36833,9 @@ static void DrawMode7BG2BL1XAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -36839,9 +36926,9 @@ static void DrawMode7BG2BL1XAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -36932,9 +37019,9 @@ static void DrawMode7BG2BL1XSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -37025,9 +37112,9 @@ static void DrawMode7BG2BL1XSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {
@@ -37118,9 +37205,9 @@ static void DrawMode7BG2BL1XSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
             starty ^= 0xff;
         yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
         BB = ((l->MatrixB * starty) & ~63)
-           + ((l->MatrixB * yy)     & ~63) + (CentreX << 8);
+           + ((l->MatrixB * yy)     & ~63) + (CentreX * 256);
         DD = ((l->MatrixD * starty) & ~63)
-           + ((l->MatrixD * yy)     & ~63) + (CentreY << 8);
+           + ((l->MatrixD * yy)     & ~63) + (CentreY * 256);
 
         if (S9xCurRenderRegs->Mode7HFlip)
         {

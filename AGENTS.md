@@ -90,6 +90,14 @@ the frames and samples must come out exactly as if it had not.
 - **Time it with `framehash --bench` by the wall figure.** The CPU figure
   adds both threads together.
 
+## Undefined behaviour
+
+A sanitizer report is a bug, not noise. A read one past the end of the
+sprite list, the value of which was never used, let GCC delete the
+32-sprite limit and draw thousands of sprites on a full line. The core
+runs clean under `-fsanitize=address,undefined`; keep it that way, and
+check bounds before the access rather than after it.
+
 ## SIMD above the baseline
 
 - **The build does not require more than SSE2.** A renderer for a newer
@@ -112,7 +120,8 @@ the frames and samples must come out exactly as if it had not.
 - `tools/sprite_limit_test.c` - a full line draws its 32 sprites and
   stops. Build it at `-O2`: what it guards against is a loop the
   optimiser may take the limit out of.
-- `tools/tile_tier_test.c` - every tile renderer picked at run time
+- `tools/tile_tier_test.c` - the hires backdrop against a pixel at a
+  time, on SSE2 and NEON, and every tile renderer picked at run time
   (SSSE3, SSE4.1, AVX2, AVX-512) against the SSE2 one it replaces, on
   random tiles. Run it on a CPU that has them all; it says which it could
   not run. `-DTILE_SIMD_MAX=0` to `4` builds a core that stops at a

@@ -269,7 +269,7 @@ static int context_MPS[32];
 static int bitplane_type;
 static int high_context_bits;
 static int low_context_bits;
-static int prev_bits[8];
+static uint32_t prev_bits[8];	/* a shift history: bits fall off the top */
 
 static const struct
 {

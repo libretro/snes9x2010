@@ -591,12 +591,13 @@ static void DrawOBJS (int D)
 	 * are still written in list order, so equal-priority overlap
 	 * resolves identically and output is bit-exact. Vertically
 	 * flipped sprites step their tile line backwards and so simply
-	 * fail the probe, keeping those runs on the per-line path, as do
-	 * interlace and hires configurations. A sprite whose batch
+	 * fail the probe, keeping those runs on the per-line path, as does
+	 * interlace. Wider pixels change nothing here: a tile renderer
+	 * writes within its own lines at any width. A sprite whose batch
 	 * crosses its 8-row tile band renders as two spans, the second
 	 * band-aligned with the tile row group re-derived. */
 	uint32_t BatchL;
-	uint8_t batch_cfg = (PixWidth == 1 && !S9xCurRenderRegs->Interlace && !S9xCurRenderRegs->InterlaceOBJ);
+	uint8_t batch_cfg = (!S9xCurRenderRegs->Interlace && !S9xCurRenderRegs->InterlaceOBJ);
 
 	for ( Y = S9xCurRenderRegs->StartY, Offset = Y * S9xCurRenderRegs->PPL; Y <= S9xCurRenderRegs->EndY; Y += BatchL, Offset += BatchL * S9xCurRenderRegs->PPL)
 	{

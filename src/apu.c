@@ -216,13 +216,23 @@
 
 #ifndef MSB_FIRST
 
-#define GET_LE16(addr)		(*(uint16_t *) (addr))
+/* The SPC700 has no alignment, so neither do these.  The type says so to
+ * the compiler, which then uses what the host needs for it: one plain
+ * load where unaligned ones are allowed.  Not a memcpy, which may alias
+ * anything and makes the interpreter reload its state after each store. */
+#if defined(__GNUC__) || defined(__clang__)
+typedef uint16_t __attribute__((aligned(1))) spc_u16_t;
+#else
+typedef uint16_t spc_u16_t;
+#endif
+
+#define GET_LE16(addr)		(*(spc_u16_t *) (addr))
 /* Byte loads: the source may be unaligned (savestate buffers). */
 #define GET_LE32(addr)		((uint32_t) ((const uint8_t *) (addr))[0] | \
 				 ((uint32_t) ((const uint8_t *) (addr))[1] << 8) | \
 				 ((uint32_t) ((const uint8_t *) (addr))[2] << 16) | \
 				 ((uint32_t) ((const uint8_t *) (addr))[3] << 24))
-#define SET_LE16(addr, data)	((void) (*(uint16_t *) (addr) = (uint16_t) (data)))
+#define SET_LE16(addr, data)	((void) (*(spc_u16_t *) (addr) = (uint16_t) (data)))
 #define SET_LE32(addr, data)	((void) (((uint8_t *) (addr))[0] = (uint8_t) (data), \
 				 ((uint8_t *) (addr))[1] = (uint8_t) ((data) >> 8), \
 				 ((uint8_t *) (addr))[2] = (uint8_t) ((data) >> 16), \
