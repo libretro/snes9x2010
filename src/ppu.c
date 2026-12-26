@@ -635,7 +635,7 @@ static void DrawOBJS (int D)
 		I = 0;
 		tiles = GFX.OBJLines[Y].Tiles;
 
-		for ( S = GFX.OBJLines[Y].OBJ[I].Sprite; S >= 0 && I < 32; S = GFX.OBJLines[Y].OBJ[++I].Sprite)
+		for ( S = GFX.OBJLines[Y].OBJ[I].Sprite; S >= 0; S = (++I < 32) ? GFX.OBJLines[Y].OBJ[I].Sprite : -1)
 		{
 			int	BaseTile, BaseTile2, TileX, TileLine, TileInc, DrawMode, clip, next_clip, X;
 			uint32_t Span1, Span2, Line0;

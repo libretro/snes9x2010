@@ -109,6 +109,9 @@ the frames and samples must come out exactly as if it had not.
 - `sh tools/feature-macro-check.sh` - every source the packaging builds
   compiles under each strict feature profile with no implicit
   declaration.
+- `tools/sprite_limit_test.c` - a full line draws its 32 sprites and
+  stops. Build it at `-O2`: what it guards against is a loop the
+  optimiser may take the limit out of.
 - `tools/tile_tier_test.c` - every tile renderer picked at run time
   (SSSE3, SSE4.1, AVX2, AVX-512) against the SSE2 one it replaces, on
   random tiles. Run it on a CPU that has them all; it says which it could
