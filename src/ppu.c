@@ -2741,6 +2741,23 @@ static void S9xPromoteResolution (void)
  */
 void S9xRenderDrain (void);
 
+/* Clears the depth of the pixels the span is about to draw, in both buffers:
+ * colour math looks in that of the subscreen for what has been drawn there
+ * even if nothing has.  No other part of them is read before it is cleared
+ * for a span of its own. */
+static void S9xClearDepth (void)
+{
+	const size_t width = S9xCurRenderRegs->RenderedScreenWidth;
+	size_t at          = S9xCurRenderRegs->StartY * S9xCurRenderRegs->PPL;
+	uint32_t y;
+
+	for (y = S9xCurRenderRegs->StartY; y <= S9xCurRenderRegs->EndY; y++, at += S9xCurRenderRegs->PPL)
+	{
+		memset(GFX.ZBuffer + at,    0, width);
+		memset(GFX.SubZBuffer + at, 0, width);
+	}
+}
+
 static void S9xRenderSpan (void)
 {
 	/* clip and Offset are referenced from inside the
@@ -2749,12 +2766,6 @@ static void S9xRenderSpan (void)
 	   point but the macros need them. */
 	int clip;
 	uint32_t Offset;
-
-	if (S9xCurRenderRegs->ClearDepth)
-	{
-		memset(GFX.ZBuffer,    0, S9xCurRenderRegs->ClearDepth);
-		memset(GFX.SubZBuffer, 0, S9xCurRenderRegs->ClearDepth);
-	}
 
 	/* The renderer's own copy; see SRenderRegs.FixedColour. */
 	GFX.FixedColour = S9xCurRenderRegs->FixedColour;
@@ -2776,6 +2787,7 @@ static void S9xRenderSpan (void)
 		if (S9xCurRenderRegs->RecomputeClipWindows)
 			S9xComputeClipWindows();
 
+		S9xClearDepth();
 
 		if(!S9xCurRenderRegs->SFXSpeedupHack)
 		{
@@ -3010,14 +3022,6 @@ void S9xRenderDrain (void)
 /* The line whose range-over flags the next span accumulates. */
 static uint32_t rto_line;
 
-/* What the next span clears of the depth buffers. */
-static uint32_t clear_depth;
-
-void S9xRenderClearDepth (size_t bytes)
-{
-	clear_depth = (uint32_t) bytes;
-}
-
 /* Record the lines since the last span.  ahead is set when nothing ended
  * the span but the wish to have it drawn early: the lines after it go on
  * under the same registers, and what is counted once a span, the
@@ -3053,8 +3057,6 @@ static void S9xRecordSpan (bool ahead)
 		S9xPromoteResolution();
 
 	S9xSnapshotRenderGeometry(&S9xRenderRegs);
-	S9xRenderRegs.ClearDepth = clear_depth;
-	clear_depth              = 0;
 
 	if (span_recorded - span_drawn >= S9X_SPAN_QUEUE)
 		S9xRenderDrain();

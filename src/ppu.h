@@ -576,10 +576,6 @@ struct SRenderRegs
     * same accumulation. */
    uint8_t   SetupOBJ;
    uint32_t  RTOLine;
-
-   /* Bytes of both depth buffers to clear first: the frame's first span
-    * does it, on the core that is about to read and write them. */
-   uint32_t  ClearDepth;
 };
 
 #define S9X_RTO_NONE 0xffffffff
@@ -602,7 +598,6 @@ void S9xRenderFrameBegin(void);
 void S9xRenderFrameEnd(void);
 void S9xRenderAhead (uint32_t line);
 #endif
-void S9xRenderClearDepth (size_t bytes);
 void S9xRecordPaletteWrite (unsigned idx);
 void S9xRecordObjectWrite (unsigned idx);
 void S9xResyncRenderTables (void);
