@@ -56,6 +56,10 @@ ever edited in this core.
 - `sh tools/feature-macro-check.sh` - every source the packaging builds
   compiles under each strict feature profile with no implicit
   declaration.
+- `sh tools/no-libm-check.sh` - no source of the core calls a libm
+  function. The core is linked without libm; such a call links where the
+  compiler expands it inline and leaves an undefined symbol where it
+  does not.
 - `tools/dsp1_test.c` - runs a generated DSP-1 ROM through every DSP-1
   maths command and checks the results against the known digest. Run it
   against a normal build and a UBSan build of the core (see its header):
