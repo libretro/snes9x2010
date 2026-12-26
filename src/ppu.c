@@ -4753,7 +4753,8 @@ uint8_t S9xGetPPU (uint16_t Address)
 	}
 }
 
-static uint8_t	sdd1_decode_buffer[0x10000];
+/* What a DMA from an S-DD1 or an SPC7110 is decompressed to. */
+static uint8_t	dma_decode_buffer[0x10000];
 
 /* addCyclesInDMA: advance the CPU clock by one slow cycle inside
  * the per-byte DMA / HDMA transfer loops in S9xDoDMA, run any
@@ -4911,10 +4912,10 @@ static void S9xDoDMA (void)
 					if (in_ptr)
 					{
 						in_ptr += d->AAddress;
-						SDD1_decompress(sdd1_decode_buffer, in_ptr, d->TransferBytes);
+						SDD1_decompress(dma_decode_buffer, in_ptr, d->TransferBytes);
 					}
 
-					in_sdd1_dma = sdd1_decode_buffer;
+					in_sdd1_dma = dma_decode_buffer;
 					Memory.FillRAM[0x4801] &= ~(1 << Channel);
 				}
 			}
@@ -4928,7 +4929,7 @@ static void S9xDoDMA (void)
 					int i;
 					int32_t icount;
 
-					spc7110_dma = (uint8_t*)malloc(d->TransferBytes);
+					spc7110_dma = dma_decode_buffer;
 
 					for ( i = 0; i < d->TransferBytes; i++)
 						spc7110_dma[i] = spc7110_decomp_read();
@@ -5528,13 +5529,6 @@ static void S9xDoDMA (void)
 			Timings.NMITriggerPos = CPU.Cycles + Timings.NMIDMADelay;
 			if (Timings.NMITriggerPos >= Timings.H_Max)
 				Timings.NMITriggerPos -= Timings.H_Max;
-		}
-
-		/* Release the memory used in SPC7110 DMA*/
-		if (Settings.SPC7110)
-		{
-			if (spc7110_dma)
-				free(spc7110_dma);
 		}
 
 		CPU.InDMA = FALSE;
