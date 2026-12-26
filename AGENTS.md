@@ -51,22 +51,23 @@ ever edited in this core.
 
 A game waiting for an interrupt spins on a few instructions. The core
 adds those trips to the clock instead of executing them
-(`S9xIdleLoopArrive`, `S9xIdleLoopWaitCycles` in `src/cpuexec.c`), and
+(`S9xIdleLoopProbe`, `S9xIdleLoopWaitCycles` in `src/cpuexec.c`), and
 the frames and samples must come out exactly as if it had not.
 
 - **What a skipped trip may contain** is decided by decoding it against
   `S9xIdleLoopOp`: instructions that read memory or work on registers,
   in ROM, closed by the branch that loops.
-- **Everything decoding cannot see counts as an effect**
-  (`S9X_BUS_EFFECT()`): an access that leaves directly mapped memory, an
-  event, an interrupt, a change of PC that is not a branch or a JMP. New
-  code that changes what the CPU can observe outside of one of its own
-  instructions - a coprocessor stepped from the main loop, a register
-  handler reached by a new path - calls it too, or is kept out with the
-  checks in `S9xIdleLoopAllowed`.
+- **A read decoding cannot judge counts as an effect**
+  (`IdleLoop.Effects`): any that leaves directly mapped memory. Anything
+  else that can change what the CPU observes between two of its own
+  instructions, such as a coprocessor stepped from the main loop, is kept
+  out by `S9xIdleLoopAllowed`.
 - **A register read is only treated as a plain read** when a second read
   finds the same state, and then with the point on the clock where its
   answer can change recorded in `IdleLoop.Limit`, as `$4212` does.
+- **Nothing for this goes in an opcode, a bus access or an event.** The
+  detector asks once a scanline and runs on the main loop's
+  `CPU.Flags` path. A few cycles in every event is 1% of a frame.
 - The ROM `tools/gen_framehash_rom.c` writes waits all three ways the
   core collapses. Its digests are the test.
 

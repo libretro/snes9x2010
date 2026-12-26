@@ -231,13 +231,11 @@ static const uint8_t S9xIdleLoopOp[256] =
 
 void S9xIdleLoopReset (void)
 {
-	IdleLoop.Head      = S9X_IDLE_NO_HEAD;
-	IdleLoop.Limit     = S9X_IDLE_NO_LIMIT;
-	IdleLoop.Countdown = 0;
-	IdleLoop.Skip      = S9X_IDLE_SKIP_MIN;
-	IdleLoop.HaveState = FALSE;
-	IdleLoop.Proven    = FALSE;
-	IdleLoop.Misses    = 0;
+	CPU.Flags         &= ~IDLE_PROBE_FLAG;
+	IdleLoop.LastPC    = 0;
+	IdleLoop.WorkPC    = S9X_IDLE_NO_PC;
+	IdleLoop.WorkLines = 0;
+	IdleLoop.Armed     = FALSE;
 }
 
 /* The trips are only the same when nothing but the game's own code
@@ -245,13 +243,12 @@ void S9xIdleLoopReset (void)
  * no per-game cycle hack moving the clock. */
 static INLINE bool S9xIdleLoopAllowed (void)
 {
-	return !(CPU.Flags & ~IRQ_FLAG) && !Settings.SA1 && !idle_loop_elimination_enable;
+	return !(CPU.Flags & ~(IRQ_FLAG | IDLE_PROBE_FLAG)) && !Settings.SA1 && !idle_loop_elimination_enable;
 }
 
 static INLINE bool S9xIdleLoopSameState (void)
 {
-	return IdleLoop.Regs.PC.xPBPC == Registers.PBPC
-		&& IdleLoop.Regs.A.W  == Registers.A.W
+	return IdleLoop.Regs.A.W  == Registers.A.W
 		&& IdleLoop.Regs.X.W  == Registers.X.W
 		&& IdleLoop.Regs.Y.W  == Registers.Y.W
 		&& IdleLoop.Regs.S.W  == Registers.S.W
@@ -271,88 +268,147 @@ static INLINE bool S9xIdleLoopSameState (void)
 
 static void S9xIdleLoopRecord (void)
 {
-	IdleLoop.Regs       = Registers;
-	IdleLoop.Status[0]  = ICPU._Carry;
-	IdleLoop.Status[1]  = ICPU._Zero;
-	IdleLoop.Status[2]  = ICPU._Negative;
-	IdleLoop.Status[3]  = ICPU._Overflow;
-	IdleLoop.OpenBus    = OpenBus;
-	IdleLoop.Flags      = CPU.Flags;
-	IdleLoop.IRQPending = CPU.IRQPending;
-	IdleLoop.IRQActive  = CPU.IRQActive;
+	IdleLoop.Regs        = Registers;
+	IdleLoop.Status[0]   = ICPU._Carry;
+	IdleLoop.Status[1]   = ICPU._Zero;
+	IdleLoop.Status[2]   = ICPU._Negative;
+	IdleLoop.Status[3]   = ICPU._Overflow;
+	IdleLoop.OpenBus     = OpenBus;
+	IdleLoop.Flags       = CPU.Flags;
+	IdleLoop.IRQPending  = CPU.IRQPending;
+	IdleLoop.IRQActive   = CPU.IRQActive;
 	IdleLoop.WaitingForInterrupt = CPU.WaitingForInterrupt;
-	IdleLoop.HaveState  = TRUE;
+	IdleLoop.HeadEffects = IdleLoop.Effects;
+	IdleLoop.HeadEvent   = CPU.WhichEvent;
+	IdleLoop.HeadCycles  = CPU.Cycles;
+	IdleLoop.Limit       = S9X_IDLE_NO_LIMIT;
 }
 
-/* True when the instructions from Registers.PCw up to end, the address
- * after the branch that has just been taken, are a straight run of
- * read-only instructions closed by that branch.  Such a run cannot
- * write memory and cannot be left except by its last instruction, and
- * the only way back to that instruction once past it is a backward
- * transfer, which is either an arrival seen here or a counted effect.
- * So a trip from the start of the run to this arrival with no effect
- * counted was one pass through the run, all plain reads. */
-static bool S9xIdleLoopBodyIsPlain (uint16_t end)
+/* A read that leaves directly mapped memory, while a trip is being
+ * watched.  Two status registers a game polls while it waits answer
+ * from the clock and change nothing a second read would see.  Every
+ * other access counts as an effect. */
+void S9xIdleLoopRead (const uint8_t *GetAddress, uint32_t Address)
 {
+	if ((intptr_t) GetAddress == MAP_CPU && (Address & 0xffff) == 0x4212)
+	{
+		int32_t change = S9X_IDLE_NO_LIMIT;
+
+		if (CPU.Cycles < Timings.HBlankEnd)
+			change = Timings.HBlankEnd;
+		else if (CPU.Cycles < Timings.HBlankStart)
+			change = Timings.HBlankStart;
+		if (change < IdleLoop.Limit)
+			IdleLoop.Limit = change;
+	}
+	else if ((intptr_t) GetAddress != MAP_CPU || (Address & 0xffff) != 0x4210
+			|| Memory.FillRAM[0x4210] != MAX_5A22_VERSION)
+		IdleLoop.Effects++;
+}
+
+/* Finds the loop Registers.PCw is in: a straight run of read-only
+ * instructions closed by a branch or JMP back to its first one, in ROM
+ * and inside one block of the memory map.  Such a run cannot write
+ * memory and can only be left by its last instruction. */
+static bool S9xIdleLoopFind (void)
+{
+	const uint8_t *code = CPU.PCBase;
 	uint32_t pc    = Registers.PCw;
 	uint32_t count = 0;
+	uint32_t start, end;
+	uint8_t  op;
 
-	/* In ROM, so the instructions decoded here are the ones the trip
-	 * executed, and in one block of the memory map. */
-	if (!CPU.PCBase || end <= pc || end - pc > 24
-			|| (pc & ~MEMMAP_MASK) != ((uint32_t) (end - 1) & ~MEMMAP_MASK)
-			|| !Memory.BlockIsROM[(Registers.PBPC & 0xffffff) >> MEMMAP_SHIFT])
+	if (!code || !Memory.BlockIsROM[(Registers.PBPC & 0xffffff) >> MEMMAP_SHIFT])
 		return FALSE;
 
-	while (pc < end)
+	/* Forward to the instruction that closes the loop. */
+	for (;;)
 	{
-		uint8_t op  = CPU.PCBase[pc];
-		uint8_t use = S9xIdleLoopOp[op];
-
-		pc += ICPU.S9xOpLengths[op];
-
-		if (!use || ++count > 8)
+		op = code[pc];
+		if (!S9xIdleLoopOp[op] || ++count > 8)
 			return FALSE;
-		if (use == 2)
-			return pc == end;
+		if (S9xIdleLoopOp[op] == 2)
+			break;
+		pc += ICPU.S9xOpLengths[op];
+		if ((pc ^ Registers.PCw) & ~MEMMAP_MASK)
+			return FALSE;
 	}
 
-	return FALSE;
+	end = pc + ICPU.S9xOpLengths[op];
+	if (op == 0x4c)
+		start = code[pc + 1] | (code[pc + 2] << 8);
+	else if (op == 0x82)
+		start = (end + (code[pc + 1] | (code[pc + 2] << 8))) & 0xffff;
+	else
+		start = (end + (int8_t) code[pc + 1]) & 0xffff;
+
+	if (start > Registers.PCw || end - start > S9X_IDLE_REACH || ((start ^ end) & ~MEMMAP_MASK))
+		return FALSE;
+
+	/* And from its first instruction up to where the CPU is. */
+	for (pc = start; pc < Registers.PCw; pc += ICPU.S9xOpLengths[op])
+	{
+		op = code[pc];
+		if (S9xIdleLoopOp[op] != 1 || ++count > 8)
+			return FALSE;
+	}
+
+	IdleLoop.Start = ICPU.ShiftedPB + start;
+	IdleLoop.End   = ICPU.ShiftedPB + end;
+	return pc == Registers.PCw;
 }
 
-/* A taken backward branch has landed on Registers.PBPC, and the
- * countdown says to look.
+/* Called before each instruction while IDLE_PROBE_FLAG is up.
  *
- * HaveState means the recorded state is the one the CPU was in at the
- * previous call, which was the previous arrival, at this same address.
- * If the trip from there to here was a run of read-only instructions
- * with no effect counted and the CPU is in that state again, the next trip does what this one did and takes as
- * long, and so does every one after it until the clock reaches the
- * next event or the point where a status register read in the trip
+ * The first call finds the loop the CPU is in, if it is in one, and
+ * records the state.  The calls after it follow the trip round.  Back
+ * at the recorded instruction, if the trip had no effect and the CPU is
+ * in the recorded state, the next trip does what this one did and takes
+ * as long, and so does every one after it until the clock reaches the
+ * next event, or the point where a status register read in the trip
  * could answer differently.  All the trips that end before that are
- * added to the clock here.  The one that reaches it is executed, so
- * an event is taken at the access it has always been taken at.
+ * added to the clock.  The one that reaches it is executed, so an event
+ * is taken at the access it has always been taken at.
  *
- * Otherwise the state is recorded for the next arrival to compare
- * against.  After S9X_IDLE_MISSES looks in a row that found a new
- * address, a trip with effects or a delay loop, the code is taken to
- * be doing work and is left alone for a number of arrivals that
- * doubles each time, up to S9X_IDLE_SKIP_MAX, until a loop collapses. */
-void S9xIdleLoopArrive (uint16_t end)
+ * The flag stays up for as long as the CPU stays in the loop, and each
+ * event starts a new recording.  An event is seen by CPU.WhichEvent
+ * having moved on: there are several to a scanline, and a trip is a few
+ * instructions.
+ *
+ * Kept out of S9xMainLoop, whose registers and size are the cost of every
+ * instruction. */
+#if defined(__GNUC__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+static void S9xIdleLoopProbe (void)
 {
-	bool plain = IdleLoop.Effects == IdleLoop.HeadEffects && IdleLoop.HeadEnd == end;
-
-	IdleLoop.Countdown = 0;
-
-	if (Registers.PBPC != IdleLoop.Head)
+	if (!IdleLoop.Armed)
 	{
-		IdleLoop.Head      = Registers.PBPC;
-		IdleLoop.HaveState = FALSE;
-		IdleLoop.Proven    = FALSE;
-		IdleLoop.Misses++;
+		if (S9xIdleLoopAllowed() && S9xIdleLoopFind())
+		{
+			IdleLoop.Armed  = TRUE;
+			IdleLoop.Misses = 0;
+			S9xIdleLoopRecord();
+			return;
+		}
 	}
-	else if (plain && IdleLoop.HaveState && S9xIdleLoopSameState() && S9xIdleLoopAllowed()
-			&& S9xIdleLoopBodyIsPlain(end))
+	else if (Registers.PBPC < IdleLoop.Start || Registers.PBPC >= IdleLoop.End || !S9xIdleLoopAllowed())
+	{
+		/* The wait is over, or an interrupt has been taken. */
+		IdleLoop.Armed = FALSE;
+		CPU.Flags     &= ~IDLE_PROBE_FLAG;
+		return;
+	}
+	else if (IdleLoop.HeadEvent != CPU.WhichEvent)
+	{
+		S9xIdleLoopRecord();
+		return;
+	}
+	else if (Registers.PBPC != IdleLoop.Regs.PBPC)
+		return;
+	else if (IdleLoop.Effects == IdleLoop.HeadEffects && S9xIdleLoopSameState())
 	{
 		int32_t trip  = CPU.Cycles - IdleLoop.HeadCycles;
 		int32_t until = CPU.NextEvent < IdleLoop.Limit ? CPU.NextEvent : IdleLoop.Limit;
@@ -360,41 +416,39 @@ void S9xIdleLoopArrive (uint16_t end)
 		if (trip > 0 && CPU.Cycles < until)
 			CPU.Cycles += ((until - 1 - CPU.Cycles) / trip) * trip;
 
-		IdleLoop.Proven = TRUE;
 		IdleLoop.Misses = 0;
-		IdleLoop.Skip   = S9X_IDLE_SKIP_MIN;
-	}
-	else if (plain && IdleLoop.HaveState)
-	{
-		/* Plain reads, but the state moved: a delay loop counting
-		 * down.  Not worth another look for a while. */
-		IdleLoop.Misses = S9X_IDLE_MISSES;
-	}
-	else
-	{
-		/* Either the first plain trip, or a trip with effects: the
-		 * one an event fell in, if this is an idle loop. */
-		if (!plain)
-			IdleLoop.Misses++;
 		S9xIdleLoopRecord();
+		return;
 	}
-
-	if (IdleLoop.Misses >= S9X_IDLE_MISSES)
+	else if (++IdleLoop.Misses < 3)
 	{
-		/* Nothing here is waiting.  The next look starts afresh. */
-		IdleLoop.Head      = S9X_IDLE_NO_HEAD;
-		IdleLoop.HaveState = FALSE;
-		IdleLoop.Proven    = FALSE;
-		IdleLoop.Misses    = 0;
-		IdleLoop.Countdown = IdleLoop.Skip;
-		if (IdleLoop.Skip < S9X_IDLE_SKIP_MAX)
-			IdleLoop.Skip = IdleLoop.Skip * 2 + 1;
+		/* A register can take a trip to settle after what it was
+		 * loaded from has changed. */
+		S9xIdleLoopRecord();
+		return;
 	}
 
-	IdleLoop.HeadEffects = IdleLoop.Effects;
-	IdleLoop.HeadCycles  = CPU.Cycles;
-	IdleLoop.HeadEnd     = end;
-	IdleLoop.Limit       = S9X_IDLE_NO_LIMIT;
+	/* This code does work.  Leave it alone for a while. */
+	IdleLoop.WorkPC    = Registers.PCw;
+	IdleLoop.WorkLines = S9X_IDLE_WORK_LINES;
+	IdleLoop.Armed     = FALSE;
+	CPU.Flags         &= ~IDLE_PROBE_FLAG;
+}
+
+/* Once a scanline: ask for a probe if the CPU is within a loop's length
+ * of where it was a scanline ago, unless a probe has found that the code
+ * here does work. */
+static INLINE void S9xIdleLoopLook (void)
+{
+	uint32_t pc = Registers.PCw;
+
+	if (pc - IdleLoop.LastPC + S9X_IDLE_REACH <= 2 * S9X_IDLE_REACH)
+	{
+		if (pc - IdleLoop.WorkPC + S9X_IDLE_REACH > 2 * S9X_IDLE_REACH || --IdleLoop.WorkLines < 0)
+			CPU.Flags |= IDLE_PROBE_FLAG;
+	}
+
+	IdleLoop.LastPC = pc;
 }
 
 /* WAI has just run and nothing has woken it.  Until an event does, each
@@ -405,7 +459,7 @@ int32_t S9xIdleLoopWaitCycles (void)
 {
 	int32_t pass = CPU.MemSpeed + TWO_CYCLES;
 
-	if (CPU.Flags || !CPU.WaitingForInterrupt || finishedFrame
+	if ((CPU.Flags & ~IDLE_PROBE_FLAG) || !CPU.WaitingForInterrupt || finishedFrame
 			|| Settings.SA1 || idle_loop_elimination_enable
 			|| !CPU.PCBase || CPU.PCBase[Registers.PCw] != 0xcb
 			|| (Registers.PCw & MEMMAP_MASK) + ICPU.S9xOpLengths[0xcb] >= MEMMAP_BLOCK_SIZE
@@ -486,6 +540,9 @@ void S9xMainLoop (void)
 					}
 				}
 
+				if (CPU.Flags & IDLE_PROBE_FLAG)
+					S9xIdleLoopProbe();
+
 				if (CPU.Flags & SCAN_KEYS_FLAG)
 					break;
 
@@ -544,7 +601,9 @@ void S9xMainLoop (void)
 		}
 		else
 		{
-			finishedFrame = false;
+			finishedFrame   = false;
+			CPU.Flags      &= ~IDLE_PROBE_FLAG;
+			IdleLoop.Armed  = FALSE;
 			break;
 		}
 	} while (!finishedFrame);
@@ -1177,11 +1236,11 @@ void S9xDoHEventProcessing (void)
 {
 	uint8_t tmp;
 
-	S9X_BUS_EFFECT();
 
 	switch (CPU.WhichEvent)
 	{
 		case HC_HBLANK_START_EVENT:
+			S9xIdleLoopLook();
 			if (PPU.HTimerPosition == Timings.HBlankStart)
 				S9xCheckMissingHTimerPosition();
 			S9xReschedule();

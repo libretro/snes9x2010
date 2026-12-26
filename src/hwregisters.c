@@ -212,23 +212,8 @@ HWREG_NOINLINE uint8_t S9xGetByteFromRegister(uint8_t *GetAddress, uint32_t Addr
    uint8_t	byte;
    int32_t    speed    = memory_speed(Address);
 
-   /* Two status registers a game polls while it waits answer from the
-    * clock and change nothing a second read would see.  Every other
-    * access here counts as an effect. */
-   if ((intptr_t) GetAddress == MAP_CPU && (Address & 0xffff) == 0x4212)
-   {
-      int32_t change = S9X_IDLE_NO_LIMIT;
-
-      if (CPU.Cycles < Timings.HBlankEnd)
-         change = Timings.HBlankEnd;
-      else if (CPU.Cycles < Timings.HBlankStart)
-         change = Timings.HBlankStart;
-      if (change < IdleLoop.Limit)
-         IdleLoop.Limit = change;
-   }
-   else if ((intptr_t) GetAddress != MAP_CPU || (Address & 0xffff) != 0x4210
-         || Memory.FillRAM[0x4210] != 2)
-      S9X_BUS_EFFECT();
+   if (CPU.Flags & IDLE_PROBE_FLAG)
+      S9xIdleLoopRead(GetAddress, Address);
 
    switch ((intptr_t) GetAddress)
    {
@@ -328,7 +313,8 @@ HWREG_NOINLINE uint16_t S9xGetWordFromRegister(uint8_t *GetAddress, uint32_t Add
 	uint16_t word;
 	int32_t  speed = memory_speed(Address);
 
-	S9X_BUS_EFFECT();
+	if (CPU.Flags & IDLE_PROBE_FLAG)
+		IdleLoop.Effects++;
 
 	switch ((intptr_t) GetAddress)
 	{
@@ -479,8 +465,6 @@ HWREG_NOINLINE void S9xSetByteToRegister(uint8_t Byte, uint8_t *SetAddress, uint
 {
 	int32_t speed = memory_speed(Address);
 
-	S9X_BUS_EFFECT();
-
 	switch ((intptr_t) SetAddress)
 	{
 		case MAP_CPU:
@@ -553,8 +537,6 @@ HWREG_NOINLINE void S9xSetByteToRegister(uint8_t Byte, uint8_t *SetAddress, uint
 HWREG_NOINLINE void S9xSetWordToRegister_Write0(uint16_t Word, uint8_t *SetAddress, uint32_t Address)
 {
 	int32_t speed = memory_speed(Address);
-
-	S9X_BUS_EFFECT();
 
 	switch ((intptr_t) SetAddress)
 	{
@@ -685,8 +667,6 @@ HWREG_NOINLINE void S9xSetWordToRegister_Write0(uint16_t Word, uint8_t *SetAddre
 HWREG_NOINLINE void S9xSetWordToRegister_Write1(uint16_t Word, uint8_t *SetAddress, uint32_t Address)
 {
 	int32_t speed = memory_speed(Address);
-
-	S9X_BUS_EFFECT();
 
 	switch ((intptr_t) SetAddress)
 	{

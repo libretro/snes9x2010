@@ -294,18 +294,12 @@ static void Op##OP (void) \
 	newPC.W = REL##_J(); \
 	if (COND) \
 	{ \
-		uint16_t	fromPC = Registers.PCw; \
-		(void) fromPC; \
 		AddCycles(ONE_CYCLE); \
 		BRANCH_PCH_CHECK(E, newPC) \
 		if ((Registers.PCw & ~MEMMAP_MASK) != (newPC.W & ~MEMMAP_MASK)) \
-			S9xSetPCBaseBranch(ICPU.ShiftedPB + newPC.W); \
+			S9xSetPCBase(ICPU.ShiftedPB + newPC.W); \
 		else \
 			Registers.PCw = newPC.W; \
-		if (newPC.W < fromPC) \
-		{ \
-			IDLE_LOOP_ARRIVE(fromPC); \
-		} \
 	} \
 }
 
@@ -316,19 +310,13 @@ static void Op##OP (void) \
 	newPC.W = REL##_J(); \
 	if (COND) \
 	{ \
-		uint16_t	fromPC = Registers.PCw; \
-		(void) fromPC; \
 		AddCycles(ONE_CYCLE); \
 		if ((E) && Registers.PCh != newPC.B.h) \
 			AddCycles(ONE_CYCLE); \
 		if ((Registers.PCw & ~MEMMAP_MASK) != (newPC.W & ~MEMMAP_MASK)) \
-			S9xSetPCBaseBranch(ICPU.ShiftedPB + newPC.W); \
+			S9xSetPCBase(ICPU.ShiftedPB + newPC.W); \
 		else \
 			Registers.PCw = newPC.W; \
-		if (newPC.W < fromPC) \
-		{ \
-			IDLE_LOOP_ARRIVE(fromPC); \
-		} \
 	} \
 }
 
@@ -338,14 +326,7 @@ static void Op##OP (void) \
 #define jOP(OP, ADDR) \
 static void Op##OP (void) \
 { \
-	uint16_t	toPC   = (uint16_t) ADDR##_J(); \
-	uint16_t	fromPC = Registers.PCw; \
-	(void) fromPC; \
-	S9xSetPCBaseBranch(ICPU.ShiftedPB + toPC); \
-	if (toPC < fromPC) \
-	{ \
-		IDLE_LOOP_ARRIVE(fromPC); \
-	} \
+	S9xSetPCBase(ICPU.ShiftedPB + ((uint16_t) ADDR##_J())); \
 }
 
 #define jOPL(OP, ADDR) \

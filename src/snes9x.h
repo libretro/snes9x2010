@@ -299,6 +299,7 @@ void S9xSetStreamBuffer(uint8_t *buffer, uint64_t size);
 #define NMI_FLAG			128	/* CPU */
 #define IRQ_FLAG			2048	/* CPU */
 #define HALTED_FLAG			4096	/* APU */
+#define IDLE_PROBE_FLAG			8192	/* CPU, never set between frames */
 
 extern bool overclock_cycles;
 extern int one_c, slow_one_c, two_c;
@@ -329,29 +330,32 @@ struct SCPUState
 /* Idle loop collapsing.
  *
  * A game waiting for the next interrupt runs the same few instructions
- * over and over, reading memory that nothing is changing.  When the
- * CPU arrives twice at the same backward branch target in the same
- * state, with nothing in between but plain memory reads, every further
- * trip round is the same trip until the next event; those trips are
- * added to the clock instead of executed.  See S9xIdleLoopRepeat().
+ * over and over, reading memory that nothing is changing.  When a trip
+ * round such a loop brings the CPU back to the same instruction in the
+ * same state, every further trip is the same trip until the next event;
+ * those trips are added to the clock instead of executed.
  *
- * The loop body is decoded: it has to be a straight run of instructions
- * that cannot write.  Effects counts what decoding cannot see: an
- * access outside directly mapped memory, an event, an interrupt.  A
- * trip through such a body that leaves the count alone was plain reads.
+ * Once a scanline, if the CPU is within a loop's length of where it was
+ * a scanline ago, IDLE_PROBE_FLAG is set in CPU.Flags, and the main loop
+ * calls S9xIdleLoopProbe() before each instruction while the flag is up.
+ * With the flag down no instruction does anything for this.
  *
- * A read of a status register that only reports the time is a plain
- * read as long as the answer cannot change: Limit is the earliest
- * point on the clock at which one read in the last trip could. */
+ * Effects counts what decoding the loop cannot see, a read that leaves
+ * directly mapped memory.  A read of a status register that only reports
+ * the time is a plain read as long as the answer cannot change: Limit is
+ * the earliest point on the clock at which one read in the last trip
+ * could. */
 struct SIdleLoop
 {
 	uint32_t	Effects;
-	uint32_t	Head;
 	uint32_t	HeadEffects;
+	uint32_t	Start;
+	uint32_t	End;
+	uint32_t	LastPC;
 	int32_t	HeadCycles;
 	int32_t	Limit;
-	int32_t	Countdown;
-	int32_t	Skip;
+	uint32_t	WorkPC;
+	int32_t	WorkLines;
 	uint32_t	Flags;
 	int32_t	IRQPending;
 	struct SRegisters	Regs;
@@ -359,18 +363,15 @@ struct SIdleLoop
 	uint8_t	OpenBus;
 	uint8_t	IRQActive;
 	uint8_t	WaitingForInterrupt;
-	uint8_t	HaveState;
-	uint8_t	Proven;
+	uint8_t	HeadEvent;
+	uint8_t	Armed;
 	uint8_t	Misses;
-	uint16_t	HeadEnd;
 };
 
-#define S9X_IDLE_NO_HEAD	0xffffffff
 #define S9X_IDLE_NO_LIMIT	0x7fffffff
-#define S9X_IDLE_SKIP_MIN	15
-#define S9X_IDLE_SKIP_MAX	1023
-#define S9X_IDLE_MISSES		4
-#define S9X_BUS_EFFECT()	(IdleLoop.Effects++)
+#define S9X_IDLE_NO_PC		0x80000000
+#define S9X_IDLE_WORK_LINES	262
+#define S9X_IDLE_REACH		24	/* longest loop, in bytes */
 
 #define HC_HBLANK_START_EVENT	1
 #define HC_IRQ_1_3_EVENT	2
