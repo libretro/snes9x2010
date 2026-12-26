@@ -71,6 +71,25 @@ the frames and samples must come out exactly as if it had not.
 - The ROM `tools/gen_framehash_rom.c` writes waits all three ways the
   core collapses. Its digests are the test.
 
+## The render thread
+
+- **It has to be given work while the CPU still has some.** The frame is
+  due when its last line is done, so `S9xRenderAhead` hands over every
+  `S9X_RT_LINES` lines. A span that only ends on a register write is the
+  whole frame at the moment it is wanted.
+- **Neither side parks inside a frame.** A park and a wake take longer
+  than drawing a span. The renderer parks once, between frames.
+- **What the two threads write lives on different cache lines**
+  (`S9X_CACHE_PAD`, `render_sync`). A global the renderer writes next to
+  one the CPU reads costs more than the thread gains.
+- **Memory the renderer uses is touched on the renderer**, the depth
+  buffer clear included: it goes with the frame's first span.
+- **A span carries or owns what it is drawn from.** The renderer reads no
+  `PPU`, `IPPU` or `FillRAM` that the CPU can change; run the thread
+  sanitizer with `--option snes9x_2010_threaded_ppu=enabled`.
+- **Time it with `framehash --bench` by the wall figure.** The CPU figure
+  adds both threads together.
+
 ## SIMD above the baseline
 
 - **The build does not require more than SSE2.** A renderer for a newer

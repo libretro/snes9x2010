@@ -293,7 +293,6 @@ struct InternalPPU
 	uint8_t	FirstVRAMRead;
 #endif
 	uint8_t	OBJChanged;
-	uint8_t	DirectColourMapsNeedRebuild;
 	uint8_t	Interlace;
 	uint8_t	InterlaceOBJ;
 	uint8_t	PseudoHires;
@@ -570,10 +569,17 @@ struct SRenderRegs
    /* Whether this span has to rebuild the object lists before it draws,
     * and the line whose range-over flags it accumulates. That line is
     * the end of the span before it, which is what the accumulation has
-    * always used. */
+    * always used; S9X_RTO_NONE when the lines after it belong to the
+    * same accumulation. */
    uint8_t   SetupOBJ;
    uint32_t  RTOLine;
+
+   /* Bytes of both depth buffers to clear first: the frame's first span
+    * does it, on the core that is about to read and write them. */
+   uint32_t  ClearDepth;
 };
+
+#define S9X_RTO_NONE 0xffffffff
 
 #define S9xRenderFillRAM(addr) (S9xCurRenderRegs->FillRAM[(addr) - 0x2100])
 
@@ -589,7 +595,11 @@ void S9xRenderDrain (void);
 #if defined(HAVE_THREADS)
 void S9xRenderThreadStart(void);
 void S9xRenderThreadStop(void);
+void S9xRenderFrameBegin(void);
+void S9xRenderFrameEnd(void);
+void S9xRenderAhead (uint32_t line);
 #endif
+void S9xRenderClearDepth (size_t bytes);
 void S9xRecordPaletteWrite (unsigned idx);
 void S9xRecordObjectWrite (unsigned idx);
 void S9xResyncRenderTables (void);
@@ -599,6 +609,17 @@ void S9xSnapshotRenderGeometry (struct SRenderRegs *out);
 	if (IPPU.PreviousLine != IPPU.CurrentLine) \
 		S9xUpdateScreen();
 
+/* Kept between what the render thread writes and what the CPU thread
+ * uses.  Two threads writing and reading different fields of one cache
+ * line pass the line back and forth as if they shared the field: with
+ * Timings next to the end of GFX, every event the CPU ran waited for the
+ * renderer's core.  Two lines, for prefetchers that fetch in pairs. */
+#define S9X_CACHE_PAD	128
+
+/* GFX and BG are the renderer's working state.  They start on a cache
+ * line and are padded at the end only: padding in front would move every
+ * field past the reach of a one-byte displacement, which makes the tile
+ * renderers bigger and 1-2% of a frame slower. */
 struct SGFX
 {
 	struct
@@ -651,6 +672,8 @@ struct SGFX
 	uint8_t	DoInterlace;
 	uint8_t	InterlaceFrame;
 	uint8_t	ClipColors;
+
+	uint8_t	PadTail[S9X_CACHE_PAD];
 };
 
 struct SBG
@@ -680,6 +703,8 @@ struct SBG
 	uint8_t	InterlaceLine;
 
 	uint8_t	DirectColourMode;
+
+	uint8_t	PadTail[S9X_CACHE_PAD];
 };
 
 struct SLineData

@@ -334,4 +334,13 @@ S9X_ACCESS_INLINE void s9x_write_3word (void *s, uint32_t d)
 
 #endif
 
+/* Starts a global on a cache line of its own. */
+#if defined(__GNUC__) || defined(__clang__)
+#define S9X_CACHE_ALIGN __attribute__((aligned(64)))
+#elif defined(_MSC_VER)
+#define S9X_CACHE_ALIGN __declspec(align(64))
+#else
+#define S9X_CACHE_ALIGN
+#endif
+
 #endif

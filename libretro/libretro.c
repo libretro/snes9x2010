@@ -2176,8 +2176,10 @@ bool retro_load_game(const struct retro_game_info *game)
 
 #if defined(HAVE_THREADS)
 	/* After check_variables, which is what reads the option: retro_init
-	   runs before the frontend has answered for any of them. */
-	if (threaded_ppu_pref)
+	   runs before the frontend has answered for any of them.  An HD
+	   pack's hooks read GFX as each tile is drawn, so with one loaded
+	   the drawing stays on this thread. */
+	if (threaded_ppu_pref && !S9xHdPackRecording())
 		S9xRenderThreadStart();
 #endif
 

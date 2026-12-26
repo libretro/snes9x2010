@@ -602,16 +602,20 @@ static INLINE uint16x8_t tile_z2x1_sd_select_mask_neon(uint8x8_t sdb8)
 static uint16_t	DirectColourMaps[8][256];
 static const uint16_t BlackColourMap[256] = {0};
 
+/* The brightness the maps were built for, which is all they depend on.
+ * The renderer's own: a span says which brightness it is drawn at. */
+static uint8_t	DirectColourBrightness = 0xff;
+
 static void S9xBuildDirectColourMaps (void)
 {
-   uint32_t p, c;
-	IPPU.XB = mul_brightness[S9xCurRenderRegs->Brightness];
+	const uint8_t *xb = mul_brightness[S9xCurRenderRegs->Brightness];
+	uint32_t p, c;
 
 	for (p = 0; p < 8; p++)
 		for (c = 0; c < 256; c++)
-			DirectColourMaps[p][c] = BUILD_PIXEL(IPPU.XB[((c & 7) << 2) | ((p & 1) << 1)], IPPU.XB[((c & 0x38) >> 1) | (p & 2)], IPPU.XB[((c & 0xc0) >> 3) | (p & 4)]);
+			DirectColourMaps[p][c] = BUILD_PIXEL(xb[((c & 7) << 2) | ((p & 1) << 1)], xb[((c & 0x38) >> 1) | (p & 2)], xb[((c & 0xc0) >> 3) | (p & 4)]);
 
-	IPPU.DirectColourMapsNeedRebuild = FALSE;
+	DirectColourBrightness = S9xCurRenderRegs->Brightness;
 }
 
 /* Tile rendering bit-shuffle tables.
@@ -1080,7 +1084,7 @@ static uint8_t ConvertTile4h_even (uint8_t *pCache, uint32_t TileAddr, uint32_t 
    GFX.RealScreenColors = &S9xCurRenderRegs->ScreenColors[((Tile >> BG.PaletteShift) & BG.PaletteMask) + BG.StartPalette]; \
 	if (BG.DirectColourMode) \
 	{ \
-		if (IPPU.DirectColourMapsNeedRebuild) \
+		if (DirectColourBrightness != S9xCurRenderRegs->Brightness) \
 			S9xBuildDirectColourMaps(); \
 		GFX.RealScreenColors = DirectColourMaps[(Tile >> 10) & 7]; \
 	} \
@@ -14125,7 +14129,7 @@ static void DrawMode7BG1_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -14206,7 +14210,7 @@ static void DrawMode7BG1Add_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -14287,7 +14291,7 @@ static void DrawMode7BG1AddBrightness_Normal1x1 (uint32_t Left, uint32_t Right, 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -14368,7 +14372,7 @@ static void DrawMode7BG1AddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -14449,7 +14453,7 @@ static void DrawMode7BG1AddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -14530,7 +14534,7 @@ static void DrawMode7BG1AddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t Rig
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -14611,7 +14615,7 @@ static void DrawMode7BG1Sub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -14692,7 +14696,7 @@ static void DrawMode7BG1SubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -14773,7 +14777,7 @@ static void DrawMode7BG1SubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -14868,7 +14872,7 @@ static void DrawMode7BG1_Normal2x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -14949,7 +14953,7 @@ static void DrawMode7BG1Add_Normal2x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -15030,7 +15034,7 @@ static void DrawMode7BG1AddBrightness_Normal2x1 (uint32_t Left, uint32_t Right, 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -15111,7 +15115,7 @@ static void DrawMode7BG1AddF1_2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -15192,7 +15196,7 @@ static void DrawMode7BG1AddS1_2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -15273,7 +15277,7 @@ static void DrawMode7BG1AddS1_2Brightness_Normal2x1 (uint32_t Left, uint32_t Rig
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -15354,7 +15358,7 @@ static void DrawMode7BG1Sub_Normal2x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -15435,7 +15439,7 @@ static void DrawMode7BG1SubF1_2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -15516,7 +15520,7 @@ static void DrawMode7BG1SubS1_2_Normal2x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -15611,7 +15615,7 @@ static void DrawMode7BG1_Hires (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -15692,7 +15696,7 @@ static void DrawMode7BG1Add_Hires (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -15773,7 +15777,7 @@ static void DrawMode7BG1AddBrightness_Hires (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -15854,7 +15858,7 @@ static void DrawMode7BG1AddF1_2_Hires (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -15935,7 +15939,7 @@ static void DrawMode7BG1AddS1_2_Hires (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -16016,7 +16020,7 @@ static void DrawMode7BG1AddS1_2Brightness_Hires (uint32_t Left, uint32_t Right, 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -16097,7 +16101,7 @@ static void DrawMode7BG1Sub_Hires (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -16178,7 +16182,7 @@ static void DrawMode7BG1SubF1_2_Hires (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -16259,7 +16263,7 @@ static void DrawMode7BG1SubS1_2_Hires (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -18437,7 +18441,7 @@ static void DrawMode7MosaicBG1_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -18563,7 +18567,7 @@ static void DrawMode7MosaicBG1Add_Normal1x1 (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -18689,7 +18693,7 @@ static void DrawMode7MosaicBG1AddBrightness_Normal1x1 (uint32_t Left, uint32_t R
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -18815,7 +18819,7 @@ static void DrawMode7MosaicBG1AddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -18941,7 +18945,7 @@ static void DrawMode7MosaicBG1AddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -19067,7 +19071,7 @@ static void DrawMode7MosaicBG1AddS1_2Brightness_Normal1x1 (uint32_t Left, uint32
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -19193,7 +19197,7 @@ static void DrawMode7MosaicBG1Sub_Normal1x1 (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -19319,7 +19323,7 @@ static void DrawMode7MosaicBG1SubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -19445,7 +19449,7 @@ static void DrawMode7MosaicBG1SubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -19585,7 +19589,7 @@ static void DrawMode7MosaicBG1_Normal2x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -19711,7 +19715,7 @@ static void DrawMode7MosaicBG1Add_Normal2x1 (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -19837,7 +19841,7 @@ static void DrawMode7MosaicBG1AddBrightness_Normal2x1 (uint32_t Left, uint32_t R
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -19963,7 +19967,7 @@ static void DrawMode7MosaicBG1AddF1_2_Normal2x1 (uint32_t Left, uint32_t Right, 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -20089,7 +20093,7 @@ static void DrawMode7MosaicBG1AddS1_2_Normal2x1 (uint32_t Left, uint32_t Right, 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -20215,7 +20219,7 @@ static void DrawMode7MosaicBG1AddS1_2Brightness_Normal2x1 (uint32_t Left, uint32
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -20341,7 +20345,7 @@ static void DrawMode7MosaicBG1Sub_Normal2x1 (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -20467,7 +20471,7 @@ static void DrawMode7MosaicBG1SubF1_2_Normal2x1 (uint32_t Left, uint32_t Right, 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -20593,7 +20597,7 @@ static void DrawMode7MosaicBG1SubS1_2_Normal2x1 (uint32_t Left, uint32_t Right, 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -20733,7 +20737,7 @@ static void DrawMode7MosaicBG1_Hires (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -20859,7 +20863,7 @@ static void DrawMode7MosaicBG1Add_Hires (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -20985,7 +20989,7 @@ static void DrawMode7MosaicBG1AddBrightness_Hires (uint32_t Left, uint32_t Right
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -21111,7 +21115,7 @@ static void DrawMode7MosaicBG1AddF1_2_Hires (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -21237,7 +21241,7 @@ static void DrawMode7MosaicBG1AddS1_2_Hires (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -21363,7 +21367,7 @@ static void DrawMode7MosaicBG1AddS1_2Brightness_Hires (uint32_t Left, uint32_t R
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -21489,7 +21493,7 @@ static void DrawMode7MosaicBG1Sub_Hires (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -21615,7 +21619,7 @@ static void DrawMode7MosaicBG1SubF1_2_Hires (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -21741,7 +21745,7 @@ static void DrawMode7MosaicBG1SubS1_2_Hires (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -25212,7 +25216,7 @@ static void DrawMode7BG1HR_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -25378,7 +25382,7 @@ static void DrawMode7BG1HRAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -25544,7 +25548,7 @@ static void DrawMode7BG1HRAddBrightness_Normal1x1 (uint32_t Left, uint32_t Right
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -25710,7 +25714,7 @@ static void DrawMode7BG1HRAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -25876,7 +25880,7 @@ static void DrawMode7BG1HRAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -26042,7 +26046,7 @@ static void DrawMode7BG1HRAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t R
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -26208,7 +26212,7 @@ static void DrawMode7BG1HRSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -26374,7 +26378,7 @@ static void DrawMode7BG1HRSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -26540,7 +26544,7 @@ static void DrawMode7BG1HRSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -28222,7 +28226,7 @@ static void DrawMode7BG1HR4X_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -28370,7 +28374,7 @@ static void DrawMode7BG1HR4XAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -28518,7 +28522,7 @@ static void DrawMode7BG1HR4XAddBrightness_Normal1x1 (uint32_t Left, uint32_t Rig
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -28666,7 +28670,7 @@ static void DrawMode7BG1HR4XAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -28814,7 +28818,7 @@ static void DrawMode7BG1HR4XAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -28962,7 +28966,7 @@ static void DrawMode7BG1HR4XAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -29110,7 +29114,7 @@ static void DrawMode7BG1HR4XSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -29258,7 +29262,7 @@ static void DrawMode7BG1HR4XSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -29406,7 +29410,7 @@ static void DrawMode7BG1HR4XSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -30927,7 +30931,7 @@ static void DrawMode7BG1BL_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -31063,7 +31067,7 @@ static void DrawMode7BG1BLAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -31199,7 +31203,7 @@ static void DrawMode7BG1BLAddBrightness_Normal1x1 (uint32_t Left, uint32_t Right
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -31335,7 +31339,7 @@ static void DrawMode7BG1BLAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -31471,7 +31475,7 @@ static void DrawMode7BG1BLAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -31607,7 +31611,7 @@ static void DrawMode7BG1BLAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t R
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -31743,7 +31747,7 @@ static void DrawMode7BG1BLSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -31879,7 +31883,7 @@ static void DrawMode7BG1BLSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -32015,7 +32019,7 @@ static void DrawMode7BG1BLSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int 
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -33395,7 +33399,7 @@ static void DrawMode7BG1BL4X_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -33508,7 +33512,7 @@ static void DrawMode7BG1BL4XAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -33621,7 +33625,7 @@ static void DrawMode7BG1BL4XAddBrightness_Normal1x1 (uint32_t Left, uint32_t Rig
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -33734,7 +33738,7 @@ static void DrawMode7BG1BL4XAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -33847,7 +33851,7 @@ static void DrawMode7BG1BL4XAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -33960,7 +33964,7 @@ static void DrawMode7BG1BL4XAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -34073,7 +34077,7 @@ static void DrawMode7BG1BL4XSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -34186,7 +34190,7 @@ static void DrawMode7BG1BL4XSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -34299,7 +34303,7 @@ static void DrawMode7BG1BL4XSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -35449,7 +35453,7 @@ static void DrawMode7BG1BL1X_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -35548,7 +35552,7 @@ static void DrawMode7BG1BL1XAdd_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -35647,7 +35651,7 @@ static void DrawMode7BG1BL1XAddBrightness_Normal1x1 (uint32_t Left, uint32_t Rig
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -35746,7 +35750,7 @@ static void DrawMode7BG1BL1XAddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -35845,7 +35849,7 @@ static void DrawMode7BG1BL1XAddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -35944,7 +35948,7 @@ static void DrawMode7BG1BL1XAddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -36043,7 +36047,7 @@ static void DrawMode7BG1BL1XSub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -36142,7 +36146,7 @@ static void DrawMode7BG1BL1XSubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }
@@ -36241,7 +36245,7 @@ static void DrawMode7BG1BL1XSubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, in
     GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
     if ((S9xRenderFillRAM(0x2130) & 1))
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }

@@ -110,7 +110,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "snes9x_2010_threaded_ppu",
       "Threaded Renderer",
       NULL,
-      "Draw the picture on a second thread, a scanline range at a time, while the CPU runs on. Output is identical either way. Worth it where there is a spare core to draw on; on a single-core machine it only adds the cost of handing work across. Changing this takes effect on the next content load.",
+      "Draw the picture on a second thread, a few scanlines at a time, while the CPU runs on. Output and latency are the same either way. Faster where there is a spare core to draw on, most of all in games with hires or many layers; on a single-core machine it only adds the cost of handing work across. Changing this takes effect on the next content load.",
       NULL,
       NULL,
       {

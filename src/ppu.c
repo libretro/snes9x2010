@@ -246,7 +246,6 @@ uint8_t S9xGraphicsInit (void)
 	GFX.InterlaceFrame = 0;
 	GFX.RealPPL = GFX.Pitch >> 1;
 	IPPU.OBJChanged = TRUE;
-	IPPU.DirectColourMapsNeedRebuild = TRUE;
 	S9xFixColourBrightness();
 
 	GFX.X2   = (uint16_t *) malloc(sizeof(uint16_t) * 0x10000);
@@ -2101,6 +2100,20 @@ static INLINE void RenderScreen (uint8_t sub)
  */
 #define S9X_SPAN_QUEUE 272
 
+/* The counters, by the side that writes them, each side's on cache
+ * lines of its own. */
+static struct
+{
+   uint8_t             pad0[S9X_CACHE_PAD];
+   retro_atomic_size_t recorded;   /* CPU: spans published          */
+   retro_atomic_size_t updates;    /* CPU: table updates published  */
+   retro_atomic_int_t  frame;      /* CPU: a frame is being drawn   */
+   uint8_t             pad1[S9X_CACHE_PAD];
+   retro_atomic_size_t drawn;      /* renderer: spans drawn         */
+   retro_atomic_size_t applied;    /* renderer: updates applied     */
+   uint8_t             pad2[S9X_CACHE_PAD];
+} render_sync;
+
 #if defined(HAVE_THREADS)
 /* The renderer on its own thread.
  *
@@ -2115,30 +2128,38 @@ static INLINE void RenderScreen (uint8_t sub)
  * when it has drawn everything owed, the CPU when it needs a barrier
  * and the renderer is behind.  Notifying with nobody parked costs a
  * handful of nanoseconds, which is why it is done unconditionally. */
-static retro_atomic_size_t rt_recorded;
-static retro_atomic_size_t rt_drawn;
+#define rt_recorded render_sync.recorded
+#define rt_drawn    render_sync.drawn
+#define rt_frame    render_sync.frame
 static retro_eventcount_t  rt_work;    /* a span was published   */
 static retro_eventcount_t  rt_done;    /* a span was drawn       */
 static retro_atomic_int_t  rt_quit;
 static sthread_t          *rt_thread;
 static int                 rt_running;
+static int                 rt_ahead;   /* there is a core to run ahead on */
 
-/* How many times a side re-reads the other's counter before it parks.
+/* When a side parks.
  *
- * Parking costs a syscall and waking costs another, and a span is
- * usually a few microseconds behind the counter that publishes it, so
- * a waiter that looks again a few times often finds its work without
- * going near the kernel.  It also has to be a caller-side loop rather
- * than something the eventcount does: the futex backend commits
- * straight to FUTEX_WAIT, and the asymmetric eventcount, which is the
- * reason to want this, pays a process-wide barrier inside
- * prepare_wait.  Both are reached only once the spin has given up.
+ * Parking costs a system call and being woken costs another, and the
+ * trip through the scheduler takes longer than drawing a span does: a
+ * frame that parks a few times has lost what the second core gains it.
+ * So neither side parks while a frame is being drawn.  The renderer
+ * turns between spans for as long as rt_frame says more are coming, and
+ * the CPU turns at a barrier, because the renderer is awake and working
+ * on what it waits for.  Between frames, when nothing is coming until
+ * the frontend asks for the next one, the renderer parks at once.
  *
- * S9X_RT_SPIN is a starting number, not a measured one: it wants
- * choosing against a real core on real content.  Zero disables the
- * spin, which is what a single core gets, where the other side cannot
- * run while this one turns and every iteration is waste. */
-#define S9X_RT_SPIN 256
+ * S9X_RT_SPIN bounds the turning for the case where the other side has
+ * lost its core to something else; past it a waiter parks.  A single
+ * core never turns, since the other side cannot run while it does. */
+#define S9X_RT_SPIN 0x40000
+
+/* How many scanlines the CPU records before it hands them over.  A span
+ * otherwise ends where a register write ends it, and in most games none
+ * does: the whole frame becomes one span at the bottom of the screen,
+ * which is when it is due.  Fewer lines overlap more of the frame and
+ * cut more tiles in two. */
+#define S9X_RT_LINES 16
 static unsigned rt_spin;
 #endif
 
@@ -2167,8 +2188,8 @@ static struct SRenderUpdate upd_queue[S9X_UPDATE_QUEUE];
 /* Written by the CPU, read by whoever is drawing: the entries go in
  * before the counter that publishes them and are read after the
  * counter that claims them. */
-static retro_atomic_size_t  upd_recorded;
-static retro_atomic_size_t  upd_applied;
+#define upd_recorded render_sync.updates
+#define upd_applied  render_sync.applied
 static uint16_t             rs_palette[256];
 static struct SOBJ          rs_obj[128];
 
@@ -2696,6 +2717,12 @@ static void S9xRenderSpan (void)
 	int clip;
 	uint32_t Offset;
 
+	if (S9xCurRenderRegs->ClearDepth)
+	{
+		memset(GFX.ZBuffer,    0, S9xCurRenderRegs->ClearDepth);
+		memset(GFX.SubZBuffer, 0, S9xCurRenderRegs->ClearDepth);
+	}
+
 	/* The renderer's own copy; see SRenderRegs.FixedColour. */
 	GFX.FixedColour = S9xCurRenderRegs->FixedColour;
 
@@ -2703,7 +2730,8 @@ static void S9xRenderSpan (void)
 		SetupOBJ();
 
 	/* XXX: Check ForceBlank? Or anything else? */
-	PPU.RangeTimeOver |= GFX.OBJLines[S9xCurRenderRegs->RTOLine].RTOFlags;
+	if (S9xCurRenderRegs->RTOLine != S9X_RTO_NONE)
+		PPU.RangeTimeOver |= GFX.OBJLines[S9xCurRenderRegs->RTOLine].RTOFlags;
 
 	if (!S9xCurRenderRegs->ForcedBlanking)
 	{
@@ -2769,20 +2797,20 @@ static void S9xRenderThread(void *unused)
          if (retro_atomic_load_acquire_int(&rt_quit))
             return;
 
-         for (spin = 0; spin < rt_spin; spin++)
+         for (spin = 0; spin < rt_spin && retro_atomic_load_acquire_int(&rt_frame); spin++)
          {
-            if (retro_atomic_load_acquire_size(&rt_recorded) != drawn
-                  || retro_atomic_load_acquire_int(&rt_quit))
+            if (retro_atomic_load_acquire_size(&rt_recorded) != drawn)
                break;
             retro_cpu_relax();
          }
-         if (spin < rt_spin)
+         if (retro_atomic_load_acquire_size(&rt_recorded) != drawn)
             continue;
 
          key = retro_eventcount_prepare_wait(&rt_work);
 
          if (retro_atomic_load_acquire_size(&rt_recorded) != drawn
-               || retro_atomic_load_acquire_int(&rt_quit))
+               || retro_atomic_load_acquire_int(&rt_quit)
+               || (spin < rt_spin && retro_atomic_load_acquire_int(&rt_frame)))
          {
             retro_eventcount_cancel_wait(&rt_work);
             continue;
@@ -2817,7 +2845,10 @@ void S9xRenderThreadStart(void)
    retro_atomic_size_init(&rt_drawn,    span_drawn);
    retro_atomic_int_init(&rt_quit, 0);
 
-   rt_spin = (cpu_features_get_core_amount() > 1) ? S9X_RT_SPIN : 0;
+   retro_atomic_int_init(&rt_frame, 0);
+
+   rt_ahead = cpu_features_get_core_amount() > 1;
+   rt_spin  = rt_ahead ? S9X_RT_SPIN : 0;
 
    if (!retro_eventcount_init(&rt_work))
       return;
@@ -2851,6 +2882,23 @@ void S9xRenderThreadStop(void)
    retro_eventcount_free(&rt_work);
    rt_thread  = NULL;
    rt_running = 0;
+}
+
+/* A frame has begun: spans follow, so have the renderer awake for the
+ * first of them. */
+void S9xRenderFrameBegin(void)
+{
+   if (!rt_running || !rt_ahead)
+      return;
+   retro_atomic_store_release_int(&rt_frame, 1);
+   retro_eventcount_notify(&rt_work);
+}
+
+/* The frame's last span is drawn. */
+void S9xRenderFrameEnd(void)
+{
+   if (rt_running)
+      retro_atomic_store_release_int(&rt_frame, 0);
 }
 #endif
 
@@ -2926,7 +2974,22 @@ void S9xRenderDrain (void)
    S9xCurRenderRegs = &S9xRenderRegs;
 }
 
-void S9xUpdateScreen (void)
+/* The line whose range-over flags the next span accumulates. */
+static uint32_t rto_line;
+
+/* What the next span clears of the depth buffers. */
+static uint32_t clear_depth;
+
+void S9xRenderClearDepth (size_t bytes)
+{
+	clear_depth = (uint32_t) bytes;
+}
+
+/* Record the lines since the last span.  ahead is set when nothing ended
+ * the span but the wish to have it drawn early: the lines after it go on
+ * under the same registers, and what is counted once a span, the
+ * range-over accumulation, waits for the span that ends them. */
+static void S9xRecordSpan (bool ahead)
 {
    /* Taken here for now, so the snapshot and the live registers are
     * the same thing and the change is provably inert.  It moves to the
@@ -2941,20 +3004,24 @@ void S9xUpdateScreen (void)
 
 	/* Both of these used to happen here and now happen when the span is
 	   drawn, so what they depend on is latched instead.  The range-over
-	   line is sampled before GFX.EndY moves, because the accumulation
-	   has always used the end of the previous span. */
+	   line is the end of the previous span, which is what the
+	   accumulation has always used. */
 	S9xRenderRegs.SetupOBJ = (IPPU.OBJChanged || IPPU.InterlaceOBJ);
-	S9xRenderRegs.RTOLine  = GFX.EndY;
+	S9xRenderRegs.RTOLine  = ahead ? S9X_RTO_NONE : rto_line;
 	IPPU.OBJChanged        = FALSE;
 
 	GFX.StartY = IPPU.PreviousLine;
 	if ((GFX.EndY = IPPU.CurrentLine - 1) >= PPU.ScreenHeight)
 		GFX.EndY = PPU.ScreenHeight - 1;
+	if (!ahead)
+		rto_line = GFX.EndY;
 
 	if (!PPU.ForcedBlanking)
 		S9xPromoteResolution();
 
 	S9xSnapshotRenderGeometry(&S9xRenderRegs);
+	S9xRenderRegs.ClearDepth = clear_depth;
+	clear_depth              = 0;
 
 	if (span_recorded - span_drawn >= S9X_SPAN_QUEUE)
 		S9xRenderDrain();
@@ -3006,6 +3073,21 @@ void S9xUpdateScreen (void)
 
 	IPPU.PreviousLine = IPPU.CurrentLine;
 }
+
+void S9xUpdateScreen (void)
+{
+	S9xRecordSpan(FALSE);
+}
+
+#if defined(HAVE_THREADS)
+/* Called as each visible line begins, with every line before it known. */
+void S9xRenderAhead (uint32_t line)
+{
+	if (rt_running && rt_ahead && (line % S9X_RT_LINES) == 0
+			&& IPPU.PreviousLine != IPPU.CurrentLine)
+		S9xRecordSpan(TRUE);
+}
+#endif
 
 static uint16_t get_crosshair_color (uint8_t color)
 {
@@ -3769,7 +3851,6 @@ void S9xSetPPU (uint8_t Byte, uint16_t Address)
 
 					if (PPU.Brightness != (Byte & 0xf))
 					{
-						IPPU.DirectColourMapsNeedRebuild = TRUE;
 						PPU.Brightness = Byte & 0xf;
 						S9xFixColourBrightness();
 					}
@@ -5947,7 +6028,6 @@ void S9xResetPPUFast (void)
 {
 	PPU.RecomputeClipWindows = TRUE;
 	IPPU.OBJChanged = TRUE;
-	IPPU.DirectColourMapsNeedRebuild = TRUE;
 	IPPU.RenderThisFrame = TRUE;
 	memset(IPPU.TileCached[TILE_2BIT], 0, MAX_2BIT_TILES);
 	memset(IPPU.TileCached[TILE_4BIT], 0, MAX_4BIT_TILES);
@@ -6093,7 +6173,6 @@ void S9xSoftResetPPU (void)
 	for ( c = 0; c < 2; c++)
 		memset(&IPPU.Clip[c], 0, sizeof(struct ClipData));
 	IPPU.OBJChanged = TRUE;
-	IPPU.DirectColourMapsNeedRebuild = TRUE;
 	memset(IPPU.TileCached[TILE_2BIT], 0, MAX_2BIT_TILES);
 	memset(IPPU.TileCached[TILE_4BIT], 0, MAX_4BIT_TILES);
 	memset(IPPU.TileCached[TILE_8BIT], 0, MAX_8BIT_TILES);

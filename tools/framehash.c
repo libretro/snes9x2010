@@ -56,8 +56,11 @@
  *                  own default, so a plain run stays reproducible.
  *   --bench        time the run instead of hashing it: the callbacks
  *                  drop what the core hands them, and the last line
- *                  is the frames per second of CPU time the core took
- *                  for the frames after load.  For comparing the speed
+ *                  is the frames per second it ran at after load, by
+ *                  the wall clock and by CPU time.  CPU time is the
+ *                  steadier figure and adds up every thread, so a core
+ *                  that draws on a second one is judged by the wall
+ *                  clock.  For comparing the speed
  *                  of two builds on the same machine; run it a few
  *                  times and take the best.
  *   --quiet        digests only, no core log output
@@ -68,6 +71,8 @@
  * hashes as the previous frame's pixels, which is what the frontend
  * would have shown.
  */
+
+#define _POSIX_C_SOURCE 199309L   /* clock_gettime */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -438,6 +443,7 @@ int main(int argc, char **argv)
    unsigned                  interval = 60;
    unsigned                  replay   = 0;
    clock_t                   bench_t0;
+   struct timespec           wall_t0, wall_t1;
    unsigned char            *state    = NULL;
    size_t                    state_size = 0;
    int                       i;
@@ -593,6 +599,7 @@ int main(int argc, char **argv)
       }
    }
 
+   clock_gettime(CLOCK_MONOTONIC, &wall_t0);
    bench_t0 = clock();
 
    for (frame_no = 1; frame_no <= frames; frame_no++)
@@ -660,10 +667,16 @@ int main(int argc, char **argv)
 
    if (opt_bench)
    {
-      double secs = (double)(clock() - bench_t0) / (double)CLOCKS_PER_SEC;
+      double cpu = (double)(clock() - bench_t0) / (double)CLOCKS_PER_SEC;
+      double wall;
 
-      printf("bench  %6u frames  %.3f s  %.1f fps\n",
-            frames, secs, secs > 0.0 ? (double)frames / secs : 0.0);
+      clock_gettime(CLOCK_MONOTONIC, &wall_t1);
+      wall = (double)(wall_t1.tv_sec - wall_t0.tv_sec)
+           + (double)(wall_t1.tv_nsec - wall_t0.tv_nsec) / 1e9;
+
+      printf("bench  %6u frames  wall %.1f fps  cpu %.1f fps\n", frames,
+            wall > 0.0 ? (double)frames / wall : 0.0,
+            cpu  > 0.0 ? (double)frames / cpu  : 0.0);
    }
    else
       printf("total  %6u  video %016llx  audio %016llx\n",

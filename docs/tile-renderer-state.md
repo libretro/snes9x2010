@@ -1055,7 +1055,7 @@ The deleted block in each BG2 function:
 ```
     if (0)
     {
-        if (IPPU.DirectColourMapsNeedRebuild)
+        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
             S9xBuildDirectColourMaps();
         GFX.RealScreenColors = DirectColourMaps[0];
     }

@@ -708,6 +708,9 @@ static void S9xEndScreenRefresh (void)
 		 * to PPU.ScreenHeight*2 so the next call to S9xDeinitUpdate
 		 * picks up the new size. No-op if M7VertStartY is -1. */
 		S9xMode7VertResample();
+#if defined(HAVE_THREADS)
+		S9xRenderFrameEnd();
+#endif
 	}
 
 	if (!(GFX.DoInterlace && GFX.InterlaceFrame == 0))
@@ -733,6 +736,10 @@ static void RenderLine (uint8_t C)
 {
 	if (IPPU.RenderThisFrame)
 	{
+#if defined(HAVE_THREADS)
+		S9xRenderAhead(C);
+#endif
+
 		LineData[C].BG[0].VOffset = PPU.BG[0].VOffset + 1;
 		LineData[C].BG[0].HOffset = PPU.BG[0].HOffset;
 		LineData[C].BG[1].VOffset = PPU.BG[1].VOffset + 1;
@@ -1458,6 +1465,9 @@ void S9xDoHEventProcessing (void)
 					PPU.MosaicStart = 0;
 					PPU.RecomputeClipWindows = TRUE;
 					IPPU.PreviousLine = IPPU.CurrentLine = 0;
+#if defined(HAVE_THREADS)
+					S9xRenderFrameBegin();
+#endif
 
 					/* Clear only the byte range the renderer actually touches.
 
@@ -1497,8 +1507,7 @@ void S9xDoHEventProcessing (void)
 							high_water = footprint;
 						if (high_water > GFX.ScreenSize)
 							high_water = GFX.ScreenSize;
-						memset(GFX.ZBuffer,    0, high_water);
-						memset(GFX.SubZBuffer, 0, high_water);
+						S9xRenderClearDepth(high_water);
 					}
 				}
 			}
