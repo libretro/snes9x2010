@@ -402,7 +402,7 @@ uint8_t Init (void)
 	Deinit();
 
 	Memory.RAM	 = (uint8_t *) calloc(1, 0x20000);
-	Memory.SRAM = (uint8_t *) calloc(1, 0x80000);
+	Memory.SRAM = (uint8_t *) calloc(1, SRAM_ALLOC);
 	Memory.VRAM = (uint8_t *) calloc(1, 0x10000);
 	Memory.ROM  = (uint8_t *) calloc(1, MAX_ROM_SIZE + 0x200 + 0x8000);
 
@@ -1044,7 +1044,7 @@ again:
 	   result. This matches upstream Snes9x. The libretro frontend loads
 	   any battery save into Memory.SRAM after retro_load_game returns,
 	   overwriting this fill when a save exists. */
-	memset(Memory.SRAM, SNESGameFixes.SRAMInitialValue, 0x80000);
+	memset(Memory.SRAM, SNESGameFixes.SRAMInitialValue, SRAM_ALLOC);
 
     return (TRUE);
 }
@@ -1943,6 +1943,61 @@ static uint8_t is_BlankHeader (const uint8_t *header)
 		if (header[i])
 			return FALSE;
 	return TRUE;
+}
+
+/* How much of SRAM this cartridge can get at.  Beyond it the memory stays as
+ * it was filled when the game was loaded, so save states leave it out.  The
+ * header's size is not the answer: some maps point past it, and the chips
+ * have windows of their own. */
+static uint32_t SRAMReach (void)
+{
+	uint32_t	reach = Memory.SRAMMask + 1;
+	int	i, c;
+
+	/* What the frontend can load a battery save into */
+	if (Memory.SRAMSize && (128u << (Memory.SRAMSize + 3)) > reach)
+		reach = 128u << (Memory.SRAMSize + 3);
+
+	/* Both GSU RAM banks */
+	if (Settings.SuperFX && reach < 0x20000)
+		reach = 0x20000;
+
+	/* The SA-1's window starts at up to 0x3f800, and its bitmap view is a
+	   whole bank from there. */
+	if (Settings.SA1 && reach < 0x50000)
+		reach = 0x50000;
+
+	/* ST-01x: 16-bit addresses, not masked */
+	if (Settings.SETA && reach < 0x10000)
+		reach = 0x10000;
+
+	/* Banks 10-17, which the BS-X maps by itself */
+	if (Settings.BS && reach < 0x8000)
+		reach = 0x8000;
+
+	/* Sufami Turbo, slot B */
+	if (Multi.cartType == 4 && Multi.sramMaskB && reach < 0x10000 + (uint32_t) Multi.sramMaskB + 1)
+		reach = 0x10000 + (uint32_t) Multi.sramMaskB + 1;
+
+	/* Everything that is mapped directly */
+	for (i = 0; i < 2; i++)
+	{
+		uint8_t	**map = i ? Memory.WriteMap : Memory.Map;
+
+		for (c = 0; c < MEMMAP_NUM_BLOCKS; c++)
+		{
+			uintptr_t	at;
+
+			if (map[c] < (uint8_t *) MAP_LAST)
+				continue;
+
+			at = (uintptr_t) map[c] + ((c & 0xf) << MEMMAP_SHIFT) - (uintptr_t) Memory.SRAM;
+			if (at < SRAM_ALLOC && at + MEMMAP_BLOCK_SIZE > reach)
+				reach = (uint32_t) at + MEMMAP_BLOCK_SIZE;
+		}
+	}
+
+	return (reach < SRAM_ALLOC ? reach : SRAM_ALLOC);
 }
 
 static uint8_t InitROM (void)
@@ -3314,6 +3369,8 @@ static uint8_t InitROM (void)
 				   "Applied Uniracers hack.");
 		}
 	}
+
+	Memory.SRAMReach = SRAMReach();
 
 	/* Show ROM information */
 

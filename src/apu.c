@@ -3335,7 +3335,8 @@ static void spc_reset_common( int timer_counter_init )
 /*	Resets SPC to power-on state. This resets your output buffer, so you must
 	call set_output() after this. */
 
-static void spc_reset (void)
+/* clear_ram is 0 when a state is about to replace all of RAM. */
+static void spc_reset (int clear_ram)
 {
 	m.cpu_regs.pc  = 0xFFC0;
 	m.cpu_regs.a   = 0x00;
@@ -3343,7 +3344,10 @@ static void spc_reset (void)
 	m.cpu_regs.y   = 0x00;
 	m.cpu_regs.psw = 0x02;
 	m.cpu_regs.sp  = 0xEF;
-	memset( m.ram.ram, 0x00, 0x10000 );
+	if ( clear_ram )
+		memset( m.ram.ram, 0x00, 0x10000 );
+	else
+		memset( &m.ram.ram[0xF0], 0x00, REG_COUNT );
 
 	/*	RAM was just loaded from SPC, with $F0-$FF containing SMP registers
 		and timer counts. Copies these to proper registers. */
@@ -3619,7 +3623,7 @@ uint8_t S9xInitAPU (void)
 	dsp_m.rom = m.rom;
 	dsp_m.hi_ram = m.hi_ram;
 	
-	spc_reset();
+	spc_reset( 1 );
 
 
 	memcpy( m.rom, APUROM, sizeof m.rom );
@@ -3686,13 +3690,18 @@ void S9xAPUAllowTimeOverflow (uint8_t allow)
 	allow_time_overflow = allow;
 }
 
-void S9xResetAPU (void)
+static void apu_reset (int clear_ram)
 {
 	reference_time = 0;
 	spc_remainder = 0;
-	spc_reset();
+	spc_reset( clear_ram );
 
 	dsp_set_output(landing_buffer, LANDING_BUFFER_FRAMES * 2);
+}
+
+void S9xResetAPU (void)
+{
+	apu_reset( 1 );
 }
 
 void S9xSoftResetAPU (void)
@@ -3746,7 +3755,7 @@ void S9xAPULoadState (const uint8_t *block)
 	/* The copy functions are shared with saving, and only read here. */
 	uint8_t *ptr = (uint8_t *) block;
 
-	S9xResetAPU();
+	apu_reset( 0 );
 
 	spc_copy_state(&ptr, to_apu_from_state);
 

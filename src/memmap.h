@@ -175,6 +175,9 @@
 #define MAP_NONE		18
 #define MAP_LAST		19
 
+/* Allocated for SRAM, whatever a cartridge has */
+#define SRAM_ALLOC		0x80000
+
 #ifdef HW_DOL
 #define MAX_ROM_SIZE 0x600000
 #else
@@ -240,6 +243,7 @@ typedef struct
 	uint8_t	LoROM;
 	uint8_t	SRAMSize;
 	uint32_t	SRAMMask;
+	uint32_t	SRAMReach;	/* bytes of SRAM anything can get at */
 	uint32_t	CalculatedSize;
 	uint32_t	CalculatedChecksum;
 

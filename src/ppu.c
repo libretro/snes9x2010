@@ -6019,11 +6019,8 @@ void S9xResetPPU (void)
 	PPU.M7byte = 0;
 }
 
-void S9xResetPPUFast (void)
+void S9xForgetTiles (void)
 {
-	PPU.RecomputeClipWindows = TRUE;
-	IPPU.OBJChanged = TRUE;
-	IPPU.RenderThisFrame = TRUE;
 	memset(IPPU.TileCached[TILE_2BIT], 0, MAX_2BIT_TILES);
 	memset(IPPU.TileCached[TILE_4BIT], 0, MAX_4BIT_TILES);
 	memset(IPPU.TileCached[TILE_8BIT], 0, MAX_8BIT_TILES);
@@ -6031,6 +6028,53 @@ void S9xResetPPUFast (void)
 	memset(IPPU.TileCached[TILE_2BIT_ODD], 0,  MAX_2BIT_TILES);
 	memset(IPPU.TileCached[TILE_4BIT_EVEN], 0, MAX_4BIT_TILES);
 	memset(IPPU.TileCached[TILE_4BIT_ODD], 0,  MAX_4BIT_TILES);
+}
+
+/* Replaces VRAM, and forgets only the tiles that this changes.  An even or
+ * odd half reaches into the tile after it, so the one before a change goes
+ * as well. */
+void S9xUpdateVRAM (const uint8_t *vram)
+{
+	uint32_t	page, at, i;
+
+	for (page = 0; page < 0x10000; page += 0x400)
+	{
+		if (!memcmp(Memory.VRAM + page, vram + page, 0x400))
+			continue;
+
+		for (at = page; at < page + 0x400; at += 64)
+		{
+			if (!memcmp(Memory.VRAM + at, vram + at, 64))
+				continue;
+
+			memcpy(Memory.VRAM + at, vram + at, 64);
+
+			IPPU.TileCached[TILE_8BIT][at >> 6] = FALSE;
+			for (i = 0; i < 2; i++)
+				IPPU.TileCached[TILE_4BIT][(at >> 5) + i] = FALSE;
+			for (i = 0; i < 4; i++)
+				IPPU.TileCached[TILE_2BIT][(at >> 4) + i] = FALSE;
+			for (i = 0; i < 3; i++)
+			{
+				uint32_t	tile = ((at >> 5) + i - 1) & (MAX_4BIT_TILES - 1);
+				IPPU.TileCached[TILE_4BIT_EVEN][tile] = FALSE;
+				IPPU.TileCached[TILE_4BIT_ODD][tile]  = FALSE;
+			}
+			for (i = 0; i < 5; i++)
+			{
+				uint32_t	tile = ((at >> 4) + i - 1) & (MAX_2BIT_TILES - 1);
+				IPPU.TileCached[TILE_2BIT_EVEN][tile] = FALSE;
+				IPPU.TileCached[TILE_2BIT_ODD][tile]  = FALSE;
+			}
+		}
+	}
+}
+
+void S9xResetPPUFast (void)
+{
+	PPU.RecomputeClipWindows = TRUE;
+	IPPU.OBJChanged = TRUE;
+	IPPU.RenderThisFrame = TRUE;
 }
 
 void S9xSoftResetPPU (void)

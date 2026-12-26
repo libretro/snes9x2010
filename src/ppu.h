@@ -443,6 +443,8 @@ extern struct InternalPPU	IPPU;
 
 void S9xResetPPU (void);
 void S9xResetPPUFast (void);
+void S9xForgetTiles (void);
+void S9xUpdateVRAM (const uint8_t *vram);
 void S9xSoftResetPPU (void);
 void S9xSetPPU (uint8_t Byte, uint16_t Address);
 uint8_t S9xGetPPU (uint16_t Address);

@@ -1355,7 +1355,7 @@ uint8_t S9xFreezeGame (void)
 
 	FreezeBlock(&s, "RAM", Memory.RAM, 0x20000);
 
-	FreezeBlock(&s, "SRA", Memory.SRAM, 0x80000);
+	FreezeBlock(&s, "SRA", Memory.SRAM, Memory.SRAMReach);
 
 	FreezeBlock(&s, "FIL", Memory.FillRAM, 0x8000);
 
@@ -1483,7 +1483,7 @@ static void UnfreezeStruct (void *sbase, FreezeData *fields, int num_fields, con
 	const uint8_t	*end = ptr + block->len;
 	uint16_t	word;
 	uint32_t	dword;
-	int64_t	qaword;
+	uint64_t	qword;
 	uint8_t	*addr, *relativeTo;
 	void	*base;
 	int	relativeAddr;
@@ -1548,7 +1548,7 @@ static void UnfreezeStruct (void *sbase, FreezeData *fields, int num_fields, con
 							break;
 						}
 
-						dword  = *ptr++ << 24;
+						dword  = (uint32_t) *ptr++ << 24;
 						dword |= *ptr++ << 16;
 						dword |= *ptr++ << 8;
 						dword |= *ptr++;
@@ -1562,15 +1562,9 @@ static void UnfreezeStruct (void *sbase, FreezeData *fields, int num_fields, con
 							break;
 						}
 
-						qaword  = (int64_t) *ptr++ << 56;
-						qaword |= (int64_t) *ptr++ << 48;
-						qaword |= (int64_t) *ptr++ << 40;
-						qaword |= (int64_t) *ptr++ << 32;
-						qaword |= (int64_t) *ptr++ << 24;
-						qaword |= (int64_t) *ptr++ << 16;
-						qaword |= (int64_t) *ptr++ << 8;
-						qaword |= (int64_t) *ptr++;
-						*((int64_t *) (addr)) = qaword;
+						for (qword = 0, j = 0; j < 8; j++)
+							qword = qword << 8 | *ptr++;
+						*((uint64_t *) (addr)) = qword;
 						break;
 
 					default:
@@ -1614,7 +1608,7 @@ static void UnfreezeStruct (void *sbase, FreezeData *fields, int num_fields, con
 
 				for (j = 0; j < fields[i].size; j++)
 				{
-					dword  = *ptr++ << 24;
+					dword  = (uint32_t) *ptr++ << 24;
 					dword |= *ptr++ << 16;
 					dword |= *ptr++ << 8;
 					dword |= *ptr++;
@@ -1727,9 +1721,18 @@ uint8_t S9xUnfreezeGame (void)
 	UNFREEZE(B_REG, &Registers, SnapRegisters);
 	UNFREEZE(B_PPU, &PPU, SnapPPU);
 
-	UnfreezeBlock(Memory.VRAM, 0x10000, &b[B_VRA]);
+	/* The state before or after this frame has almost the same VRAM; the
+	   tiles that did not change need not be decoded again. */
+	if (Settings.FastSavestates && b[B_VRA].len == 0x10000)
+		S9xUpdateVRAM(b[B_VRA].data);
+	else
+	{
+		UnfreezeBlock(Memory.VRAM, 0x10000, &b[B_VRA]);
+		S9xForgetTiles();
+	}
 	UnfreezeBlock(Memory.RAM, 0x20000, &b[B_RAM]);
-	UnfreezeBlock(Memory.SRAM, 0x80000, &b[B_SRA]);
+	/* Older states have all of the allocation here. */
+	UnfreezeBlock(Memory.SRAM, Memory.SRAMReach, &b[B_SRA]);
 	UnfreezeBlock(Memory.FillRAM, 0x8000, &b[B_FIL]);
 
 	S9xAPULoadState(b[B_SND].data);
@@ -1854,7 +1857,7 @@ int32_t SnapshotSize(void)
 
 	len += BlockSize ("RAM", 0x20000);
 
-	len += BlockSize ("SRA", 0x80000);
+	len += BlockSize ("SRA", Memory.SRAMReach);
 
 	len += BlockSize ("FIL", 0x8000);
 

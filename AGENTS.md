@@ -123,6 +123,13 @@ check bounds before the access rather than after it.
 - `snapshot.c` reads and writes the frontend's buffer directly, with no
   allocation: run-ahead and rewind do both every frame. Loading checks the
   whole state before it changes anything.
+- SRAM goes in up to `Memory.SRAMReach`, which `SRAMReach` in `memmap.c`
+  works out from the memory map and the chips. A new map or chip that
+  gets at SRAM in a way of its own has to be added there. Older states
+  hold all 512 KB and still load.
+- A fast load keeps decoded tiles whose VRAM is the same. Anything else that
+  gets cached from the state has to be dropped in `S9xResetPPUFast`.
+- The makefile does not track headers: `make clean` after changing one.
 
 ## Tests
 
