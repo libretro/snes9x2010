@@ -181,6 +181,7 @@
 #define _TILE_H_
 
 void S9xInitTileRenderer (void);
+void S9xInstallTileRenderers (void);
 void S9xSelectTileRenderers (int, uint8_t, uint8_t);
 void S9xSelectTileRenderers_SFXSpeedup (void);
 void S9xSelectTileConverter (int, uint8_t, uint8_t, uint8_t);

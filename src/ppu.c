@@ -240,6 +240,7 @@ uint8_t S9xGraphicsInit (void)
 	S9xGraphicsDeinit();
 
 	S9xInitTileRenderer();
+	S9xInstallTileRenderers();
 
 	GFX.DoInterlace = 0;
 	GFX.InterlaceFrame = 0;

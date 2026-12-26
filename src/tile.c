@@ -37201,7 +37201,438 @@ static void (*Renderers_DrawMode7BG2BL1XNormal1x1[9]) (uint32_t, uint32_t, int) 
  * ==================================================================== */
 
 
+/* ====================================================================
+ * x86 renderers above the SSE2 baseline, chosen at run time
+ * ====================================================================
+ *
+ * The build stays SSE2.  Each function here is compiled for its own
+ * instruction set with a target attribute, and S9xInitTileRenderer puts
+ * the best ones the CPU and the operating system support into the
+ * dispatch arrays, so a CPU without them never reaches one and choosing
+ * costs nothing per tile.
+ *
+ * What the newer sets bring is the palette.  A 2bpp or 4bpp pixel picks
+ * one of at most 16 colours, which is a table a register holds: PSHUFB
+ * or VPERMW look up the whole row where SSE2 extracts eight indexes and
+ * inserts eight loads.  An 8bpp tile has 256 colours and goes to the
+ * SSE2 function.
+ *
+ * TILE_SIMD_MAX caps the tier a build may pick, 0 to 4, to run one tier
+ * on a CPU that has better. */
+#if defined(TILE_HAVE_SSE2) && (defined(__x86_64__) || defined(__i386__))
+#if defined(__clang__)
+#if defined(__has_attribute)
+#if __has_attribute(target) && (__clang_major__ >= 8)
+#define TILE_HAVE_X86_TIERS 1
+#endif
+#endif
+#elif defined(__GNUC__) && (__GNUC__ >= 6)
+#define TILE_HAVE_X86_TIERS 1
+#endif
+#endif
+
+/* GCC aligns the Win64 stack to 16 bytes and may still store a 256-bit
+ * register to it as if it were 32.  The renderers below never spill one
+ * when optimised; a debug build stores every variable. */
+#if defined(_WIN64) && defined(__GNUC__) && !defined(__clang__) && !defined(__OPTIMIZE__)
+#undef TILE_HAVE_X86_TIERS
+#endif
+
+#if defined(TILE_HAVE_X86_TIERS)
+#include <immintrin.h>
+#include <features/features_cpu.h>
+
+#ifndef TILE_SIMD_MAX
+#define TILE_SIMD_MAX 4
+#endif
+
+#define TILE_SSSE3  __attribute__((target("ssse3")))
+#define TILE_SSE41  __attribute__((target("sse4.1")))
+#define TILE_AVX2   __attribute__((target("avx2")))
+#define TILE_AVX512 __attribute__((target("avx512f,avx512bw,avx512vl,avx512dq")))
+
+/* Byte orders for PSHUFB: a row as it is or mirrored, each pixel once or
+ * twice. */
+static const uint8_t tile_order_1x[2][16] =
+{
+	{ 0, 1, 2, 3, 4, 5, 6, 7, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 },
+	{ 7, 6, 5, 4, 3, 2, 1, 0, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80 }
+};
+static const uint8_t tile_order_2x[2][16] =
+{
+	{ 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7 },
+	{ 7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0 }
+};
+/* The depth a double-width pixel is tested at is its first cell's. */
+static const uint8_t tile_order_even[16] =
+	{ 0, 0, 2, 2, 4, 4, 6, 6, 8, 8, 10, 10, 12, 12, 14, 14 };
+
+/* Everything a renderer reads once per tile.  A 2bpp palette can start
+ * in the last four entries of ScreenColors, so only what the depth can
+ * index is loaded. */
+#define TILE_X86_BEGIN(BASE) \
+	uint8_t         *pCache, *bp, *db; \
+	uint16_t        *sc; \
+	const uint16_t  *pal; \
+	uint32_t         ppl; \
+	int32_t          l; \
+	int              step, flip; \
+	unsigned         z1, z2; \
+	__m128i          pal0, pal1; \
+	GET_CACHED_TILE(); \
+	if (IS_BLANK_TILE()) \
+		return; \
+	if (BG.TileShift > 5) \
+	{ \
+		BASE(Tile, Offset, StartLine, LineCount); \
+		return; \
+	} \
+	SELECT_PALETTE(); \
+	flip = (Tile & H_FLIP) != 0; \
+	z1   = GFX.Z1; \
+	z2   = GFX.Z2; \
+	pal  = GFX.ScreenColors; \
+	db   = GFX.DB; \
+	sc   = GFX.S; \
+	ppl  = S9xCurRenderRegs->PPL; \
+	if (!(Tile & V_FLIP)) \
+	{ \
+		bp   = pCache + StartLine; \
+		step = 8; \
+	} \
+	else \
+	{ \
+		bp   = pCache + 56 - StartLine; \
+		step = -8; \
+	} \
+	if (BG.TileShift == 4) \
+	{ \
+		pal0 = _mm_loadl_epi64((const __m128i *) pal); \
+		pal1 = _mm_setzero_si128(); \
+	} \
+	else \
+	{ \
+		pal0 = _mm_loadu_si128((const __m128i *) pal); \
+		pal1 = _mm_loadu_si128((const __m128i *) (pal + 8)); \
+	}
+
+#define TILE_X86_EACH_ROW \
+	for (l = LineCount; l > 0; l--, bp += step, Offset += ppl)
+
+/* Palette split into its low and its high bytes. */
+#define TILE_PAL_BYTES(LO, HI) \
+	LO = _mm_packus_epi16(_mm_and_si128(pal0, _mm_set1_epi16(0xff)), _mm_and_si128(pal1, _mm_set1_epi16(0xff))); \
+	HI = _mm_packus_epi16(_mm_srli_epi16(pal0, 8), _mm_srli_epi16(pal1, 8))
+
+#define TILE_ARGS uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount
+
+/* The colour maths of the 1x1 family, on eight colours C.  The operand
+ * loads are the ones the SSE2 row kernels do. */
+#define TILE_SD   _mm_loadl_epi64((const __m128i *) (GFX.SubZBuffer + Offset))
+#define TILE_SUBS _mm_loadu_si128((const __m128i *) (GFX.SubScreen + Offset))
+#define TILE_FIX  _mm_set1_epi16((short) GFX.FixedColour)
+#define TILE_REGOP tile_select_sub_or_fixed_sse2(TILE_SD, TILE_SUBS, TILE_FIX)
+#define TILE_BRT  _mm_set1_epi16((short) brightness_cap[63])
+
+#define TILE_M_NONE(C)     (C)
+#define TILE_M_ADD(C)      tile_color_add_sse2(C, TILE_REGOP)
+#define TILE_M_ADDB(C)     tile_color_add_cap_sse2(C, TILE_REGOP, TILE_BRT)
+#define TILE_M_ADDF12(C)   (GFX.ClipColors ? tile_color_add_sse2(C, TILE_FIX) : tile_color_add_half_sse2(C, TILE_FIX))
+#define TILE_M_SUB(C)      tile_color_sub_sse2(C, TILE_REGOP)
+#define TILE_M_SUBF12(C)   (GFX.ClipColors ? tile_color_sub_sse2(C, TILE_FIX) : tile_color_sub_half_sse2(C, TILE_FIX))
+#define TILE_M_ADDS12(C)   (GFX.ClipColors ? TILE_M_ADD(C) : \
+	tile_x86_pick_sse2(TILE_SD, tile_color_add_half_sse2(C, TILE_SUBS), tile_color_add_sse2(C, TILE_FIX)))
+#define TILE_M_ADDS12B(C)  (GFX.ClipColors ? TILE_M_ADDB(C) : \
+	tile_x86_pick_sse2(TILE_SD, tile_color_add_half_sse2(C, TILE_SUBS), tile_color_add_cap_sse2(C, TILE_FIX, TILE_BRT)))
+#define TILE_M_SUBS12(C)   (GFX.ClipColors ? TILE_M_SUB(C) : \
+	tile_x86_pick_sse2(TILE_SD, tile_color_sub_half_sse2(C, TILE_SUBS), tile_color_sub_sse2(C, TILE_FIX)))
+
+/* Per pixel: A where the subscreen drew, B where the fixed colour shows. */
+static INLINE __m128i tile_x86_pick_sse2(__m128i sd, __m128i a, __m128i b)
+{
+	return tile_select_sub_or_fixed_sse2(sd, a, b);
+}
+
+/* --- SSSE3 and SSE4.1 ------------------------------------------------ */
+
+/* A pixel is drawn when it is not transparent and z1 is above the depth
+ * there: MIN(pix, z1 -sat- db) is zero exactly where it is not. */
+#define TILE_N1X1_XMM(NAME, BASE, TARGET, MATH, BLEND) \
+static TARGET void NAME (TILE_ARGS) \
+{ \
+	__m128i lo, hi, order, vz1, vz2, zero, pix, col, old, keep; \
+	TILE_X86_BEGIN(BASE) \
+	TILE_PAL_BYTES(lo, hi); \
+	order = _mm_loadu_si128((const __m128i *) tile_order_1x[flip]); \
+	vz1   = _mm_set1_epi8((char) z1); \
+	vz2   = _mm_set1_epi8((char) z2); \
+	zero  = _mm_setzero_si128(); \
+	TILE_X86_EACH_ROW \
+	{ \
+		pix  = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i *) bp), order); \
+		old  = _mm_loadl_epi64((const __m128i *) (db + Offset)); \
+		keep = _mm_cmpeq_epi8(_mm_min_epu8(pix, _mm_subs_epu8(vz1, old)), zero); \
+		col  = _mm_unpacklo_epi8(_mm_shuffle_epi8(lo, pix), _mm_shuffle_epi8(hi, pix)); \
+		col  = MATH(col); \
+		_mm_storel_epi64((__m128i *) (db + Offset), BLEND(vz2, old, keep)); \
+		keep = _mm_unpacklo_epi8(keep, keep); \
+		old  = _mm_loadu_si128((const __m128i *) (sc + Offset)); \
+		_mm_storeu_si128((__m128i *) (sc + Offset), BLEND(col, old, keep)); \
+	} \
+}
+
+/* Double width.  Hires starts one output cell to the right, and every
+ * second colour is the subscreen's (black under a colour window). */
+#define TILE_N2X1_XMM(NAME, BASE, TARGET, BLEND, HIRES) \
+static TARGET void NAME (TILE_ARGS) \
+{ \
+	__m128i lo, hi, order, even, vz1, vz2, zero, pix, plo, phi, c0, c1, old, keep, k0, k1, odd; \
+	const uint16_t *sub; \
+	TILE_X86_BEGIN(BASE) \
+	if (HIRES) \
+	{ \
+		uint32_t OffsetInLine = Offset % S9xCurRenderRegs->RealPPL; \
+		if (HIRES_EDGE_RUN()) \
+		{ \
+			BASE(Tile, Offset, StartLine, LineCount); \
+			return; \
+		} \
+	} \
+	sub   = GFX.ClipColors ? NULL : GFX.SubScreen; \
+	TILE_PAL_BYTES(lo, hi); \
+	order = _mm_loadu_si128((const __m128i *) tile_order_2x[flip]); \
+	even  = _mm_loadu_si128((const __m128i *) tile_order_even); \
+	odd   = _mm_set1_epi32((int) 0xffff0000); \
+	vz1   = _mm_set1_epi8((char) z1); \
+	vz2   = _mm_set1_epi8((char) z2); \
+	zero  = _mm_setzero_si128(); \
+	TILE_X86_EACH_ROW \
+	{ \
+		uint16_t *s = sc + Offset + (HIRES); \
+		pix  = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i *) bp), order); \
+		old  = _mm_loadu_si128((const __m128i *) (db + Offset)); \
+		keep = _mm_cmpeq_epi8(_mm_min_epu8(pix, _mm_subs_epu8(vz1, _mm_shuffle_epi8(old, even))), zero); \
+		plo  = _mm_shuffle_epi8(lo, pix); \
+		phi  = _mm_shuffle_epi8(hi, pix); \
+		c0   = _mm_unpacklo_epi8(plo, phi); \
+		c1   = _mm_unpackhi_epi8(plo, phi); \
+		if (HIRES) \
+		{ \
+			c0 = _mm_andnot_si128(odd, c0); \
+			c1 = _mm_andnot_si128(odd, c1); \
+			if (sub) \
+			{ \
+				c0 = _mm_or_si128(c0, _mm_and_si128(odd, _mm_loadu_si128((const __m128i *) (sub + Offset + 1)))); \
+				c1 = _mm_or_si128(c1, _mm_and_si128(odd, _mm_loadu_si128((const __m128i *) (sub + Offset + 9)))); \
+			} \
+		} \
+		_mm_storeu_si128((__m128i *) (db + Offset), BLEND(vz2, old, keep)); \
+		k0   = _mm_unpacklo_epi8(keep, keep); \
+		k1   = _mm_unpackhi_epi8(keep, keep); \
+		_mm_storeu_si128((__m128i *) s,       BLEND(c0, _mm_loadu_si128((const __m128i *) s), k0)); \
+		_mm_storeu_si128((__m128i *) (s + 8), BLEND(c1, _mm_loadu_si128((const __m128i *) (s + 8)), k1)); \
+	} \
+}
+
+/* OLD where KEEP is set, NEW where it is clear. */
+#define TILE_BLEND_SSE2(NEW, OLD, KEEP)  _mm_or_si128(_mm_and_si128(KEEP, OLD), _mm_andnot_si128(KEEP, NEW))
+#define TILE_BLEND_SSE41(NEW, OLD, KEEP) _mm_blendv_epi8(NEW, OLD, KEEP)
+
+#define TILE_XMM_FAMILY(SFX, TARGET, BLEND) \
+TILE_N1X1_XMM(DrawTile16_Normal1x1_##SFX,                  DrawTile16_Normal1x1,                  TARGET, TILE_M_NONE,    BLEND) \
+TILE_N1X1_XMM(DrawTile16Add_Normal1x1_##SFX,               DrawTile16Add_Normal1x1,               TARGET, TILE_M_ADD,     BLEND) \
+TILE_N1X1_XMM(DrawTile16AddF1_2_Normal1x1_##SFX,           DrawTile16AddF1_2_Normal1x1,           TARGET, TILE_M_ADDF12,  BLEND) \
+TILE_N1X1_XMM(DrawTile16AddS1_2_Normal1x1_##SFX,           DrawTile16AddS1_2_Normal1x1,           TARGET, TILE_M_ADDS12,  BLEND) \
+TILE_N1X1_XMM(DrawTile16Sub_Normal1x1_##SFX,               DrawTile16Sub_Normal1x1,               TARGET, TILE_M_SUB,     BLEND) \
+TILE_N1X1_XMM(DrawTile16SubF1_2_Normal1x1_##SFX,           DrawTile16SubF1_2_Normal1x1,           TARGET, TILE_M_SUBF12,  BLEND) \
+TILE_N1X1_XMM(DrawTile16SubS1_2_Normal1x1_##SFX,           DrawTile16SubS1_2_Normal1x1,           TARGET, TILE_M_SUBS12,  BLEND) \
+TILE_N1X1_XMM(DrawTile16AddBrightness_Normal1x1_##SFX,     DrawTile16AddBrightness_Normal1x1,     TARGET, TILE_M_ADDB,    BLEND) \
+TILE_N1X1_XMM(DrawTile16AddS1_2Brightness_Normal1x1_##SFX, DrawTile16AddS1_2Brightness_Normal1x1, TARGET, TILE_M_ADDS12B, BLEND) \
+TILE_N2X1_XMM(DrawTile16_Normal2x1_##SFX, DrawTile16_Normal2x1, TARGET, BLEND, 0) \
+TILE_N2X1_XMM(DrawTile16_Hires_##SFX,     DrawTile16_Hires,     TARGET, BLEND, 1)
+
+TILE_XMM_FAMILY(ssse3, TILE_SSSE3, TILE_BLEND_SSE2)
+TILE_XMM_FAMILY(sse41, TILE_SSE41, TILE_BLEND_SSE41)
+/* --- AVX2 ------------------------------------------------------------
+ *
+ * For the double-width rows, whose sixteen colours fill a register.  A
+ * 1x1 row is eight, and two of them at a time measure slower than the
+ * SSE4.1 renderer does one by one, so this tier keeps that one. */
+
+#define TILE_BLEND_AVX2(NEW, OLD, KEEP) \
+	_mm256_or_si256(_mm256_and_si256(KEEP, OLD), _mm256_andnot_si256(KEEP, NEW))
+
+#define TILE_N2X1_AVX2(NAME, BASE, HIRES) \
+static TILE_AVX2 void NAME (TILE_ARGS) \
+{ \
+	__m256i col, keep; \
+	__m128i lo, hi, order, even, vz1, vz2, pix, plo, phi, old8, keep8; \
+	const uint16_t *sub; \
+	TILE_X86_BEGIN(BASE) \
+	if (HIRES) \
+	{ \
+		uint32_t OffsetInLine = Offset % S9xCurRenderRegs->RealPPL; \
+		if (HIRES_EDGE_RUN()) \
+		{ \
+			BASE(Tile, Offset, StartLine, LineCount); \
+			return; \
+		} \
+	} \
+	sub   = GFX.ClipColors ? NULL : GFX.SubScreen; \
+	TILE_PAL_BYTES(lo, hi); \
+	order = _mm_loadu_si128((const __m128i *) tile_order_2x[flip]); \
+	even  = _mm_loadu_si128((const __m128i *) tile_order_even); \
+	vz1   = _mm_set1_epi8((char) z1); \
+	vz2   = _mm_set1_epi8((char) z2); \
+	TILE_X86_EACH_ROW \
+	{ \
+		uint16_t *s = sc + Offset + (HIRES); \
+		pix   = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i *) bp), order); \
+		old8  = _mm_loadu_si128((const __m128i *) (db + Offset)); \
+		keep8 = _mm_cmpeq_epi8(_mm_min_epu8(pix, _mm_subs_epu8(vz1, _mm_shuffle_epi8(old8, even))), _mm_setzero_si128()); \
+		plo   = _mm_shuffle_epi8(lo, pix); \
+		phi   = _mm_shuffle_epi8(hi, pix); \
+		col   = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi8(plo, phi)), _mm_unpackhi_epi8(plo, phi), 1); \
+		if (HIRES) \
+			col = _mm256_blend_epi16(col, sub ? _mm256_loadu_si256((const __m256i *) (sub + Offset + 1)) \
+			                                  : _mm256_setzero_si256(), 0xaa); \
+		_mm_storeu_si128((__m128i *) (db + Offset), \
+				_mm_or_si128(_mm_and_si128(keep8, old8), _mm_andnot_si128(keep8, vz2))); \
+		keep  = _mm256_cvtepi8_epi16(keep8); \
+		_mm256_storeu_si256((__m256i *) s, \
+				TILE_BLEND_AVX2(col, _mm256_loadu_si256((const __m256i *) s), keep)); \
+	} \
+}
+
+TILE_N2X1_AVX2(DrawTile16_Normal2x1_avx2, DrawTile16_Normal2x1, 0)
+TILE_N2X1_AVX2(DrawTile16_Hires_avx2,     DrawTile16_Hires,     1)
+
+/* --- AVX-512 (F, BW, VL, DQ) ----------------------------------------- */
+
+#define TILE_N1X1_512(NAME, BASE, MATH) \
+static TILE_AVX512 void NAME (TILE_ARGS) \
+{ \
+	__m256i pal16; \
+	__m128i order, vz1, vz2, pix, col; \
+	__mmask8 draw; \
+	TILE_X86_BEGIN(BASE) \
+	pal16 = _mm256_inserti128_si256(_mm256_castsi128_si256(pal0), pal1, 1); \
+	order = _mm_loadu_si128((const __m128i *) tile_order_1x[flip]); \
+	vz1   = _mm_set1_epi8((char) z1); \
+	vz2   = _mm_set1_epi8((char) z2); \
+	TILE_X86_EACH_ROW \
+	{ \
+		pix  = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i *) bp), order); \
+		draw = (__mmask8) _mm_mask_cmpgt_epu8_mask(_mm_test_epi8_mask(pix, pix), vz1, \
+				_mm_loadl_epi64((const __m128i *) (db + Offset))); \
+		col  = _mm256_castsi256_si128(_mm256_permutexvar_epi16(_mm256_castsi128_si256(_mm_cvtepu8_epi16(pix)), pal16)); \
+		col  = MATH(col); \
+		_mm_mask_storeu_epi8(db + Offset, draw, vz2); \
+		_mm_mask_storeu_epi16(sc + Offset, draw, col); \
+	} \
+}
+
+#define TILE_N2X1_512(NAME, BASE, HIRES) \
+static TILE_AVX512 void NAME (TILE_ARGS) \
+{ \
+	__m256i pal16, col; \
+	__m128i order, even, vz1, vz2, pix; \
+	__mmask16 draw; \
+	const uint16_t *sub; \
+	TILE_X86_BEGIN(BASE) \
+	if (HIRES) \
+	{ \
+		uint32_t OffsetInLine = Offset % S9xCurRenderRegs->RealPPL; \
+		if (HIRES_EDGE_RUN()) \
+		{ \
+			BASE(Tile, Offset, StartLine, LineCount); \
+			return; \
+		} \
+	} \
+	sub   = GFX.ClipColors ? NULL : GFX.SubScreen; \
+	pal16 = _mm256_inserti128_si256(_mm256_castsi128_si256(pal0), pal1, 1); \
+	order = _mm_loadu_si128((const __m128i *) tile_order_2x[flip]); \
+	even  = _mm_loadu_si128((const __m128i *) tile_order_even); \
+	vz1   = _mm_set1_epi8((char) z1); \
+	vz2   = _mm_set1_epi8((char) z2); \
+	TILE_X86_EACH_ROW \
+	{ \
+		pix  = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i *) bp), order); \
+		draw = _mm_mask_cmpgt_epu8_mask(_mm_test_epi8_mask(pix, pix), vz1, \
+				_mm_shuffle_epi8(_mm_loadu_si128((const __m128i *) (db + Offset)), even)); \
+		col  = _mm256_permutexvar_epi16(_mm256_cvtepu8_epi16(pix), pal16); \
+		if (HIRES) \
+			col = sub ? _mm256_mask_loadu_epi16(col, 0xaaaa, sub + Offset + 1) \
+			          : _mm256_maskz_mov_epi16(0x5555, col); \
+		_mm_mask_storeu_epi8(db + Offset, draw, vz2); \
+		_mm256_mask_storeu_epi16(sc + Offset + (HIRES), draw, col); \
+	} \
+}
+
+TILE_N1X1_512(DrawTile16_Normal1x1_avx512,                  DrawTile16_Normal1x1,                  TILE_M_NONE)
+TILE_N1X1_512(DrawTile16Add_Normal1x1_avx512,               DrawTile16Add_Normal1x1,               TILE_M_ADD)
+TILE_N1X1_512(DrawTile16AddF1_2_Normal1x1_avx512,           DrawTile16AddF1_2_Normal1x1,           TILE_M_ADDF12)
+TILE_N1X1_512(DrawTile16AddS1_2_Normal1x1_avx512,           DrawTile16AddS1_2_Normal1x1,           TILE_M_ADDS12)
+TILE_N1X1_512(DrawTile16Sub_Normal1x1_avx512,               DrawTile16Sub_Normal1x1,               TILE_M_SUB)
+TILE_N1X1_512(DrawTile16SubF1_2_Normal1x1_avx512,           DrawTile16SubF1_2_Normal1x1,           TILE_M_SUBF12)
+TILE_N1X1_512(DrawTile16SubS1_2_Normal1x1_avx512,           DrawTile16SubS1_2_Normal1x1,           TILE_M_SUBS12)
+TILE_N1X1_512(DrawTile16AddBrightness_Normal1x1_avx512,     DrawTile16AddBrightness_Normal1x1,     TILE_M_ADDB)
+TILE_N1X1_512(DrawTile16AddS1_2Brightness_Normal1x1_avx512, DrawTile16AddS1_2Brightness_Normal1x1, TILE_M_ADDS12B)
+TILE_N2X1_512(DrawTile16_Normal2x1_avx512, DrawTile16_Normal2x1, 0)
+TILE_N2X1_512(DrawTile16_Hires_avx512,     DrawTile16_Hires,     1)
+
+#define TILE_X86_INSTALL_1X1(SFX) \
+	Renderers_DrawTile16Normal1x1[0] = DrawTile16_Normal1x1_##SFX; \
+	Renderers_DrawTile16Normal1x1[1] = DrawTile16Add_Normal1x1_##SFX; \
+	Renderers_DrawTile16Normal1x1[2] = DrawTile16AddF1_2_Normal1x1_##SFX; \
+	Renderers_DrawTile16Normal1x1[3] = DrawTile16AddS1_2_Normal1x1_##SFX; \
+	Renderers_DrawTile16Normal1x1[4] = DrawTile16Sub_Normal1x1_##SFX; \
+	Renderers_DrawTile16Normal1x1[5] = DrawTile16SubF1_2_Normal1x1_##SFX; \
+	Renderers_DrawTile16Normal1x1[6] = DrawTile16SubS1_2_Normal1x1_##SFX; \
+	Renderers_DrawTile16Normal1x1[7] = DrawTile16AddBrightness_Normal1x1_##SFX; \
+	Renderers_DrawTile16Normal1x1[8] = DrawTile16AddS1_2Brightness_Normal1x1_##SFX
+
+#define TILE_X86_INSTALL_2X1(SFX) \
+	Renderers_DrawTile16Normal2x1[0] = DrawTile16_Normal2x1_##SFX; \
+	Renderers_DrawTile16Hires[0]     = DrawTile16_Hires_##SFX
+
+static void S9xInstallTileRenderersX86 (void)
+{
+	uint64_t cpu = cpu_features_get();
+
+	if (TILE_SIMD_MAX >= 4 && (cpu & RETRO_SIMD_AVX512))
+	{
+		TILE_X86_INSTALL_1X1(avx512);
+		TILE_X86_INSTALL_2X1(avx512);
+	}
+	else if (TILE_SIMD_MAX >= 3 && (cpu & RETRO_SIMD_AVX2))
+	{
+		TILE_X86_INSTALL_1X1(sse41);
+		TILE_X86_INSTALL_2X1(avx2);
+	}
+	else if (TILE_SIMD_MAX >= 2 && (cpu & RETRO_SIMD_SSE4))
+	{
+		TILE_X86_INSTALL_1X1(sse41);
+		TILE_X86_INSTALL_2X1(sse41);
+	}
+	else if (TILE_SIMD_MAX >= 1 && (cpu & RETRO_SIMD_SSSE3))
+	{
+		TILE_X86_INSTALL_1X1(ssse3);
+		TILE_X86_INSTALL_2X1(ssse3);
+	}
+}
+#endif /* TILE_HAVE_X86_TIERS */
+
 /* Functions to select which converter and renderer to use. */
+
+/* The dispatch arrays start out holding the renderers of the build's
+ * baseline. */
+void S9xInstallTileRenderers (void)
+{
+#if defined(TILE_HAVE_X86_TIERS)
+	S9xInstallTileRenderersX86();
+#endif
+}
 
 void S9xSelectTileRenderers_SFXSpeedup (void)
 {

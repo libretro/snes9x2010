@@ -1,0 +1,188 @@
+/* tile_tier_test.c - checks the run-time selected tile renderers.
+ *
+ * On x86 the core carries tile renderers for SSSE3, SSE4.1, AVX2 and
+ * AVX-512 and picks one set when it starts (S9xInstallTileRenderers in
+ * src/tile.c).  Each has to draw exactly what the SSE2 renderer it
+ * replaces draws.  This hands both the same random tile, palette, depths
+ * and subscreen, for every tier the CPU running it has, and compares all
+ * they wrote, including around the tile.
+ *
+ * It includes src/tile.c to reach the renderers, and links the rest of
+ * the core.  From the repository root, after a build of the core:
+ *
+ *   cc -O2 -o tile_tier_test tools/tile_tier_test.c \
+ *      $(find src filter libretro -name '*.o' ! -name tile.o) \
+ *      -Isrc -Ilibretro -Ilibretro/libretro-common/include \
+ *      -D__LIBRETRO__ -DHAVE_THREADS -DINLINE=inline -lpthread
+ *   ./tile_tier_test
+ *
+ * Prints one line a tier and exits non-zero on the first difference. */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "../src/tile.c"
+
+#if !defined(TILE_HAVE_X86_TIERS)
+int main(void)
+{
+   printf("no run-time selected renderers in this build\n");
+   return 0;
+}
+#else
+
+#define T_PPL    1024
+#define T_ROWS   12
+#define T_CELLS  (T_PPL * T_ROWS)
+#define T_TILES  64
+#define T_ROUNDS 60000
+
+typedef void (*draw_fn)(uint32_t, uint32_t, uint32_t, uint32_t);
+
+struct tier
+{
+   const char *name;
+   uint64_t    need;
+   draw_fn     fn[11];
+};
+
+#define T_1X1(S) DrawTile16_Normal1x1##S, DrawTile16Add_Normal1x1##S, \
+   DrawTile16AddF1_2_Normal1x1##S, DrawTile16AddS1_2_Normal1x1##S, \
+   DrawTile16Sub_Normal1x1##S, DrawTile16SubF1_2_Normal1x1##S, \
+   DrawTile16SubS1_2_Normal1x1##S, DrawTile16AddBrightness_Normal1x1##S, \
+   DrawTile16AddS1_2Brightness_Normal1x1##S
+#define T_2X1(S) DrawTile16_Normal2x1##S, DrawTile16_Hires##S
+
+static const draw_fn base_fn[11] = { T_1X1(), T_2X1() };
+
+static const struct tier tiers[] =
+{
+   { "SSSE3",   RETRO_SIMD_SSSE3,  { T_1X1(_ssse3),  T_2X1(_ssse3)  } },
+   { "SSE4.1",  RETRO_SIMD_SSE4,   { T_1X1(_sse41),  T_2X1(_sse41)  } },
+   { "AVX2",    RETRO_SIMD_AVX2,   { T_1X1(_sse41),  T_2X1(_avx2)   } },
+   { "AVX-512", RETRO_SIMD_AVX512, { T_1X1(_avx512), T_2X1(_avx512) } }
+};
+
+static const char *const fn_name[11] =
+{
+   "1x1", "1x1 add", "1x1 add fixed half", "1x1 add sub half", "1x1 sub",
+   "1x1 sub fixed half", "1x1 sub sub half", "1x1 add brightness",
+   "1x1 add sub half brightness", "2x1", "hires"
+};
+
+static uint8_t  depth[3][T_CELLS], subz[T_CELLS];
+static uint16_t pixels[3][T_CELLS], subs[T_CELLS];
+static uint8_t  cache[2][T_TILES * 64], cached[2][T_TILES];
+static struct SRenderRegs regs;
+
+static uint32_t rnd_state = 0x2010;
+
+static uint32_t rnd(void)
+{
+   rnd_state ^= rnd_state << 13;
+   rnd_state ^= rnd_state >> 17;
+   rnd_state ^= rnd_state << 5;
+   return rnd_state;
+}
+
+static void run(draw_fn fn, int out, uint32_t tile, uint32_t offset,
+      uint32_t start, uint32_t lines)
+{
+   memcpy(depth[out],  depth[0],  sizeof(depth[0]));
+   memcpy(pixels[out], pixels[0], sizeof(pixels[0]));
+   GFX.DB = depth[out];
+   GFX.S  = pixels[out];
+   fn(tile, offset, start, lines);
+}
+
+int main(void)
+{
+   uint64_t cpu = cpu_features_get();
+   uint16_t *palette;
+   unsigned t, i, k, round;
+
+   /* On the heap, so a sanitizer build sees a read past its end. */
+   if (!(palette = (uint16_t*)malloc(256 * sizeof(*palette))))
+      return 1;
+
+   S9xCurRenderRegs  = &regs;
+   regs.ScreenColors = palette;
+   regs.PPL          = T_PPL;
+   regs.RealPPL      = T_PPL;
+   GFX.SubScreen     = subs;
+   GFX.SubZBuffer    = subz;
+   BG.Buffer         = cache[0];
+   BG.BufferFlip     = cache[1];
+   BG.Buffered       = cached[0];
+   BG.BufferedFlip   = cached[1];
+   memset(cached, 1, sizeof(cached));
+
+   for (i = 0; i < T_CELLS; i++)
+   {
+      /* Mostly the depths a frame holds, and every byte value too. */
+      depth[0][i]  = (uint8_t) ((rnd() & 3) ? rnd() & 0x2f : rnd());
+      subz[i]      = (uint8_t) rnd();
+      pixels[0][i] = (uint16_t) rnd();
+      subs[i]      = (uint16_t) rnd();
+   }
+
+   for (t = 0; t < sizeof(tiers) / sizeof(tiers[0]); t++)
+   {
+      if (!(cpu & tiers[t].need))
+      {
+         printf("%-8s not on this CPU, not run\n", tiers[t].name);
+         continue;
+      }
+
+      for (round = 0; round < T_ROUNDS; round++)
+      {
+         uint32_t tile, offset, lines, start, colours;
+
+         if ((round % 64) == 0)
+         {
+            for (i = 0; i < 256; i++)
+               palette[i] = (uint16_t) rnd();
+            memset(brightness_cap, (int) (rnd() & 0x1f), sizeof(brightness_cap));
+         }
+
+         /* 2bpp, 4bpp and 8bpp; a palette can be the last in the table. */
+         BG.TileShift    = 4 + round % 3;
+         colours         = BG.TileShift == 4 ? 4 : BG.TileShift == 5 ? 16 : 256;
+         BG.PaletteShift = 10;
+         BG.PaletteMask  = 0;
+         BG.StartPalette = (rnd() % (256 / colours)) * colours;
+         tile            = (rnd() % T_TILES) | ((rnd() & 1) ? H_FLIP : 0) | ((rnd() & 1) ? V_FLIP : 0);
+         for (k = 0; k < 2; k++)
+            for (i = 0; i < 64; i++)
+               cache[k][(tile & 0x3ff) * 64 + i] = (uint8_t) ((rnd() & 3) ? rnd() % colours : 0);
+
+         GFX.Z1          = (uint8_t) ((rnd() & 3) ? rnd() & 0x2f : rnd());
+         GFX.Z2          = (uint8_t) rnd();
+         GFX.ClipColors  = (uint8_t) (rnd() & 1);
+         GFX.FixedColour = (uint16_t) rnd();
+         lines           = 1 + rnd() % 8;
+         start           = (rnd() % (9 - lines)) * 8;
+         k               = rnd() % 11;
+         offset          = T_PPL * 2 + (k < 9 ? 8 + rnd() % 240 : (rnd() % 32) * 16);
+
+         run(base_fn[k],     1, tile, offset, start, lines);
+         run(tiers[t].fn[k], 2, tile, offset, start, lines);
+
+         if (memcmp(depth[1], depth[2], sizeof(depth[1]))
+               || memcmp(pixels[1], pixels[2], sizeof(pixels[1])))
+         {
+            printf("%-8s FAIL %s: round %u tile %04x shift %u start %u lines %u z1 %u clip %u\n",
+                  tiers[t].name, fn_name[k], round, (unsigned) tile, (unsigned) BG.TileShift,
+                  (unsigned) start, (unsigned) lines, (unsigned) GFX.Z1, (unsigned) GFX.ClipColors);
+            return 1;
+         }
+      }
+
+      printf("%-8s ok, %u tiles\n", tiers[t].name, (unsigned) T_ROUNDS);
+   }
+
+   free(palette);
+   return 0;
+}
+#endif

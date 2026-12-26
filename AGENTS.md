@@ -71,6 +71,16 @@ the frames and samples must come out exactly as if it had not.
 - The ROM `tools/gen_framehash_rom.c` writes waits all three ways the
   core collapses. Its digests are the test.
 
+## SIMD above the baseline
+
+- **The build does not require more than SSE2.** A renderer for a newer
+  set is compiled with a target attribute and put into the dispatch
+  arrays by `S9xInstallTileRenderers` when `cpu_features_get()` reports
+  it. No per-tile test, no `-m` flag in a makefile.
+- **A tier has to measure faster than the one below it**, renderer by
+  renderer. Wider is not faster by itself: a 1x1 row is eight pixels, and
+  drawing two at a time under AVX2 loses to SSE4.1 one at a time.
+
 ## Tests
 
 - `tools/framehash.c` - a headless host that prints digests of the
@@ -80,6 +90,11 @@ the frames and samples must come out exactly as if it had not.
 - `sh tools/feature-macro-check.sh` - every source the packaging builds
   compiles under each strict feature profile with no implicit
   declaration.
+- `tools/tile_tier_test.c` - every tile renderer picked at run time
+  (SSSE3, SSE4.1, AVX2, AVX-512) against the SSE2 one it replaces, on
+  random tiles. Run it on a CPU that has them all; it says which it could
+  not run. `-DTILE_SIMD_MAX=0` to `4` builds a core that stops at a
+  lower tier, for `framehash`.
 - `sh tools/no-libm-check.sh` - no source of the core calls a libm
   function. The core is linked without libm; such a call links where the
   compiler expands it inline and leaves an undefined symbol where it
