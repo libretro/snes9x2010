@@ -190,6 +190,10 @@ static INLINE uint8_t S9xGetByte (uint32_t Address)
    return S9xGetByteFromRegister(GetAddress, Address);
 }
  
+/* A word can only cross what it wraps at, a page, bank or block, from the last
+ * byte of a page. */
+#define S9X_MAY_CROSS(Address)	(((Address) & 0xff) == 0xff)
+
 static INLINE uint16_t S9xGetWord (uint32_t Address, uint32_t w)
 {
 	uint8_t  *GetAddress;
@@ -199,7 +203,7 @@ static INLINE uint16_t S9xGetWord (uint32_t Address, uint32_t w)
 	uint32_t  mask = MEMMAP_MASK & (w == WRAP_PAGE ? 0xff : (w == WRAP_BANK ? 0xffff : 0xffffff));
 
 	/* Page- or bank-crossing word read: split into two byte reads. */
-	if ((Address & mask) == mask)
+	if (S9X_MAY_CROSS(Address) && (Address & mask) == mask)
 	{
 		PC_t     a;
 		uint32_t addr_tmp = Address + 1;
@@ -287,7 +291,7 @@ static INLINE void S9xSetWord_Write0(uint16_t Word, uint32_t Address, uint32_t w
 
 	/* Page- or bank-crossing word write: split into two byte writes
 	 * (low byte first for Write0 semantics). */
-	if ((Address & (MEMMAP_MASK & w)) == (MEMMAP_MASK & w))
+	if (S9X_MAY_CROSS(Address) && (Address & (MEMMAP_MASK & w)) == (MEMMAP_MASK & w))
 	{
 		PC_t     a;
 		uint32_t addr_tmp = Address + 1;
@@ -337,7 +341,7 @@ static INLINE void S9xSetWord_Write1(uint16_t Word, uint32_t Address, uint32_t w
 
 	/* Page- or bank-crossing word write: split into two byte writes
 	 * (high byte first for Write1 semantics). */
-	if ((Address & (MEMMAP_MASK & w)) == (MEMMAP_MASK & w))
+	if (S9X_MAY_CROSS(Address) && (Address & (MEMMAP_MASK & w)) == (MEMMAP_MASK & w))
 	{
 		PC_t     a;
 		uint32_t addr_tmp = Address + 1;

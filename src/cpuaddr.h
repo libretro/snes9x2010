@@ -253,7 +253,7 @@ DEFINE_Immediate8Slow(JSR)
 #undef DEFINE_Immediate8Slow
 
 #define DEFINE_Immediate8(m) \
-static INLINE uint8_t Immediate8_##m (void) \
+static S9X_ALWAYS_INLINE uint8_t Immediate8_##m (void) \
 { \
 	uint8_t	val = CPU.PCBase[Registers.PCw]; \
 	IF_R(m, OpenBus = val;) \

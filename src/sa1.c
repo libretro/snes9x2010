@@ -1425,7 +1425,8 @@ void S9xSA1MainLoop (void)
 			Opcodes = S9xOpcodesSlow;
 		}
 
-		if ((SA1Registers.PCw & MEMMAP_MASK) + SA1.S9xOpLengths[Op] >= MEMMAP_BLOCK_SIZE)
+		if (OP_NEAR_BLOCK_END(SA1Registers.PCw)
+				&& (SA1Registers.PCw & MEMMAP_MASK) + SA1.S9xOpLengths[Op] >= MEMMAP_BLOCK_SIZE)
 		{
 			uint32_t	oldPC = SA1Registers.PBPC;
 			S9xSA1SetPCBase(SA1Registers.PBPC);

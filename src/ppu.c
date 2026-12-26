@@ -4796,27 +4796,19 @@ static uint8_t	dma_decode_buffer[0x10000];
  * statement-expression form used a GCC extension that older MSVC
  * rejects; this portable form inlines the hot path (one add, one
  * compare, the bit test, the unconditional clear) at every site
- * and only function-calls into addCyclesInDMA_drainEvents when
- * the cycle counter has actually crossed an H-event boundary —
- * which is rare during a single DMA byte. The drain helper itself
- * contains the while loop, which cannot be expressed as a single
- * expression in portable C.
+ * and only calls the event handler when the cycle counter has
+ * actually crossed an H-event boundary, which is rare during a
+ * single DMA byte.
  *
  * CALLER CONSTRAINT: dma_channel is referenced twice. All current
  * call sites pass a simple variable (Channel), so this is safe.
  *
  * Returns TRUE if the DMA should continue, FALSE if HDMA fired in
  * the middle on the same channel and killed it. */
-static void addCyclesInDMA_drainEvents (void)
-{
-	while (CPU.Cycles >= CPU.NextEvent)
-		S9xDoHEventProcessing();
-}
-
 #define addCyclesInDMA(dma_channel) \
 	( (CPU.Cycles += SLOW_ONE_CYCLE), \
 	  ((CPU.Cycles >= CPU.NextEvent) \
-		? (addCyclesInDMA_drainEvents(), 0) : 0), \
+		? (S9xDoHEventProcessing(), 0) : 0), \
 	  ((CPU.HDMARanInDMA & (1u << (dma_channel))) \
 		? (CPU.HDMARanInDMA = 0, (uint8_t) FALSE) \
 		: (CPU.HDMARanInDMA = 0, (uint8_t) TRUE)) )

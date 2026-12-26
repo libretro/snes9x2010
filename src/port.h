@@ -310,7 +310,7 @@ S9X_ACCESS_INLINE void s9x_write_3word (void *s, uint32_t d)
 	if (!CPU.InDMAorHDMA) \
 	{ \
 		CPU.Cycles += speed; \
-		while (CPU.Cycles >= CPU.NextEvent) \
+		if (CPU.Cycles >= CPU.NextEvent) \
 			S9xDoHEventProcessing(); \
 	}
 
@@ -318,7 +318,7 @@ S9X_ACCESS_INLINE void s9x_write_3word (void *s, uint32_t d)
 	if (!CPU.InDMAorHDMA) \
 	{ \
 		CPU.Cycles += speed << 1; \
-		while (CPU.Cycles >= CPU.NextEvent) \
+		if (CPU.Cycles >= CPU.NextEvent) \
 			S9xDoHEventProcessing(); \
 	}
 
@@ -332,6 +332,15 @@ S9X_ACCESS_INLINE void s9x_write_3word (void *s, uint32_t d)
 	if (!CPU.InDMAorHDMA) \
 		CPU.Cycles += speed << 1;
 
+#endif
+
+/* For a few instructions that GCC would rather call than repeat */
+#if defined(__GNUC__)
+#define S9X_ALWAYS_INLINE	INLINE __attribute__((always_inline))
+#elif defined(_MSC_VER)
+#define S9X_ALWAYS_INLINE	__forceinline
+#else
+#define S9X_ALWAYS_INLINE	INLINE
 #endif
 
 /* Starts a global on a cache line of its own. */

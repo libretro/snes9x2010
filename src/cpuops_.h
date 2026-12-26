@@ -184,7 +184,7 @@
 #define AddCycles(n)	{ }
 #else
 #if (S9X_ACCURACY_LEVEL >= 3)
-#define AddCycles(n)	{ CPU.Cycles += (n); while (CPU.Cycles >= CPU.NextEvent) S9xDoHEventProcessing(); }
+#define AddCycles(n)	{ CPU.Cycles += (n); if (CPU.Cycles >= CPU.NextEvent) S9xDoHEventProcessing(); }
 #else
 #define AddCycles(n)	{ CPU.Cycles += (n); }
 #endif

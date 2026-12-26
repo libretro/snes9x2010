@@ -210,6 +210,10 @@ extern struct SOpcodes	S9xOpcodesM1X0[256];
 extern struct SOpcodes	S9xOpcodesM0X1[256];
 extern struct SOpcodes	S9xOpcodesM0X0[256];
 extern struct SOpcodes	S9xOpcodesSlow[256];
+/* The longest instruction is four bytes, so only one that starts in the last
+ * four of a block can reach the next: where its length is worth looking up. */
+#define OP_NEAR_BLOCK_END(pc)	(((pc) & MEMMAP_MASK) >= MEMMAP_BLOCK_SIZE - 4)
+
 extern const uint8_t S9xOpLengthsM1X1[256];
 extern const uint8_t S9xOpLengthsM1X0[256];
 extern const uint8_t S9xOpLengthsM0X1[256];

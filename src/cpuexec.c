@@ -198,9 +198,14 @@ extern struct SLineData		LineData[240];
 extern struct SLineMatrixData	LineMatrixData[240];
 extern uint8_t	*HDMAMemPointers[8];
 static uint32_t idle_loop_target_pc;
-static uint8_t idle_loop_elimination_enable;
 
-static uint8_t finishedFrame = false;
+/* What the main loop has to do after an instruction besides the next one,
+ * in one byte because it looks after each. */
+#define AFTER_FRAME	1	/* the frame is finished */
+#define AFTER_SA1	2	/* run the SA-1 */
+#define AFTER_SPEEDHACK	4	/* skip the wait at idle_loop_target_pc */
+static uint8_t AfterOp;
+
 /* Set when a frame has started in a run that has already shown one. */
 static uint8_t AcquireLate = FALSE;
 
@@ -245,7 +250,7 @@ void S9xIdleLoopReset (void)
  * no per-game cycle hack moving the clock. */
 static INLINE bool S9xIdleLoopAllowed (void)
 {
-	return !(CPU.Flags & ~(IRQ_FLAG | IDLE_PROBE_FLAG)) && !Settings.SA1 && !idle_loop_elimination_enable;
+	return !(CPU.Flags & ~(IRQ_FLAG | IDLE_PROBE_FLAG)) && !Settings.SA1 && !(AfterOp & AFTER_SPEEDHACK);
 }
 
 static INLINE bool S9xIdleLoopSameState (void)
@@ -513,8 +518,8 @@ int32_t S9xIdleLoopWaitCycles (void)
 {
 	int32_t pass = CPU.MemSpeed + TWO_CYCLES;
 
-	if ((CPU.Flags & ~IDLE_PROBE_FLAG) || !CPU.WaitingForInterrupt || finishedFrame
-			|| Settings.SA1 || idle_loop_elimination_enable
+	if ((CPU.Flags & ~IDLE_PROBE_FLAG) || !CPU.WaitingForInterrupt || (AfterOp & AFTER_FRAME)
+			|| Settings.SA1 || (AfterOp & AFTER_SPEEDHACK)
 			|| !CPU.PCBase || CPU.PCBase[Registers.PCw] != 0xcb
 			|| (Registers.PCw & MEMMAP_MASK) + ICPU.S9xOpLengths[0xcb] >= MEMMAP_BLOCK_SIZE
 			|| pass <= 0 || CPU.Cycles >= CPU.NextEvent)
@@ -538,6 +543,13 @@ void S9xUpdateMemorySpeeds (void)
 	}
 }
 
+/* The speedhack's wait is known by its address. */
+static void S9xSkipSpeedhackWait (void)
+{
+	if ((AfterOp & AFTER_SPEEDHACK) && Registers.PBPC == idle_loop_target_pc && CPU.Cycles < CPU.NextEvent)
+		CPU.Cycles = CPU.NextEvent;
+}
+
 void S9xMainLoop (void)
 {
 	if (AcquireLate)
@@ -548,17 +560,18 @@ void S9xMainLoop (void)
 			S9xLibretroSwFbAcquire(IPPU.RenderedScreenWidth, IPPU.RenderedScreenHeight);
 	}
 
+	if (Settings.SA1)
+		AfterOp |= AFTER_SA1;
+	else
+		AfterOp &= ~AFTER_SA1;
+	S9xSkipSpeedhackWait();
+
 	do
 	{
 		do
 		{
 			register uint8_t	Op;
 			register struct	SOpcodes *Opcodes;
-
-			/* Speedhack - skip idle loop if exists. */
-			if (idle_loop_elimination_enable &&
-            (Registers.PBPC == idle_loop_target_pc) && (CPU.Cycles < CPU.NextEvent))
-         CPU.Cycles = CPU.NextEvent;
 
 			if (CPU.Flags)
 			{
@@ -626,7 +639,8 @@ void S9xMainLoop (void)
 				OpenBus = Op;
 			}
 
-			if ((Registers.PCw & MEMMAP_MASK) + ICPU.S9xOpLengths[Op] >= MEMMAP_BLOCK_SIZE)
+			if (OP_NEAR_BLOCK_END(Registers.PCw)
+					&& (Registers.PCw & MEMMAP_MASK) + ICPU.S9xOpLengths[Op] >= MEMMAP_BLOCK_SIZE)
 			{
 				uint8_t	*oldPCBase = CPU.PCBase;
 
@@ -638,21 +652,18 @@ void S9xMainLoop (void)
 			Registers.PCw++;
 			(*Opcodes[Op].S9xOpcode)();
 
-
-			if (Settings.SA1)
-				S9xSA1MainLoop();
-
-		#if (S9X_ACCURACY_LEVEL <= 2)
-			while (CPU.Cycles >= CPU.NextEvent)
-				S9xDoHEventProcessing();
-		#endif
-
-			if (finishedFrame)
-				break;
+			if (AfterOp)
+			{
+				if (AfterOp & AFTER_SA1)
+					S9xSA1MainLoop();
+				if (AfterOp & AFTER_FRAME)
+					break;
+				S9xSkipSpeedhackWait();
+			}
 
 		} while (1);
 
-		if (!finishedFrame)
+		if (!(AfterOp & AFTER_FRAME))
 		{
 			S9xPackStatus();
 
@@ -663,12 +674,12 @@ void S9xMainLoop (void)
 		}
 		else
 		{
-			finishedFrame   = false;
+			AfterOp        &= ~AFTER_FRAME;
 			CPU.Flags      &= ~IDLE_PROBE_FLAG;
 			IdleLoop.Armed  = FALSE;
 			break;
 		}
-	} while (!finishedFrame);
+	} while (!(AfterOp & AFTER_FRAME));
 }
 
 
@@ -697,7 +708,7 @@ static INLINE void speedhacks_manager (void)
 	uint8_t var_mem, var_mem2, var_mem3;
    
    idle_loop_target_pc = 0x00;
-   idle_loop_elimination_enable = FALSE;
+   AfterOp &= ~AFTER_SPEEDHACK;
 
 	switch(Settings.SpeedhackGameID)
    {
@@ -736,7 +747,7 @@ static INLINE void speedhacks_manager (void)
          break;
       case SPEEDHACK_SUPER_MARIO_WORLD:
          idle_loop_target_pc = 0x00806B;
-         idle_loop_elimination_enable = TRUE;
+         AfterOp |= AFTER_SPEEDHACK;
          break;
       default:
          break;
@@ -779,9 +790,9 @@ static void S9xEndScreenRefresh (void)
 	{
 		/* A run shows one frame.  A DMA of more than a frame's length
 		   can end two in one instruction. */
-		if (!finishedFrame)
+		if (!(AfterOp & AFTER_FRAME))
 			S9xDeinitUpdate(IPPU.RenderedScreenWidth, IPPU.RenderedScreenHeight);
-		finishedFrame = true;
+		AfterOp |= AFTER_FRAME;
 	}
 	PPU.GunVLatch = 1000; /* i.e., never latch */
 	PPU.GunHLatch = 0;
@@ -866,7 +877,7 @@ static void S9xStartScreenRefresh (void)
 		   next, if it starts a DMA long enough.  The
 		   buffer for the next is the next run's to ask
 		   for, and S9xMainLoop does. */
-		if (finishedFrame)
+		if (AfterOp & AFTER_FRAME)
 			AcquireLate = TRUE;
 		else
 			S9xLibretroSwFbAcquire(IPPU.RenderedScreenWidth,
@@ -925,11 +936,7 @@ static void S9xStartScreenRefresh (void)
 /* Belongs in the event handler, which runs it for every line.  It has a
  * second caller, for states, and GCC would keep it apart for that: 2% of a
  * whole game with the render thread on. */
-#if defined(__GNUC__)
-static INLINE __attribute__((always_inline)) void RenderLine (uint8_t C)
-#else
-static INLINE void RenderLine (uint8_t C)
-#endif
+static S9X_ALWAYS_INLINE void RenderLine (uint8_t C)
 {
 	if (IPPU.RenderThisFrame)
 	{
@@ -992,98 +999,51 @@ void S9xResumeScreenRefresh (void)
 	if (CPU.NextEvent > Timings.RenderPos)
 		lines++;
 
-	finishedFrame = true; /* no buffer outside of a run */
+	AfterOp |= AFTER_FRAME; /* no buffer outside of a run */
 	S9xStartScreenRefresh();
-	finishedFrame = false;
+	AfterOp &= ~AFTER_FRAME;
 	PPU.MosaicStart = mosaic_start;
 
 	for (i = 0; i < lines; i++)
 		RenderLine((uint8_t) i);
 }
 
-static INLINE void S9xReschedule (void)
+/* The next event, unless the H timer comes before it */
+static INLINE void S9xSchedule (uint8_t next, int32_t hpos, uint8_t irq)
 {
-	uint8_t next;
-	int32_t hpos;
+	int32_t timer = PPU.HTimerPosition;
 
-	next = 0;
-	hpos = 0;
-
-	switch (CPU.WhichEvent)
+	if (timer > CPU.NextEvent && timer < hpos)
 	{
-		case HC_HBLANK_START_EVENT:
-		case HC_IRQ_1_3_EVENT:
-			next = HC_HDMA_START_EVENT;
-			hpos = Timings.HDMAStart;
-			break;
-
-		case HC_HDMA_START_EVENT:
-		case HC_IRQ_3_5_EVENT:
-			next = HC_HCOUNTER_MAX_EVENT;
-			hpos = Timings.H_Max;
-			break;
-
-		case HC_HCOUNTER_MAX_EVENT:
-		case HC_IRQ_5_7_EVENT:
-			next = HC_HDMA_INIT_EVENT;
-			hpos = Timings.HDMAInit;
-			break;
-
-		case HC_HDMA_INIT_EVENT:
-		case HC_IRQ_7_9_EVENT:
-			next = HC_RENDER_EVENT;
-			hpos = Timings.RenderPos;
-			break;
-
-		case HC_RENDER_EVENT:
-		case HC_IRQ_9_A_EVENT:
-			next = HC_WRAM_REFRESH_EVENT;
-			hpos = Timings.WRAMRefreshPos;
-			break;
-
-		case HC_WRAM_REFRESH_EVENT:
-		case HC_IRQ_A_1_EVENT:
-			next = HC_HBLANK_START_EVENT;
-			hpos = Timings.HBlankStart;
-			break;
-	}
-
-	if (((int32_t) PPU.HTimerPosition > CPU.NextEvent) && ((int32_t) PPU.HTimerPosition < hpos))
-	{
-		hpos = (int32_t) PPU.HTimerPosition;
-
-		switch (next)
-		{
-			case HC_HDMA_START_EVENT:
-				next = HC_IRQ_1_3_EVENT;
-				break;
-
-			case HC_HCOUNTER_MAX_EVENT:
-				next = HC_IRQ_3_5_EVENT;
-				break;
-
-			case HC_HDMA_INIT_EVENT:
-				next = HC_IRQ_5_7_EVENT;
-				break;
-
-			case HC_RENDER_EVENT:
-				next = HC_IRQ_7_9_EVENT;
-				break;
-
-			case HC_WRAM_REFRESH_EVENT:
-				next = HC_IRQ_9_A_EVENT;
-				break;
-
-			case HC_HBLANK_START_EVENT:
-				next = HC_IRQ_A_1_EVENT;
-				break;
-		}
+		hpos = timer;
+		next = irq;
 	}
 
 	CPU.NextEvent  = hpos;
 	CPU.WhichEvent = next;
 }
 
+/* The events of a scanline, each scheduled by the one before */
+#define SCHEDULE_HBLANK_START()	S9xSchedule(HC_HBLANK_START_EVENT, Timings.HBlankStart, HC_IRQ_A_1_EVENT)
+#define SCHEDULE_HDMA_START()	S9xSchedule(HC_HDMA_START_EVENT, Timings.HDMAStart, HC_IRQ_1_3_EVENT)
+#define SCHEDULE_HCOUNTER_MAX()	S9xSchedule(HC_HCOUNTER_MAX_EVENT, Timings.H_Max, HC_IRQ_3_5_EVENT)
+#define SCHEDULE_HDMA_INIT()	S9xSchedule(HC_HDMA_INIT_EVENT, Timings.HDMAInit, HC_IRQ_5_7_EVENT)
+#define SCHEDULE_RENDER()	S9xSchedule(HC_RENDER_EVENT, Timings.RenderPos, HC_IRQ_7_9_EVENT)
+#define SCHEDULE_WRAM_REFRESH()	S9xSchedule(HC_WRAM_REFRESH_EVENT, Timings.WRAMRefreshPos, HC_IRQ_9_A_EVENT)
+
+/* After the H timer, what it came before */
+static void S9xScheduleAfterTimer (void)
+{
+	switch (CPU.WhichEvent)
+	{
+		case HC_IRQ_1_3_EVENT: SCHEDULE_HDMA_START();   break;
+		case HC_IRQ_3_5_EVENT: SCHEDULE_HCOUNTER_MAX(); break;
+		case HC_IRQ_5_7_EVENT: SCHEDULE_HDMA_INIT();    break;
+		case HC_IRQ_7_9_EVENT: SCHEDULE_RENDER();       break;
+		case HC_IRQ_9_A_EVENT: SCHEDULE_WRAM_REFRESH(); break;
+		case HC_IRQ_A_1_EVENT: SCHEDULE_HBLANK_START(); break;
+	}
+}
 
 static INLINE uint8_t HDMAReadLineCount (int d)
 {
@@ -1466,7 +1426,7 @@ static uint8_t S9xDoHDMA (uint8_t byte)
 	return (byte);
 }
 
-void S9xDoHEventProcessing (void)
+static INLINE void S9xDoNextEvent (void)
 {
 	uint8_t tmp;
 
@@ -1477,13 +1437,13 @@ void S9xDoHEventProcessing (void)
 			S9xIdleLoopLook();
 			if (PPU.HTimerPosition == Timings.HBlankStart)
 				S9xCheckMissingHTimerPosition();
-			S9xReschedule();
+			SCHEDULE_HDMA_START();
 			break;
 
 		case HC_HDMA_START_EVENT:
 			if (PPU.HTimerPosition == Timings.HDMAStart)
 				S9xCheckMissingHTimerPosition();
-			S9xReschedule();
+			SCHEDULE_HCOUNTER_MAX();
 
 			if (PPU.HDMA && CPU.V_Counter <= PPU.ScreenHeight)
 				PPU.HDMA = S9xDoHDMA(PPU.HDMA);
@@ -1628,14 +1588,14 @@ void S9xDoHEventProcessing (void)
 			}
 
 			CPU.NextEvent = -1;
-			S9xReschedule();
+			SCHEDULE_HDMA_INIT();
 
 			break;
 
 		case HC_HDMA_INIT_EVENT:
 			if (PPU.HTimerPosition == Timings.HDMAInit)
 				S9xCheckMissingHTimerPosition();
-			S9xReschedule();
+			SCHEDULE_RENDER();
 
 			if (CPU.V_Counter == 0)
 				S9xStartHDMA();
@@ -1648,7 +1608,7 @@ void S9xDoHEventProcessing (void)
 
 			if (PPU.HTimerPosition == Timings.RenderPos)
 				S9xCheckMissingHTimerPosition();
-			S9xReschedule();
+			SCHEDULE_WRAM_REFRESH();
 
 			break;
 
@@ -1660,7 +1620,7 @@ void S9xDoHEventProcessing (void)
 
 			if (PPU.HTimerPosition == Timings.WRAMRefreshPos)
 				S9xCheckMissingHTimerPosition();
-			S9xReschedule();
+			SCHEDULE_HBLANK_START();
 
 			break;
 
@@ -1675,10 +1635,18 @@ void S9xDoHEventProcessing (void)
 				S9X_SET_IRQ(PPU_IRQ_SOURCE);
 			}
 
-			S9xReschedule();
+			S9xScheduleAfterTimer();
 			break;
 	}
 
+}
+
+/* Runs the events that are due.  For when there is at least one. */
+void S9xDoHEventProcessing (void)
+{
+	do
+		S9xDoNextEvent();
+	while (CPU.Cycles >= CPU.NextEvent);
 }
 
 #include "cpuops_.h"
