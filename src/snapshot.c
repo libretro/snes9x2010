@@ -886,6 +886,62 @@ static FreezeData	SnapDSP2[] =
 };
 
 #undef STRUCT
+#define STRUCT	struct SDSP3
+
+static FreezeData	SnapDSP3[] =
+{
+	INT_ENTRY(11, DR),
+	INT_ENTRY(11, SR),
+	INT_ENTRY(11, MemoryIndex),
+	INT_ENTRY(11, WinLo),
+	INT_ENTRY(11, WinHi),
+	INT_ENTRY(11, AddLo),
+	INT_ENTRY(11, AddHi),
+	INT_ENTRY(11, Codewords),
+	INT_ENTRY(11, Outwords),
+	INT_ENTRY(11, Symbol),
+	INT_ENTRY(11, BitCount),
+	INT_ENTRY(11, Index),
+	ARRAY_ENTRY(11, Codes, 512, uint16_ARRAY_V),
+	INT_ENTRY(11, BitsLeft),
+	INT_ENTRY(11, ReqBits),
+	INT_ENTRY(11, ReqData),
+	INT_ENTRY(11, BitCommand),
+	INT_ENTRY(11, BaseLength),
+	INT_ENTRY(11, BaseCodes),
+	INT_ENTRY(11, BaseCode),
+	ARRAY_ENTRY(11, CodeLengths, 8, uint8_ARRAY_V),
+	ARRAY_ENTRY(11, CodeOffsets, 8, uint16_ARRAY_V),
+	INT_ENTRY(11, LZCode),
+	INT_ENTRY(11, LZLength),
+	INT_ENTRY(11, X),
+	INT_ENTRY(11, Y),
+	ARRAY_ENTRY(11, Bitmap, 8, uint8_ARRAY_V),
+	ARRAY_ENTRY(11, Bitplane, 8, uint8_ARRAY_V),
+	INT_ENTRY(11, BMIndex),
+	INT_ENTRY(11, BPIndex),
+	INT_ENTRY(11, Count),
+	INT_ENTRY(11, op3e_x),
+	INT_ENTRY(11, op3e_y),
+	ARRAY_ENTRY(11, op1e_terrain, 0x2000, uint16_ARRAY_V),
+	ARRAY_ENTRY(11, op1e_cost, 0x2000, uint16_ARRAY_V),
+	ARRAY_ENTRY(11, op1e_weight, 0x2000, uint16_ARRAY_V),
+	INT_ENTRY(11, op1e_cell),
+	INT_ENTRY(11, op1e_turn),
+	INT_ENTRY(11, op1e_search),
+	INT_ENTRY(11, op1e_x),
+	INT_ENTRY(11, op1e_y),
+	INT_ENTRY(11, op1e_min_radius),
+	INT_ENTRY(11, op1e_max_radius),
+	INT_ENTRY(11, op1e_max_search_radius),
+	INT_ENTRY(11, op1e_max_path_radius),
+	INT_ENTRY(11, op1e_lcv_radius),
+	INT_ENTRY(11, op1e_lcv_steps),
+	INT_ENTRY(11, op1e_lcv_turns),
+	INT_ENTRY(11, Step)
+};
+
+#undef STRUCT
 #define STRUCT	struct SDSP4
 
 static FreezeData	SnapDSP4[] =
@@ -1335,7 +1391,7 @@ uint8_t S9xFreezeGame (void)
 	s.pos  = 0;
 	s.full = FALSE;
 
-	len = sprintf(header, "%s:%04d\n", SNAPSHOT_MAGIC, SNAPSHOT_VERSION);
+	len = sprintf(header, "%s:%04d\n", SNAPSHOT_MAGIC, SNAPSHOT_VERSION_USED);
 	if (s.size < len)
 		return (FALSE);
 	memcpy(s.data, header, len);
@@ -1386,6 +1442,12 @@ uint8_t S9xFreezeGame (void)
 
 	if (Settings.DSP == 2)
 		FreezeStruct(&s, "DP2", &DSP2, SnapDSP2, COUNT(SnapDSP2));
+
+	if (Settings.DSP == 3)
+	{
+		S9xDSP3PreSaveState();
+		FreezeStruct(&s, "DP3", &DSP3, SnapDSP3, COUNT(SnapDSP3));
+	}
 
 	if (Settings.DSP == 4)
 		FreezeStruct(&s, "DP4", &DSP4, SnapDSP4, COUNT(SnapDSP4));
@@ -1631,7 +1693,7 @@ static void UnfreezeStruct (void *sbase, FreezeData *fields, int num_fields, con
 enum
 {
 	B_NAM, B_CPU, B_REG, B_PPU, B_DMA, B_VRA, B_RAM, B_SRA, B_FIL, B_SND,
-	B_CTL, B_TIM, B_SFX, B_SA1, B_SAR, B_DP1, B_DP2, B_DP4, B_CX4, B_ST0,
+	B_CTL, B_TIM, B_SFX, B_SA1, B_SAR, B_DP1, B_DP2, B_DP3, B_DP4, B_CX4, B_ST0,
 	B_OBC, B_OBM, B_MS1, B_S71, B_SRT, B_CLK, B_BSX,
 	B_COUNT
 };
@@ -1644,7 +1706,7 @@ static int UnfreezeScan (snap_t *s, snap_block_t *b, int *version)
 	static const char	names[B_COUNT][4] =
 	{
 		"NAM", "CPU", "REG", "PPU", "DMA", "VRA", "RAM", "SRA", "FIL", "SND",
-		"CTL", "TIM", "SFX", "SA1", "SAR", "DP1", "DP2", "DP4", "CX4", "ST0",
+		"CTL", "TIM", "SFX", "SA1", "SAR", "DP1", "DP2", "DP3", "DP4", "CX4", "ST0",
 		"OBC", "OBM", "MS1", "S71", "SRT", "CLK", "BSX"
 	};
 	const size_t	magic_len = sizeof(SNAPSHOT_MAGIC) - 1;
@@ -1670,6 +1732,7 @@ static int UnfreezeScan (snap_t *s, snap_block_t *b, int *version)
 	need[B_SAR] = Settings.SA1;
 	need[B_DP1] = (Settings.DSP == 1);
 	need[B_DP2] = (Settings.DSP == 2);
+	need[B_DP3] = (Settings.DSP == 3 && *version >= 11);
 	need[B_DP4] = (Settings.DSP == 4);
 	need[B_CX4] = Settings.C4;
 	need[B_ST0] = (Settings.SETA == ST_010);
@@ -1747,11 +1810,16 @@ uint8_t S9xUnfreezeGame (void)
 	UNFREEZE(B_SAR, &SA1Registers, SnapSA1Registers);
 	UNFREEZE(B_DP1, &DSP1, SnapDSP1);
 	UNFREEZE(B_DP2, &DSP2, SnapDSP2);
+	UNFREEZE(B_DP3, &DSP3, SnapDSP3);
 	UNFREEZE(B_DP4, &DSP4, SnapDSP4);
+	S9xDSPPostLoadState();
+	if (b[B_DP3].data)
+		S9xDSP3PostLoadState();
 	if (Settings.C4)
 		UnfreezeBlock(Memory.C4RAM, 8192, &b[B_CX4]);
 	UNFREEZE(B_ST0, &ST010, SnapST010);
 	UNFREEZE(B_OBC, &OBC1, SnapOBC1);
+	S9xOBC1PostLoadState();
 	if (Settings.OBC1)
 		UnfreezeBlock(Memory.OBC1RAM, 8192, &b[B_OBM]);
 
@@ -1841,7 +1909,7 @@ int32_t SnapshotSize(void)
 	char	buffer[1024];
 	int32_t len = 0;
 
-	snprintf(buffer, sizeof(buffer), "%s:%04d\n", SNAPSHOT_MAGIC, SNAPSHOT_VERSION);
+	snprintf(buffer, sizeof(buffer), "%s:%04d\n", SNAPSHOT_MAGIC, SNAPSHOT_VERSION_USED);
 	len += strlen(buffer);
 
 	strcpy(buffer, "NAM:000001:");
@@ -1883,6 +1951,9 @@ int32_t SnapshotSize(void)
 
 	if (Settings.DSP == 2)
 		len += StructSize("DP2", SnapDSP2, COUNT(SnapDSP2));
+
+	if (Settings.DSP == 3)
+		len += StructSize("DP3", SnapDSP3, COUNT(SnapDSP3));
 
 	if (Settings.DSP == 4)
 		len += StructSize("DP4", SnapDSP4, COUNT(SnapDSP4));

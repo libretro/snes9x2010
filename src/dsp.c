@@ -201,6 +201,51 @@ void S9xResetDSP (void)
 	DSP4.waiting4command = TRUE;
 }
 
+/* The chips' sums wrap around at 32 bits. */
+#define ADD32(a, b)	((int32_t) ((uint32_t) (a) + (uint32_t) (b)))
+
+/* Everything here that counts bytes also indexes a buffer.  A command that
+ * could not have got to where the state has it is dropped. */
+void S9xDSPPostLoadState (void)
+{
+	int i;
+
+	if (!DSP1.waiting4command && (!DSP1.in_count || DSP1.in_count > sizeof(DSP1.parameters)
+			|| DSP1.in_index > sizeof(DSP1.parameters) - DSP1.in_count))
+	{
+		DSP1.waiting4command = TRUE;
+		DSP1.in_count        = 0;
+		DSP1.in_index        = 0;
+	}
+	if (DSP1.command == 0x1f && DSP1.out_count)
+		DSP1.out_count = 1; /* older states have what is left */
+
+	if (!DSP2.waiting4command && (DSP2.in_count > sizeof(DSP2.parameters)
+			|| DSP2.in_index >= DSP2.in_count))
+		DSP2.waiting4command = TRUE;
+	if (DSP2.out_count > sizeof(DSP2.output) || DSP2.out_index >= DSP2.out_count)
+	{
+		DSP2.out_count = 0;
+		DSP2.out_index = 0;
+	}
+	DSP2.Op05Len    &= 0xff;
+	DSP2.Op06Len    &= 0xff;
+	DSP2.Op0DInLen  &= 0xff;
+	DSP2.Op0DOutLen &= 0xff;
+
+	if (!DSP4.waiting4command && (DSP4.in_count > sizeof(DSP4.parameters)
+			|| DSP4.in_index >= DSP4.in_count))
+		DSP4.waiting4command = TRUE;
+	/* Two bits of the table to a sprite */
+	i = DSP4.OAM_index * 8 + (DSP4.OAM_bits >> 1);
+	if ((DSP4.OAM_bits & ~14) || i != DSP4.sprite_count || i < 0 || i > 128)
+	{
+		DSP4.OAM_index    = 0;
+		DSP4.OAM_bits     = 0;
+		DSP4.sprite_count = 0;
+	}
+}
+
 uint8_t S9xGetDSP (uint16_t address)
 {
 	return ((*GetDSP)(address));
@@ -702,7 +747,7 @@ static DSP1_ALWAYS_INLINE int16_t DSP1_Truncate (int16_t C, int16_t E)
 	else
 	{
 		if (E < 0)
-			return (C * DSP1ROM[0x0031 + E] >> 15);
+			return (C * DSP1ROM[(0x0031 + E) & 0x3ff] >> 15);
 	}
 
 	return (C);
@@ -1182,20 +1227,26 @@ static void DSP1_Op0E (void)
 
 static void DSP1_Op0B (void)
 {
-	DSP1.Op0BS = (DSP1.Op0BX * DSP1.matrixA[0][0] + DSP1.Op0BY * DSP1.matrixA[0][1] + DSP1.Op0BZ * DSP1.matrixA[0][2]) >> 15;
+	DSP1.Op0BS = ADD32(ADD32(DSP1.Op0BX * DSP1.matrixA[0][0], DSP1.Op0BY * DSP1.matrixA[0][1]), DSP1.Op0BZ * DSP1.matrixA[0][2]) >> 15;
 
 }
 
 static void DSP1_Op1B (void)
 {
-	DSP1.Op1BS = (DSP1.Op1BX * DSP1.matrixB[0][0] + DSP1.Op1BY * DSP1.matrixB[0][1] + DSP1.Op1BZ * DSP1.matrixB[0][2]) >> 15;
+	DSP1.Op1BS = ADD32(ADD32(DSP1.Op1BX * DSP1.matrixB[0][0], DSP1.Op1BY * DSP1.matrixB[0][1]), DSP1.Op1BZ * DSP1.matrixB[0][2]) >> 15;
 
 }
 
 static void DSP1_Op2B (void)
 {
-	DSP1.Op2BS = (DSP1.Op2BX * DSP1.matrixC[0][0] + DSP1.Op2BY * DSP1.matrixC[0][1] + DSP1.Op2BZ * DSP1.matrixC[0][2]) >> 15;
+	DSP1.Op2BS = ADD32(ADD32(DSP1.Op2BX * DSP1.matrixC[0][0], DSP1.Op2BY * DSP1.matrixC[0][1]), DSP1.Op2BZ * DSP1.matrixC[0][2]) >> 15;
 
+}
+
+/* x*x + y*y + z*z - r*r in 32 bits, wrapping like the DSP-1 */
+static DSP1_ALWAYS_INLINE int32_t DSP1_SumOfSquares (int16_t x, int16_t y, int16_t z, int16_t r)
+{
+	return (int32_t) ((uint32_t) (x * x) + (uint32_t) (y * y) + (uint32_t) (z * z) - (uint32_t) (r * r));
 }
 
 static void DSP1_Op08 (void)
@@ -1210,20 +1261,20 @@ static void DSP1_Op08 (void)
 
 static void DSP1_Op18 (void)
 {
-	DSP1.Op18D = (DSP1.Op18X * DSP1.Op18X + DSP1.Op18Y * DSP1.Op18Y + DSP1.Op18Z * DSP1.Op18Z - DSP1.Op18R * DSP1.Op18R) >> 15;
+	DSP1.Op18D = (int16_t) (DSP1_SumOfSquares(DSP1.Op18X, DSP1.Op18Y, DSP1.Op18Z, DSP1.Op18R) >> 15);
 
 }
 
 static void DSP1_Op38 (void)
 {
-	DSP1.Op38D = (DSP1.Op38X * DSP1.Op38X + DSP1.Op38Y * DSP1.Op38Y + DSP1.Op38Z * DSP1.Op38Z - DSP1.Op38R * DSP1.Op38R) >> 15;
+	DSP1.Op38D = (int16_t) (DSP1_SumOfSquares(DSP1.Op38X, DSP1.Op38Y, DSP1.Op38Z, DSP1.Op38R) >> 15);
 	DSP1.Op38D++;
 
 }
 
 static void DSP1_Op28 (void)
 {
-	int32_t	Radius = DSP1.Op28X * DSP1.Op28X + DSP1.Op28Y * DSP1.Op28Y + DSP1.Op28Z * DSP1.Op28Z;
+	int32_t	Radius = DSP1_SumOfSquares(DSP1.Op28X, DSP1.Op28Y, DSP1.Op28Z, 0);
 
 	if (Radius == 0)
 		DSP1.Op28R = 0;
@@ -1286,7 +1337,7 @@ static DSP1_NOINLINE void DSP1_Execute (void)
 	switch (DSP1.command)
 	{
 		case 0x1f:
-			DSP1.out_count = 2048;
+			DSP1.out_count = 1; /* and one more after each byte */
 			break;
 
 		case 0x00: /* Multiple*/
@@ -1877,7 +1928,8 @@ void DSP1SetByte (uint8_t byte, uint16_t address)
 }
 
 /* Runs when the last byte of a result has been read: the raster command
- * computes its next line, command 1F returns the DSP-1 data ROM. */
+ * computes its next line, command 1F goes on to the next byte of the
+ * DSP-1 data ROM, low byte first. */
 static DSP1_NOINLINE uint8_t DSP1_OutputDone (uint8_t t)
 {
 	if (DSP1.command == 0x1a || DSP1.command == 0x0a)
@@ -1897,10 +1949,11 @@ static DSP1_NOINLINE uint8_t DSP1_OutputDone (uint8_t t)
 
 	if (DSP1.command == 0x1f)
 	{
-		if ((DSP1.out_index % 2) != 0)
-			t = (uint8_t) DSP1ROM[DSP1.out_index >> 1];
-		else
-			t = DSP1ROM[DSP1.out_index >> 1] >> 8;
+		uint32_t index = (DSP1.out_index - 1) & 2047;
+
+		t = (uint8_t) (DSP1ROM[index >> 1] >> ((index & 1) << 3));
+		if (index != 2047)
+			DSP1.out_count = 1;
 	}
 
 	return (t);
@@ -1922,7 +1975,7 @@ uint8_t DSP1GetByte (uint16_t address)
 		return (0x80);
 
 	index          = DSP1.out_index;
-	t              = (uint8_t) DSP1.output[index];
+	t              = DSP1.output[index & 0x1FF];
 	DSP1.out_index = index + 1;
 	DSP1.out_count = --count;
 	if (count == 0)
@@ -2058,7 +2111,7 @@ static void DSP2_Op09 (void)
 	DSP2.Op09Word1 = DSP2.parameters[0] | (DSP2.parameters[1] << 8);
 	DSP2.Op09Word2 = DSP2.parameters[2] | (DSP2.parameters[3] << 8);
 
-	temp = DSP2.Op09Word1 * DSP2.Op09Word2;
+	temp = (uint32_t) DSP2.Op09Word1 * DSP2.Op09Word2;
 	DSP2.output[0] =  temp        & 0xFF;
 	DSP2.output[1] = (temp >>  8) & 0xFF;
 	DSP2.output[2] = (temp >> 16) & 0xFF;
@@ -2240,7 +2293,7 @@ void DSP2SetByte (uint8_t byte, uint16_t address)
 						DSP2.in_index   = 0;
 						DSP2.in_count   = (DSP2.Op0DInLen + 1) >> 1;
 						DSP2.Op0DHasLen = TRUE;
-						if (byte)
+						if (byte && DSP2.in_count)
 							DSP2.waiting4command = FALSE;
 					}
 
@@ -2415,6 +2468,10 @@ static const uint16_t	DSP3_DataROM[1024] =
 };
 
 static void DSP3_Command (void);
+static void DSP3_Coordinate (void);
+static void DSP3_DumpDataROM (void);
+static void DSP3_MemoryDump (void);
+static void DSP3_TestMemory (void);
 static void DSP3_Decode_Data (void);
 static void DSP3_Decode_Tree (void);
 static void DSP3_Decode_Symbols (void);
@@ -2450,6 +2507,38 @@ static void DSP3_OP1E_D1 (int16_t, int16_t *, int16_t *);
 static void DSP3_OP3E (void);
 
 
+/* What the next byte or word goes to, as a save state has it */
+static void (*const DSP3_Steps[]) (void) =
+{
+	DSP3_Command,    DSP3_Reset,      DSP3_DumpDataROM, DSP3_Coordinate,
+	DSP3_OP03,       DSP3_OP06,       DSP3_OP07,        DSP3_OP07_A,
+	DSP3_OP07_B,     DSP3_OP0C,       DSP3_TestMemory,  DSP3_OP10,
+	DSP3_Convert,    DSP3_Convert_A,  DSP3_OP1C,        DSP3_OP1C_A,
+	DSP3_OP1C_B,     DSP3_OP1C_C,     DSP3_OP1E,        DSP3_OP1E_A1,
+	DSP3_OP1E_A2,    DSP3_OP1E_A3,    DSP3_OP1E_B,      DSP3_OP1E_C,
+	DSP3_OP1E_C1,    DSP3_OP1E_C2,    DSP3_MemoryDump,  DSP3_Decode,
+	DSP3_Decode_A,   DSP3_Decode_Symbols, DSP3_Decode_Tree, DSP3_Decode_Data,
+	DSP3_OP3E
+};
+
+#define DSP3_STEPS	(sizeof(DSP3_Steps) / sizeof(DSP3_Steps[0]))
+
+void S9xDSP3PreSaveState (void)
+{
+	DSP3.Step = 0;
+	while (DSP3.Step < DSP3_STEPS - 1 && DSP3_Steps[DSP3.Step] != SetDSP3)
+		DSP3.Step++;
+}
+
+void S9xDSP3PostLoadState (void)
+{
+	SetDSP3 = DSP3_Steps[DSP3.Step < DSP3_STEPS ? DSP3.Step : 0];
+	if (DSP3.BMIndex > 8 || (DSP3.BMIndex & 1))
+		DSP3.BMIndex = 0;
+	if (DSP3.BPIndex > 8 || (DSP3.BPIndex & 1))
+		DSP3.BPIndex = 0;
+}
+
 void DSP3_Reset (void)
 {
 	DSP3.DR = 0x0080;
@@ -2465,7 +2554,7 @@ static void DSP3_TestMemory (void)
 
 static void DSP3_DumpDataROM (void)
 {
-	DSP3.DR = DSP3_DataROM[DSP3.MemoryIndex++];
+	DSP3.DR = DSP3_DataROM[DSP3.MemoryIndex++ & 0x3ff];
 	if (DSP3.MemoryIndex == 1024)
 		SetDSP3 = &DSP3_Reset;
 }
@@ -2490,7 +2579,7 @@ static void DSP3_OP03 (void)
 
 	Lo  = (uint8_t) (DSP3.DR);
 	Hi  = (uint8_t) (DSP3.DR >> 8);
-	Ofs = (DSP3.WinLo * Hi << 1) + (Lo << 1);
+	Ofs = (int16_t) ((uint32_t) (DSP3.WinLo * Hi + Lo) << 1);
 
 	DSP3.DR = Ofs >> 1;
 	SetDSP3 = &DSP3_Reset;
@@ -2500,7 +2589,7 @@ static void DSP3_OP07_B (void)
 {
 	int16_t Ofs;
 
-	Ofs = (DSP3.WinLo * DSP3.AddHi << 1) + (DSP3.AddLo << 1);
+	Ofs = (int16_t) ((uint32_t) (DSP3.WinLo * DSP3.AddHi + DSP3.AddLo) << 1);
 
 	DSP3.DR = Ofs >> 1;
 	SetDSP3 = &DSP3_Reset;
@@ -2531,7 +2620,7 @@ static void DSP3_OP07_A (void)
 	if (DSP3.AddHi >= DSP3.WinHi)
 		DSP3.AddHi -= DSP3.WinHi;
 
-	DSP3.DR = DSP3.AddLo | (DSP3.AddHi << 8) | ((DSP3.AddHi >> 8) & 0xff);
+	DSP3.DR = DSP3.AddLo | (DSP3.AddHi * 256) | ((DSP3.AddHi >> 8) & 0xff);
 	SetDSP3 = &DSP3_OP07_B;
 }
 
@@ -2709,10 +2798,10 @@ static void DSP3_Decode_Data (void)
 		DSP3.BaseCode = DSP3.ReqBits;
 	}
 
-	if (!DSP3_GetBits(DSP3.CodeLengths[DSP3.BaseCode]))
+	if (!DSP3_GetBits(DSP3.CodeLengths[DSP3.BaseCode & 7]))
 		return;
 
-	DSP3.Symbol = DSP3.Codes[DSP3.CodeOffsets[DSP3.BaseCode] + DSP3.ReqBits];
+	DSP3.Symbol = DSP3.Codes[(DSP3.CodeOffsets[DSP3.BaseCode & 7] + DSP3.ReqBits) & 0x1ff];
 	DSP3.BaseCode = 0xffff;
 
 	if (DSP3.Symbol & 0xff00)
@@ -2760,10 +2849,10 @@ static void DSP3_Decode_Tree (void)
 		if (!DSP3_GetBits(3))
 			return;
 
-		DSP3.ReqBits++;
+		DSP3.ReqBits = (DSP3.ReqBits & 7) + 1;
 
-		DSP3.CodeLengths[DSP3.Index] = (uint8_t) DSP3.ReqBits;
-		DSP3.CodeOffsets[DSP3.Index] = DSP3.Symbol;
+		DSP3.CodeLengths[DSP3.Index & 7] = (uint8_t) DSP3.ReqBits;
+		DSP3.CodeOffsets[DSP3.Index & 7] = DSP3.Symbol;
 		DSP3.Index++;
 
 		DSP3.Symbol += 1 << DSP3.ReqBits;
@@ -2820,7 +2909,7 @@ static void DSP3_Decode_Symbols (void)
 
 		DSP3.BitCommand = 0xffff;
 
-		DSP3.Codes[DSP3.Index++] = DSP3.Symbol;
+		DSP3.Codes[DSP3.Index++ & 0x1ff] = DSP3.Symbol;
 		DSP3.Codewords--;
 
 	}
@@ -2863,9 +2952,9 @@ static void DSP3_OP3E (void)
 
 	DSP3_OP03();
 
-	DSP3.op1e_terrain[DSP3.DR] = 0x00;
-	DSP3.op1e_cost[DSP3.DR]    = 0xff;
-	DSP3.op1e_weight[DSP3.DR]  = 0;
+	DSP3.op1e_terrain[DSP3.DR & 0x1fff] = 0x00;
+	DSP3.op1e_cost[DSP3.DR & 0x1fff]    = 0xff;
+	DSP3.op1e_weight[DSP3.DR & 0x1fff]  = 0;
 
 	DSP3.op1e_max_search_radius = 0;
 	DSP3.op1e_max_path_radius   = 0;
@@ -2957,7 +3046,7 @@ static void DSP3_OP1E_A1 (void)
 
 static void DSP3_OP1E_A2 (void)
 {
-	DSP3.op1e_terrain[DSP3.op1e_cell] = (uint8_t) (DSP3.DR & 0x00ff);
+	DSP3.op1e_terrain[DSP3.op1e_cell & 0x1fff] = (uint8_t) (DSP3.DR & 0x00ff);
 
 	DSP3.SR = 0x0084;
 	SetDSP3 = &DSP3_OP1E_A3;
@@ -2965,17 +3054,17 @@ static void DSP3_OP1E_A2 (void)
 
 static void DSP3_OP1E_A3 (void)
 {
-	DSP3.op1e_cost[DSP3.op1e_cell] = (uint8_t) (DSP3.DR & 0x00ff);
+	DSP3.op1e_cost[DSP3.op1e_cell & 0x1fff] = (uint8_t) (DSP3.DR & 0x00ff);
 
 	if (DSP3.op1e_lcv_radius == 1)
 	{
-		if (DSP3.op1e_terrain[DSP3.op1e_cell] & 1)
-			DSP3.op1e_weight[DSP3.op1e_cell] = 0xff;
+		if (DSP3.op1e_terrain[DSP3.op1e_cell & 0x1fff] & 1)
+			DSP3.op1e_weight[DSP3.op1e_cell & 0x1fff] = 0xff;
 		else
-			DSP3.op1e_weight[DSP3.op1e_cell] = DSP3.op1e_cost[DSP3.op1e_cell];
+			DSP3.op1e_weight[DSP3.op1e_cell & 0x1fff] = DSP3.op1e_cost[DSP3.op1e_cell & 0x1fff];
 	}
 	else
-		DSP3.op1e_weight[DSP3.op1e_cell] = 0xff;
+		DSP3.op1e_weight[DSP3.op1e_cell & 0x1fff] = 0xff;
 
 	DSP3_OP1E_D((int16_t) (DSP3.op1e_turn + 2), &DSP3.op1e_x, &DSP3.op1e_y);
 	DSP3.op1e_lcv_steps--;
@@ -3020,7 +3109,7 @@ static void DSP3_OP1E_B1 (void)
 					DSP3_OP03();
 
 					DSP3.op1e_cell = DSP3.DR;
-					if (DSP3.op1e_cost[DSP3.op1e_cell] < 0x80 && DSP3.op1e_terrain[DSP3.op1e_cell] < 0x40)
+					if (DSP3.op1e_cost[DSP3.op1e_cell & 0x1fff] < 0x80 && DSP3.op1e_terrain[DSP3.op1e_cell & 0x1fff] < 0x40)
 						DSP3_OP1E_B2(); /* end cell perimeter */
 				}
 
@@ -3059,10 +3148,10 @@ static void DSP3_OP1E_B2 (void)
 
 		if (0 <= y && y < DSP3.WinHi && 0 <= x && x < DSP3.WinLo)
 		{
-			if (DSP3.op1e_terrain[cell] < 0x80 || DSP3.op1e_weight[cell] == 0)
+			if (DSP3.op1e_terrain[cell & 0x1fff] < 0x80 || DSP3.op1e_weight[cell & 0x1fff] == 0)
 			{
-				if (DSP3.op1e_weight[cell] < path)
-					path = DSP3.op1e_weight[cell];
+				if (DSP3.op1e_weight[cell & 0x1fff] < path)
+					path = DSP3.op1e_weight[cell & 0x1fff];
 			}
 		} /* end step travel */
 
@@ -3070,7 +3159,7 @@ static void DSP3_OP1E_B2 (void)
 	} /* end while turns */
 
 	if (path != 0xff)
-		DSP3.op1e_weight[DSP3.op1e_cell] = path + DSP3.op1e_cost[DSP3.op1e_cell];
+		DSP3.op1e_weight[DSP3.op1e_cell & 0x1fff] = path + DSP3.op1e_cost[DSP3.op1e_cell & 0x1fff];
 }
 
 static void DSP3_OP1E_C (void)
@@ -3153,7 +3242,7 @@ static void DSP3_OP1E_C1 (void)
 
 static void DSP3_OP1E_C2 (void)
 {
-	DSP3.DR = DSP3.op1e_weight[DSP3.op1e_cell];
+	DSP3.DR = DSP3.op1e_weight[DSP3.op1e_cell & 0x1fff];
 
 	DSP3_OP1E_D((int16_t) (DSP3.op1e_turn + 2), &DSP3.op1e_x, &DSP3.op1e_y);
 	DSP3.op1e_lcv_steps--;
@@ -3168,7 +3257,7 @@ static void DSP3_OP1E_D (int16_t move, int16_t *lo, int16_t *hi)
 	int16_t	Lo;
 	int16_t	Hi;
 
-	dataOfs = ((move << 1) + 0x03b2) & 0x03ff;
+	dataOfs = ((move * 2) + 0x03b2) & 0x03ff;
 
 	DSP3.AddHi = DSP3_DataROM[dataOfs];
 	DSP3.AddLo = DSP3_DataROM[dataOfs + 1];
@@ -3213,11 +3302,11 @@ static void DSP3_OP1E_D1 (int16_t move, int16_t *lo, int16_t *hi)
 	int16_t	Lo, Hi;
 
 	if ((*lo) & 1)
-		DSP3.AddHi = HiAdd[move + 8];
+		DSP3.AddHi = HiAdd[(move & 7) + 8];
 	else
-		DSP3.AddHi = HiAdd[move + 0];
+		DSP3.AddHi = HiAdd[move & 7];
 
-	DSP3.AddLo = LoAdd[move];
+	DSP3.AddLo = LoAdd[move & 7];
 
 	Lo = (uint8_t) (*lo);
 	Hi = (uint8_t) (*hi);
@@ -3496,7 +3585,7 @@ static void DSP4_OP01 (void)
 	DSP4.view_yofsenv      = DSP4_READ_WORD();
 
 	/* initial (x, y, offset) at starting raster line*/
-	DSP4.view_x1         = (DSP4.world_x + DSP4.world_xenv) >> 16;
+	DSP4.view_x1         = ADD32(DSP4.world_x, DSP4.world_xenv) >> 16;
 	DSP4.view_y1         = DSP4.world_y >> 16;
 	DSP4.view_xofs1      = DSP4.world_x >> 16;
 	DSP4.view_yofs1      = DSP4.world_yofs;
@@ -3512,7 +3601,7 @@ static void DSP4_OP01 (void)
 
 		/* perspective projection of world (x, y, scroll) points*/
 		/* based on the current projection lines*/
-		DSP4.view_x2    = (((DSP4.world_x + DSP4.world_xenv) >> 16) * DSP4.distance >> 15) + (DSP4.view_turnoff_x * DSP4.distance >> 15);
+		DSP4.view_x2    = ((ADD32(DSP4.world_x, DSP4.world_xenv) >> 16) * DSP4.distance >> 15) + (DSP4.view_turnoff_x * DSP4.distance >> 15);
 		DSP4.view_y2    = (DSP4.world_y >> 16) * DSP4.distance >> 15;
 		DSP4.view_xofs2 = DSP4.view_x2;
 		DSP4.view_yofs2 = (DSP4.world_yofs * DSP4.distance >> 15) + DSP4.poly_bottom[0][0] - DSP4.view_y2;
@@ -3523,7 +3612,7 @@ static void DSP4_OP01 (void)
 		/* 4. Viewer y-position below the horizon*/
 		/* 5. Number of raster lines drawn in this iteration*/
 		DSP4_CLEAR_OUT();
-		DSP4_WRITE_WORD((DSP4.world_x + DSP4.world_xenv) >> 16);
+		DSP4_WRITE_WORD(ADD32(DSP4.world_x, DSP4.world_xenv) >> 16);
 		DSP4_WRITE_WORD(DSP4.view_x2);
 		DSP4_WRITE_WORD(DSP4.world_y >> 16);
 		DSP4_WRITE_WORD(DSP4.view_y2);
@@ -3578,15 +3667,15 @@ static void DSP4_OP01 (void)
 				/* 2. vertical scroll offset ($210E)*/
 				/* 3. horizontal scroll offset ($210D)*/
 				DSP4_WRITE_WORD(DSP4.poly_ptr[0][0]);
-				DSP4_WRITE_WORD((y_scroll + 0x8000) >> 16);
-				DSP4_WRITE_WORD((x_scroll + 0x8000) >> 16);
+				DSP4_WRITE_WORD(ADD32(y_scroll, 0x8000) >> 16);
+				DSP4_WRITE_WORD(ADD32(x_scroll, 0x8000) >> 16);
 
 				/* update memory address*/
 				DSP4.poly_ptr[0][0] -= 4;
 
 				/* update screen values*/
-				x_scroll += px_dx;
-				y_scroll += py_dy;
+				x_scroll = ADD32(x_scroll, px_dx);
+				y_scroll = ADD32(y_scroll, py_dy);
 			}
 		}
 
@@ -3599,12 +3688,12 @@ static void DSP4_OP01 (void)
 		DSP4.view_yofs1 = DSP4.view_yofs2;
 
 		/* add deltas for projection lines*/
-		DSP4.world_dx += SEX78(DSP4.world_ddx);
-		DSP4.world_dy += SEX78(DSP4.world_ddy);
+		DSP4.world_dx = ADD32(DSP4.world_dx, SEX78(DSP4.world_ddx));
+		DSP4.world_dy = ADD32(DSP4.world_dy, SEX78(DSP4.world_ddy));
 
 		/* update projection lines*/
-		DSP4.world_x += (DSP4.world_dx + DSP4.world_xenv);
-		DSP4.world_y += DSP4.world_dy;
+		DSP4.world_x = ADD32(DSP4.world_x, ADD32(DSP4.world_dx, DSP4.world_xenv));
+		DSP4.world_y = ADD32(DSP4.world_y, DSP4.world_dy);
 
 		/* update road turnoff position*/
 		DSP4.view_turnoff_x += DSP4.view_turnoff_dx;
@@ -3794,15 +3883,15 @@ static void DSP4_OP07 (void)
 				/* 2. vertical scroll offset ($2110)*/
 				/* 3. horizontal scroll offset ($210F)*/
 				DSP4_WRITE_WORD(DSP4.poly_ptr[0][0]);
-				DSP4_WRITE_WORD((y_scroll + 0x8000) >> 16);
-				DSP4_WRITE_WORD((x_scroll + 0x8000) >> 16);
+				DSP4_WRITE_WORD(ADD32(y_scroll, 0x8000) >> 16);
+				DSP4_WRITE_WORD(ADD32(x_scroll, 0x8000) >> 16);
 
 				/* update memory address*/
 				DSP4.poly_ptr[0][0] -= 4;
 
 				/* update screen values*/
-				x_scroll += px_dx;
-				y_scroll += py_dy;
+				x_scroll = ADD32(x_scroll, px_dx);
+				y_scroll = ADD32(y_scroll, py_dy);
 			}
 		}
 
@@ -4109,8 +4198,8 @@ static void DSP4_OP08 (void)
 					int16_t	x_left, x_right;
 
 					/* project new coordinates*/
-					w_left  += left_inc;
-					w_right += right_inc;
+					w_left  = ADD32(w_left, left_inc);
+					w_right = ADD32(w_right, right_inc);
 
 					/* grab integer portion, drop fraction (no rounding)*/
 					x_left  = w_left  >> 16;
@@ -4526,7 +4615,7 @@ static void DSP4_OP0D (void)
 	DSP4.view_yofsenv      = DSP4_READ_WORD();
 
 	/* initial (x, y, offset) at starting raster line*/
-	DSP4.view_x1    = (DSP4.world_x + DSP4.world_xenv) >> 16;
+	DSP4.view_x1    = ADD32(DSP4.world_x, DSP4.world_xenv) >> 16;
 	DSP4.view_y1    = DSP4.world_y >> 16;
 	DSP4.view_xofs1 = DSP4.world_x >> 16;
 	DSP4.view_yofs1 = DSP4.world_yofs;
@@ -4540,7 +4629,7 @@ static void DSP4_OP0D (void)
 
 		/* perspective projection of world (x, y, scroll) points*/
 		/* based on the current projection lines*/
-		DSP4.view_x2    = (((DSP4.world_x + DSP4.world_xenv) >> 16) * DSP4.distance >> 15) + (DSP4.view_turnoff_x * DSP4.distance >> 15);
+		DSP4.view_x2    = ((ADD32(DSP4.world_x, DSP4.world_xenv) >> 16) * DSP4.distance >> 15) + (DSP4.view_turnoff_x * DSP4.distance >> 15);
 		DSP4.view_y2    = (DSP4.world_y >> 16) * DSP4.distance >> 15;
 		DSP4.view_xofs2 = DSP4.view_x2;
 		DSP4.view_yofs2 = (DSP4.world_yofs * DSP4.distance >> 15) + DSP4.poly_bottom[0][0] - DSP4.view_y2;
@@ -4551,7 +4640,7 @@ static void DSP4_OP0D (void)
 		/* 4. Viewer y-position below the horizon*/
 		/* 5. Number of raster lines drawn in this iteration*/
 		DSP4_CLEAR_OUT();
-		DSP4_WRITE_WORD((DSP4.world_x + DSP4.world_xenv) >> 16);
+		DSP4_WRITE_WORD(ADD32(DSP4.world_x, DSP4.world_xenv) >> 16);
 		DSP4_WRITE_WORD(DSP4.view_x2);
 		DSP4_WRITE_WORD(DSP4.world_y >> 16);
 		DSP4_WRITE_WORD(DSP4.view_y2);
@@ -4608,15 +4697,15 @@ static void DSP4_OP0D (void)
 				/* 2. vertical scroll offset ($210E)*/
 				/* 3. horizontal scroll offset ($210D)*/
 				DSP4_WRITE_WORD(DSP4.poly_ptr[0][0]);
-				DSP4_WRITE_WORD((y_scroll + 0x8000) >> 16);
-				DSP4_WRITE_WORD((x_scroll + 0x8000) >> 16);
+				DSP4_WRITE_WORD(ADD32(y_scroll, 0x8000) >> 16);
+				DSP4_WRITE_WORD(ADD32(x_scroll, 0x8000) >> 16);
 
 				/* update memory address*/
 				DSP4.poly_ptr[0][0] -= 4;
 
 				/* update screen values*/
-				x_scroll += px_dx;
-				y_scroll += py_dy;
+				x_scroll = ADD32(x_scroll, px_dx);
+				y_scroll = ADD32(y_scroll, py_dy);
 			}
 		}
 
@@ -4629,12 +4718,12 @@ static void DSP4_OP0D (void)
 		DSP4.view_yofs1 = DSP4.view_yofs2;
 
 		/* add deltas for projection lines*/
-		DSP4.world_dx += SEX78(DSP4.world_ddx);
-		DSP4.world_dy += SEX78(DSP4.world_ddy);
+		DSP4.world_dx = ADD32(DSP4.world_dx, SEX78(DSP4.world_ddx));
+		DSP4.world_dy = ADD32(DSP4.world_dy, SEX78(DSP4.world_ddy));
 
 		/* update projection lines*/
-		DSP4.world_x += (DSP4.world_dx + DSP4.world_xenv);
-		DSP4.world_y += DSP4.world_dy;
+		DSP4.world_x = ADD32(DSP4.world_x, ADD32(DSP4.world_dx, DSP4.world_xenv));
+		DSP4.world_y = ADD32(DSP4.world_y, DSP4.world_dy);
 
 		/* command check*/
 
@@ -4716,7 +4805,7 @@ static void DSP4_OP0F (void)
 	DSP4.view_yofsenv      = DSP4_READ_WORD();
 
 	/* initial (x, y, offset) at starting raster line*/
-	DSP4.view_x1         = (DSP4.world_x + DSP4.world_xenv) >> 16;
+	DSP4.view_x1         = ADD32(DSP4.world_x, DSP4.world_xenv) >> 16;
 	DSP4.view_y1         = DSP4.world_y >> 16;
 	DSP4.view_xofs1      = DSP4.world_x >> 16;
 	DSP4.view_yofs1      = DSP4.world_yofs;
@@ -4732,7 +4821,7 @@ static void DSP4_OP0F (void)
 
 		/* perspective projection of world (x, y, scroll) points*/
 		/* based on the current projection lines*/
-		DSP4.view_x2    = ((DSP4.world_x + DSP4.world_xenv) >> 16) * DSP4.distance >> 15;
+		DSP4.view_x2    = (ADD32(DSP4.world_x, DSP4.world_xenv) >> 16) * DSP4.distance >> 15;
 		DSP4.view_y2    = (DSP4.world_y >> 16) * DSP4.distance >> 15;
 		DSP4.view_xofs2 = DSP4.view_x2;
 		DSP4.view_yofs2 = (DSP4.world_yofs * DSP4.distance >> 15) + DSP4.poly_bottom[0][0] - DSP4.view_y2;
@@ -4743,7 +4832,7 @@ static void DSP4_OP0F (void)
 		/* 4. Viewer y-position below the horizon*/
 		/* 5. Number of raster lines drawn in this iteration*/
 		DSP4_CLEAR_OUT();
-		DSP4_WRITE_WORD((DSP4.world_x + DSP4.world_xenv) >> 16);
+		DSP4_WRITE_WORD(ADD32(DSP4.world_x, DSP4.world_xenv) >> 16);
 		DSP4_WRITE_WORD(DSP4.view_x2);
 		DSP4_WRITE_WORD(DSP4.world_y >> 16);
 		DSP4_WRITE_WORD(DSP4.view_y2);
@@ -4833,15 +4922,15 @@ static void DSP4_OP0F (void)
 				/* 2. vertical scroll offset ($210E)*/
 				/* 3. horizontal scroll offset ($210D)*/
 				DSP4_WRITE_WORD(DSP4.poly_ptr[0][0]);
-				DSP4_WRITE_WORD((y_scroll + 0x8000) >> 16);
-				DSP4_WRITE_WORD((x_scroll + 0x8000) >> 16);
+				DSP4_WRITE_WORD(ADD32(y_scroll, 0x8000) >> 16);
+				DSP4_WRITE_WORD(ADD32(x_scroll, 0x8000) >> 16);
 
 				/* update memory address*/
 				DSP4.poly_ptr[0][0] -= 4;
 
 				/* update screen values*/
-				x_scroll += px_dx;
-				y_scroll += py_dy;
+				x_scroll = ADD32(x_scroll, px_dx);
+				y_scroll = ADD32(y_scroll, py_dy);
 			}
 		}
 
@@ -4854,12 +4943,12 @@ static void DSP4_OP0F (void)
 		DSP4.view_yofs1 = DSP4.view_yofs2;
 
 		/* add deltas for projection lines*/
-		DSP4.world_dx += SEX78(DSP4.world_ddx);
-		DSP4.world_dy += SEX78(DSP4.world_ddy);
+		DSP4.world_dx = ADD32(DSP4.world_dx, SEX78(DSP4.world_ddx));
+		DSP4.world_dy = ADD32(DSP4.world_dy, SEX78(DSP4.world_ddy));
 
 		/* update projection lines*/
-		DSP4.world_x += (DSP4.world_dx + DSP4.world_xenv);
-		DSP4.world_y += DSP4.world_dy;
+		DSP4.world_x = ADD32(DSP4.world_x, ADD32(DSP4.world_dx, DSP4.world_xenv));
+		DSP4.world_y = ADD32(DSP4.world_y, DSP4.world_dy);
 
 		/* update road turnoff position*/
 		DSP4.view_turnoff_x += DSP4.view_turnoff_dx;
@@ -5070,15 +5159,15 @@ static void DSP4_OP10 (void)
 				/* 2. vertical scroll offset ($2110)*/
 				/* 3. horizontal scroll offset ($210F)*/
 				DSP4_WRITE_WORD(DSP4.poly_ptr[0][0]);
-				DSP4_WRITE_WORD((y_scroll + 0x8000) >> 16);
-				DSP4_WRITE_WORD((x_scroll + 0x8000) >> 16);
+				DSP4_WRITE_WORD(ADD32(y_scroll, 0x8000) >> 16);
+				DSP4_WRITE_WORD(ADD32(x_scroll, 0x8000) >> 16);
 
 				/* update memory address*/
 				DSP4.poly_ptr[0][0] -= 4;
 
 				/* update screen values*/
-				x_scroll += px_dx;
-				y_scroll += py_dy;
+				x_scroll = ADD32(x_scroll, px_dx);
+				y_scroll = ADD32(y_scroll, py_dy);
 			}
 		}
 

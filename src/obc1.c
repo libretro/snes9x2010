@@ -264,6 +264,14 @@ void S9xResetOBC1 (void)
 	OBC1.shift = (Memory.OBC1RAM[0x1ff6] & 3) << 1;
 }
 
+/* Both make up an index into OBC1RAM. */
+void S9xOBC1PostLoadState (void)
+{
+	OBC1.basePtr  = (OBC1.basePtr == 0x1800) ? 0x1800 : 0x1c00;
+	OBC1.address &= 0x7f;
+	OBC1.shift   &= 6;
+}
+
 uint8_t * S9xGetBasePointerOBC1 (uint16_t Address)
 {
 	if (Address >= 0x7ff0 && Address <= 0x7ff6)

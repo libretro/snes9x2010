@@ -181,7 +181,10 @@
 #define _SNAPSHOT_H_
 
 #define SNAPSHOT_MAGIC		"#!s9xsnp"
-#define SNAPSHOT_VERSION	10
+#define SNAPSHOT_VERSION	11
+/* Version 11 has the DSP-3.  Without one a state is still a version 10, and
+ * loads in cores that know no later one. */
+#define SNAPSHOT_VERSION_USED	(Settings.DSP == 3 ? 11 : 10)
 
 #define SUCCESS			1
 #define WRONG_FORMAT		(-1)

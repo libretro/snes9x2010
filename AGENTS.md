@@ -133,6 +133,8 @@ check bounds before the access rather than after it.
   hold all 512 KB and still load.
 - A fast load keeps decoded tiles whose VRAM is the same. Anything else that
   gets cached from the state has to be dropped in `S9xResetPPUFast`.
+- Every index and length a state restores is made safe after loading, as in
+  `S9xDSPPostLoadState`. A new field that indexes something goes there too.
 - The makefile does not track headers: `make clean` after changing one.
 
 ## Tests
@@ -164,6 +166,9 @@ check bounds before the access rather than after it.
   buffers, in every interpolation mode, against the digests of the same
   DSP run clock by clock. Games use a small part of what it can do; run
   this after any change to the DSP, and once with SIMD off.
+- `tools/dsp_state_test.c` - the DSP-1 to DSP-4 on random commands and random
+  states. Build it with AddressSanitizer and UBSan: any byte sent to a chip
+  and any value in a state has to stay inside its buffers.
 - `tools/state_test.c` - save states that are cut short or damaged are
   refused and leave the game as it was, and a run-ahead loop shows what
   plain running shows. Run it against an AddressSanitizer build of the

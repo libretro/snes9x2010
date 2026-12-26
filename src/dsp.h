@@ -513,6 +513,8 @@ struct SDSP3
 	int16_t	op1e_lcv_radius;
 	int16_t	op1e_lcv_steps;
 	int16_t	op1e_lcv_turns;
+
+	uint8_t	Step;				/* only for save states */
 };
 
 struct SDSP4
@@ -605,6 +607,9 @@ extern struct SDSP4	DSP4;
 uint8_t S9xGetDSP (uint16_t);
 void S9xSetDSP (uint8_t, uint16_t);
 void S9xResetDSP (void);
+void S9xDSPPostLoadState (void);
+void S9xDSP3PreSaveState (void);
+void S9xDSP3PostLoadState (void);
 uint8_t DSP1GetByte (uint16_t);
 void DSP1SetByte (uint8_t, uint16_t);
 uint8_t DSP2GetByte (uint16_t);

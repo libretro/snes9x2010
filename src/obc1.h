@@ -192,6 +192,7 @@ extern struct SOBC1	OBC1;
 void S9xSetOBC1 (uint8_t, uint16_t);
 uint8_t S9xGetOBC1 (uint16_t);
 void S9xResetOBC1 (void);
+void S9xOBC1PostLoadState (void);
 uint8_t * S9xGetBasePointerOBC1 (uint16_t);
 uint8_t * S9xGetMemPointerOBC1 (uint16_t);
 
