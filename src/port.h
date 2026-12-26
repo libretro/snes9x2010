@@ -322,6 +322,15 @@ S9X_ACCESS_INLINE void s9x_write_3word (void *s, uint32_t d)
 			S9xDoHEventProcessing(); \
 	}
 
+/* For what is rare enough not to be worth its place in a hot function */
+#if defined(__GNUC__)
+#define S9X_NOINLINE	__attribute__((noinline, cold))
+#elif defined(_MSC_VER) && _MSC_VER >= 1300
+#define S9X_NOINLINE	__declspec(noinline)
+#else
+#define S9X_NOINLINE
+#endif
+
 /* For a few instructions that GCC would rather call than repeat */
 #if defined(__GNUC__)
 #define S9X_ALWAYS_INLINE	INLINE __attribute__((always_inline))
