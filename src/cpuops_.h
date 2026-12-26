@@ -183,11 +183,7 @@
 #ifdef SA1_OPCODES
 #define AddCycles(n)	{ }
 #else
-#if (S9X_ACCURACY_LEVEL >= 3)
 #define AddCycles(n)	{ CPU.Cycles += (n); if (CPU.Cycles >= CPU.NextEvent) S9xDoHEventProcessing(); }
-#else
-#define AddCycles(n)	{ CPU.Cycles += (n); }
-#endif
 #endif
 
 #include "cpuaddr.h"

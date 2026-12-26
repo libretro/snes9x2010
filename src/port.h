@@ -304,8 +304,8 @@ S9X_ACCESS_INLINE void s9x_write_3word (void *s, uint32_t d)
 
 #include "pixform.h"
 
-#if (S9X_ACCURACY_LEVEL >= 2)
-
+/* The time an access takes.  An event that is due by the end of it happens
+ * then, not after the instruction: HV-IRQ and HDMA among them. */
 #define addCyclesInMemoryAccess \
 	if (!CPU.InDMAorHDMA) \
 	{ \
@@ -321,18 +321,6 @@ S9X_ACCESS_INLINE void s9x_write_3word (void *s, uint32_t d)
 		if (CPU.Cycles >= CPU.NextEvent) \
 			S9xDoHEventProcessing(); \
 	}
-
-#else
-
-#define addCyclesInMemoryAccess \
-	if (!CPU.InDMAorHDMA) \
-		CPU.Cycles += speed;
-
-#define addCyclesInMemoryAccess_x2 \
-	if (!CPU.InDMAorHDMA) \
-		CPU.Cycles += speed << 1;
-
-#endif
 
 /* For a few instructions that GCC would rather call than repeat */
 #if defined(__GNUC__)
