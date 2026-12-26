@@ -201,6 +201,7 @@ static void S9xSoftResetCPU (void)
 	CPU.MemSpeedx2 = SLOW_ONE_CYCLE * 2;
 	CPU.FastROMSpeed = SLOW_ONE_CYCLE;
 	S9xUpdateMemorySpeeds();
+	S9xIdleLoopReset();
 	CPU.InDMA = FALSE;
 	CPU.InHDMA = FALSE;
 	CPU.InDMAorHDMA = FALSE;

@@ -188,6 +188,7 @@
 #include "cheats.h"
 
 struct SCPUState		CPU;
+struct SIdleLoop		IdleLoop;
 struct SICPU			ICPU;
 struct SRegisters		Registers;
 struct SPPU			PPU;

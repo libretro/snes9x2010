@@ -326,6 +326,52 @@ struct SCPUState
 	uint8_t	WaitingForInterrupt;
 };
 
+/* Idle loop collapsing.
+ *
+ * A game waiting for the next interrupt runs the same few instructions
+ * over and over, reading memory that nothing is changing.  When the
+ * CPU arrives twice at the same backward branch target in the same
+ * state, with nothing in between but plain memory reads, every further
+ * trip round is the same trip until the next event; those trips are
+ * added to the clock instead of executed.  See S9xIdleLoopRepeat().
+ *
+ * The loop body is decoded: it has to be a straight run of instructions
+ * that cannot write.  Effects counts what decoding cannot see: an
+ * access outside directly mapped memory, an event, an interrupt.  A
+ * trip through such a body that leaves the count alone was plain reads.
+ *
+ * A read of a status register that only reports the time is a plain
+ * read as long as the answer cannot change: Limit is the earliest
+ * point on the clock at which one read in the last trip could. */
+struct SIdleLoop
+{
+	uint32_t	Effects;
+	uint32_t	Head;
+	uint32_t	HeadEffects;
+	int32_t	HeadCycles;
+	int32_t	Limit;
+	int32_t	Countdown;
+	int32_t	Skip;
+	uint32_t	Flags;
+	int32_t	IRQPending;
+	struct SRegisters	Regs;
+	uint8_t	Status[4];
+	uint8_t	OpenBus;
+	uint8_t	IRQActive;
+	uint8_t	WaitingForInterrupt;
+	uint8_t	HaveState;
+	uint8_t	Proven;
+	uint8_t	Misses;
+	uint16_t	HeadEnd;
+};
+
+#define S9X_IDLE_NO_HEAD	0xffffffff
+#define S9X_IDLE_NO_LIMIT	0x7fffffff
+#define S9X_IDLE_SKIP_MIN	15
+#define S9X_IDLE_SKIP_MAX	1023
+#define S9X_IDLE_MISSES		4
+#define S9X_BUS_EFFECT()	(IdleLoop.Effects++)
+
 #define HC_HBLANK_START_EVENT	1
 #define HC_IRQ_1_3_EVENT	2
 #define HC_HDMA_START_EVENT	3
@@ -454,6 +500,7 @@ void S9xMessage (S9xMessagePriority p, S9xMessageCategory c, const char *msg);
 
 extern struct SSettings			Settings;
 extern struct SCPUState			CPU;
+extern struct SIdleLoop			IdleLoop;
 extern struct STimings			Timings;
 extern struct SSNESGameFixes	SNESGameFixes;
 

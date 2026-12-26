@@ -47,6 +47,29 @@ ever edited in this core.
   core has no implicit-declaration warning: GCC 14 makes it an error, and
   older compilers cut the returned pointer to an int.
 
+## CPU: idle loops
+
+A game waiting for an interrupt spins on a few instructions. The core
+adds those trips to the clock instead of executing them
+(`S9xIdleLoopArrive`, `S9xIdleLoopWaitCycles` in `src/cpuexec.c`), and
+the frames and samples must come out exactly as if it had not.
+
+- **What a skipped trip may contain** is decided by decoding it against
+  `S9xIdleLoopOp`: instructions that read memory or work on registers,
+  in ROM, closed by the branch that loops.
+- **Everything decoding cannot see counts as an effect**
+  (`S9X_BUS_EFFECT()`): an access that leaves directly mapped memory, an
+  event, an interrupt, a change of PC that is not a branch or a JMP. New
+  code that changes what the CPU can observe outside of one of its own
+  instructions - a coprocessor stepped from the main loop, a register
+  handler reached by a new path - calls it too, or is kept out with the
+  checks in `S9xIdleLoopAllowed`.
+- **A register read is only treated as a plain read** when a second read
+  finds the same state, and then with the point on the clock where its
+  answer can change recorded in `IdleLoop.Limit`, as `$4212` does.
+- The ROM `tools/gen_framehash_rom.c` writes waits all three ways the
+  core collapses. Its digests are the test.
+
 ## Tests
 
 - `tools/framehash.c` - a headless host that prints digests of the

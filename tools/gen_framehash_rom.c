@@ -12,6 +12,10 @@
  * renderer has to get right, and every frame differs from the last so
  * a digest that stops changing is itself a failure.
  *
+ * One pass of its loop in sixteen then waits out the frame, on a flag
+ * the NMI handler sets, on HVBJOY and with WAI, which is what the CPU
+ * core's idle loop collapsing has to count exactly.
+ *
  * 128 KB because memmap.c rejects anything reporting less than 2^7 KB.
  *
  *   cc -O2 -o gen_framehash_rom tools/gen_framehash_rom.c
@@ -77,6 +81,7 @@ int main(int argc, char **argv)
    unsigned    L, M, set, m1, m2, m4;
    unsigned    b_m1, b_m2, b_m4, b_s1, b_s2, b_s3;
    unsigned    b_st, st_skip;
+   unsigned    b_wt, w1, w2, w3, nmi;
    unsigned    i;
    unsigned    checksum = 0, complement;
    FILE       *f;
@@ -87,7 +92,7 @@ int main(int argc, char **argv)
    e(0x78);                          /* SEI                        */
    e(0x18); e(0xFB);                 /* CLC ; XCE  -> native       */
    e(0xC2); e(0x30);                 /* REP #$30   -> 16-bit A,X,Y */
-   e(0xA2); e(0xFF); e(0x1F); e(0x1B);    /* LDX #$1FFF ; TXS      */
+   e(0xA2); e(0xFF); e(0x1F); e(0x9A);    /* LDX #$1FFF ; TXS      */
    e(0xE2); e(0x20);                 /* SEP #$20   -> 8-bit A      */
    e(0x9C); e(0x00); e(0x42);        /* STZ $4200  no NMI/IRQ      */
    e(0xA9); e(0x8F); sta(0x2100);      /* force blank                */
@@ -197,6 +202,7 @@ int main(int argc, char **argv)
    lda_sta(0x08, 0x2133);   /* pseudo-hires: the only thing here that
                              * reaches mid-frame resolution promotion */
    lda_sta(0x0F, 0x2100);   /* visible, full brightness            */
+   lda_sta(0x80, 0x4200);   /* NMI on: the handler below sets $10  */
 
    e(0x9C); e(0x00); e(0x00);        /* STZ $00  frame counter     */
 
@@ -249,7 +255,40 @@ int main(int argc, char **argv)
    st_skip = n;
    patch(b_st, st_skip);
    e(0xE6); e(0x00);                 /* INC $00                    */
+
+   /* One pass in sixteen waits for the next frame the three ways games
+    * do: spinning on a RAM flag the NMI handler sets, spinning on the
+    * blanking bit of HVBJOY, and WAI.  These are the loops the CPU core
+    * adds to the clock instead of executing, so the frames after them
+    * only come out the same if every skipped trip was counted exactly.
+    * The other fifteen passes run free, which keeps the register writes
+    * landing all over the frame. */
+   e(0xA5); e(0x00);                 /* LDA $00                    */
+   e(0x29); e(0x0F);                 /* AND #$0F                   */
+   b_wt = n; e(0xD0); e(0x00);       /* BNE no wait                */
+   e(0x64); e(0x10);                 /* STZ $10                    */
+   w1 = n;
+   e(0xA5); e(0x10);                 /* LDA $10                    */
+   e(0xF0); e((int)((w1 - (n + 1)) & 0xFF));     /* BEQ w1         */
+   w2 = n;
+   e(0xAD); e(0x12); e(0x42);        /* LDA $4212                  */
+   e(0x30); e((int)((w2 - (n + 1)) & 0xFF));     /* BMI w2         */
+   w3 = n;
+   e(0xAD); e(0x12); e(0x42);        /* LDA $4212                  */
+   e(0x10); e((int)((w3 - (n + 1)) & 0xFF));     /* BPL w3         */
+   e(0xCB);                          /* WAI                        */
+   patch(b_wt, n);
+
+   if (n + 2 - M > 128)
+   {
+      fprintf(stderr, "gen_framehash_rom: frame loop too long for BRA\n");
+      return 1;
+   }
    bra(M);
+
+   nmi = n;
+   e(0xE6); e(0x10);                 /* INC $10                    */
+   e(0x40);                          /* RTI                        */
 
    /* The HDMA window table at $00:FE00.  Fifteen entries of sixteen
     * lines, each giving window 1 a left and a right edge.  The edges
@@ -298,6 +337,8 @@ int main(int argc, char **argv)
    rom[0x7FDA] = 0x33;
    rom[0x7FDB] = 0x00;   /* version                                   */
 
+   rom[0x7FEA] = (unsigned char)(nmi & 0xFF);          /* native NMI   */
+   rom[0x7FEB] = (unsigned char)(0x80 | (nmi >> 8));
    rom[0x7FFC] = 0x00;   /* emulation reset vector -> $8000           */
    rom[0x7FFD] = 0x80;
 

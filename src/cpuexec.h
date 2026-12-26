@@ -289,6 +289,19 @@ void S9xLibretroSwFbAbort (void);
 #define memory_speed_block(block, addr) \
 	(Memory.BlockSpeed[block] ? (int32_t) Memory.BlockSpeed[block] : memory_speed(addr))
 
+/* A taken backward branch has landed on Registers.PBPC.  Code that
+ * is not idling is looked at less and less often, so what a loop that
+ * does work pays is the countdown. */
+void S9xIdleLoopArrive (uint16_t end);
+void S9xIdleLoopReset (void);
+int32_t S9xIdleLoopWaitCycles (void);
+
+#define S9X_IDLE_LOOP_ARRIVE(end) \
+	do { \
+		if (--IdleLoop.Countdown < 0) \
+			S9xIdleLoopArrive(end); \
+	} while (0)
+
 /* Refills Memory.BlockSpeed.  Called whenever the ROM speed or the
  * cycle lengths change. */
 void S9xUpdateMemorySpeeds (void);

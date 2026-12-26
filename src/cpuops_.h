@@ -190,6 +190,15 @@
 #endif
 #endif
 
+/* Only the main CPU's loops are collapsed. */
+#ifdef SA1_OPCODES
+#define IDLE_LOOP_ARRIVE(end)
+#define S9xSetPCBaseBranch	S9xSetPCBase
+#else
+#define IDLE_LOOP_ARRIVE(end)	S9X_IDLE_LOOP_ARRIVE(end)
+#define S9xSetPCBaseBranch	S9xSetPCBaseQuiet
+#endif
+
 #include "cpuaddr.h"
 #include "cpuops.h"
 #include "cpumacro.h"
@@ -2963,6 +2972,7 @@ static void Op00 (void)
 
 void S9xOpcode_IRQ (void)
 {
+	S9X_BUS_EFFECT();
 
 	/* IRQ and NMI do an opcode fetch as their first "IO" cycle.*/
 	AddCycles(CPU.MemSpeed + ONE_CYCLE);
@@ -3030,6 +3040,7 @@ void S9xOpcode_IRQ (void)
 
 void S9xOpcode_NMI (void)
 {
+	S9X_BUS_EFFECT();
 
 	/* IRQ and NMI do an opcode fetch as their first "IO" cycle.*/
 	AddCycles(CPU.MemSpeed + ONE_CYCLE);
@@ -3610,6 +3621,7 @@ static void OpCB (void)
 		CPU.WaitingForInterrupt = TRUE;
 		Registers.PCw--;
 		AddCycles(TWO_CYCLES);
+		CPU.Cycles += S9xIdleLoopWaitCycles();
 	}
 #endif	/* SA1_OPCODES*/
 }

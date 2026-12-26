@@ -202,6 +202,219 @@ static uint8_t idle_loop_elimination_enable;
 
 static uint8_t finishedFrame = false;
 
+/* What an opcode may do inside a loop that is collapsed.  1: it reads
+ * memory or works on registers, and writes nothing - loads, compares,
+ * arithmetic on A, register transfers, flag changes other than I, NOP,
+ * WAI.  2: a branch or JMP, allowed as the last instruction only.
+ * 0: anything that writes memory, uses the stack, changes the register
+ * widths or the interrupt mask, or leaves the loop. */
+static const uint8_t S9xIdleLoopOp[256] =
+{
+/*     x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 xA xB xC xD xE xF */
+	0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 1,  /* 0x */
+	2, 1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 0, 1, 0, 1,  /* 1x */
+	0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 1, 0, 1, 1, 0, 1,  /* 2x */
+	2, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1,  /* 3x */
+	0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 2, 1, 0, 1,  /* 4x */
+	2, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,  /* 5x */
+	0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 1,  /* 6x */
+	2, 1, 1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,  /* 7x */
+	2, 0, 2, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0,  /* 8x */
+	2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0,  /* 9x */
+	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1,  /* Ax */
+	2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,  /* Bx */
+	1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1,  /* Cx */
+	2, 1, 1, 1, 0, 1, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1,  /* Dx */
+	1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1,  /* Ex */
+	2, 1, 1, 1, 0, 1, 0, 1, 1, 1, 0, 0, 0, 1, 0, 1  /* Fx */
+};
+
+void S9xIdleLoopReset (void)
+{
+	IdleLoop.Head      = S9X_IDLE_NO_HEAD;
+	IdleLoop.Limit     = S9X_IDLE_NO_LIMIT;
+	IdleLoop.Countdown = 0;
+	IdleLoop.Skip      = S9X_IDLE_SKIP_MIN;
+	IdleLoop.HaveState = FALSE;
+	IdleLoop.Proven    = FALSE;
+	IdleLoop.Misses    = 0;
+}
+
+/* The trips are only the same when nothing but the game's own code
+ * runs between them: no second CPU, no interrupt about to be taken,
+ * no per-game cycle hack moving the clock. */
+static INLINE bool S9xIdleLoopAllowed (void)
+{
+	return !(CPU.Flags & ~IRQ_FLAG) && !Settings.SA1 && !idle_loop_elimination_enable;
+}
+
+static INLINE bool S9xIdleLoopSameState (void)
+{
+	return IdleLoop.Regs.PC.xPBPC == Registers.PBPC
+		&& IdleLoop.Regs.A.W  == Registers.A.W
+		&& IdleLoop.Regs.X.W  == Registers.X.W
+		&& IdleLoop.Regs.Y.W  == Registers.Y.W
+		&& IdleLoop.Regs.S.W  == Registers.S.W
+		&& IdleLoop.Regs.D.W  == Registers.D.W
+		&& IdleLoop.Regs.P.W  == Registers.P.W
+		&& IdleLoop.Regs.DB   == Registers.DB
+		&& IdleLoop.Status[0] == ICPU._Carry
+		&& IdleLoop.Status[1] == ICPU._Zero
+		&& IdleLoop.Status[2] == ICPU._Negative
+		&& IdleLoop.Status[3] == ICPU._Overflow
+		&& IdleLoop.OpenBus   == OpenBus
+		&& IdleLoop.Flags     == CPU.Flags
+		&& IdleLoop.IRQPending == CPU.IRQPending
+		&& IdleLoop.IRQActive == CPU.IRQActive
+		&& IdleLoop.WaitingForInterrupt == CPU.WaitingForInterrupt;
+}
+
+static void S9xIdleLoopRecord (void)
+{
+	IdleLoop.Regs       = Registers;
+	IdleLoop.Status[0]  = ICPU._Carry;
+	IdleLoop.Status[1]  = ICPU._Zero;
+	IdleLoop.Status[2]  = ICPU._Negative;
+	IdleLoop.Status[3]  = ICPU._Overflow;
+	IdleLoop.OpenBus    = OpenBus;
+	IdleLoop.Flags      = CPU.Flags;
+	IdleLoop.IRQPending = CPU.IRQPending;
+	IdleLoop.IRQActive  = CPU.IRQActive;
+	IdleLoop.WaitingForInterrupt = CPU.WaitingForInterrupt;
+	IdleLoop.HaveState  = TRUE;
+}
+
+/* True when the instructions from Registers.PCw up to end, the address
+ * after the branch that has just been taken, are a straight run of
+ * read-only instructions closed by that branch.  Such a run cannot
+ * write memory and cannot be left except by its last instruction, and
+ * the only way back to that instruction once past it is a backward
+ * transfer, which is either an arrival seen here or a counted effect.
+ * So a trip from the start of the run to this arrival with no effect
+ * counted was one pass through the run, all plain reads. */
+static bool S9xIdleLoopBodyIsPlain (uint16_t end)
+{
+	uint32_t pc    = Registers.PCw;
+	uint32_t count = 0;
+
+	/* In ROM, so the instructions decoded here are the ones the trip
+	 * executed, and in one block of the memory map. */
+	if (!CPU.PCBase || end <= pc || end - pc > 24
+			|| (pc & ~MEMMAP_MASK) != ((uint32_t) (end - 1) & ~MEMMAP_MASK)
+			|| !Memory.BlockIsROM[(Registers.PBPC & 0xffffff) >> MEMMAP_SHIFT])
+		return FALSE;
+
+	while (pc < end)
+	{
+		uint8_t op  = CPU.PCBase[pc];
+		uint8_t use = S9xIdleLoopOp[op];
+
+		pc += ICPU.S9xOpLengths[op];
+
+		if (!use || ++count > 8)
+			return FALSE;
+		if (use == 2)
+			return pc == end;
+	}
+
+	return FALSE;
+}
+
+/* A taken backward branch has landed on Registers.PBPC, and the
+ * countdown says to look.
+ *
+ * HaveState means the recorded state is the one the CPU was in at the
+ * previous call, which was the previous arrival, at this same address.
+ * If the trip from there to here was a run of read-only instructions
+ * with no effect counted and the CPU is in that state again, the next trip does what this one did and takes as
+ * long, and so does every one after it until the clock reaches the
+ * next event or the point where a status register read in the trip
+ * could answer differently.  All the trips that end before that are
+ * added to the clock here.  The one that reaches it is executed, so
+ * an event is taken at the access it has always been taken at.
+ *
+ * Otherwise the state is recorded for the next arrival to compare
+ * against.  After S9X_IDLE_MISSES looks in a row that found a new
+ * address, a trip with effects or a delay loop, the code is taken to
+ * be doing work and is left alone for a number of arrivals that
+ * doubles each time, up to S9X_IDLE_SKIP_MAX, until a loop collapses. */
+void S9xIdleLoopArrive (uint16_t end)
+{
+	bool plain = IdleLoop.Effects == IdleLoop.HeadEffects && IdleLoop.HeadEnd == end;
+
+	IdleLoop.Countdown = 0;
+
+	if (Registers.PBPC != IdleLoop.Head)
+	{
+		IdleLoop.Head      = Registers.PBPC;
+		IdleLoop.HaveState = FALSE;
+		IdleLoop.Proven    = FALSE;
+		IdleLoop.Misses++;
+	}
+	else if (plain && IdleLoop.HaveState && S9xIdleLoopSameState() && S9xIdleLoopAllowed()
+			&& S9xIdleLoopBodyIsPlain(end))
+	{
+		int32_t trip  = CPU.Cycles - IdleLoop.HeadCycles;
+		int32_t until = CPU.NextEvent < IdleLoop.Limit ? CPU.NextEvent : IdleLoop.Limit;
+
+		if (trip > 0 && CPU.Cycles < until)
+			CPU.Cycles += ((until - 1 - CPU.Cycles) / trip) * trip;
+
+		IdleLoop.Proven = TRUE;
+		IdleLoop.Misses = 0;
+		IdleLoop.Skip   = S9X_IDLE_SKIP_MIN;
+	}
+	else if (plain && IdleLoop.HaveState)
+	{
+		/* Plain reads, but the state moved: a delay loop counting
+		 * down.  Not worth another look for a while. */
+		IdleLoop.Misses = S9X_IDLE_MISSES;
+	}
+	else
+	{
+		/* Either the first plain trip, or a trip with effects: the
+		 * one an event fell in, if this is an idle loop. */
+		if (!plain)
+			IdleLoop.Misses++;
+		S9xIdleLoopRecord();
+	}
+
+	if (IdleLoop.Misses >= S9X_IDLE_MISSES)
+	{
+		/* Nothing here is waiting.  The next look starts afresh. */
+		IdleLoop.Head      = S9X_IDLE_NO_HEAD;
+		IdleLoop.HaveState = FALSE;
+		IdleLoop.Proven    = FALSE;
+		IdleLoop.Misses    = 0;
+		IdleLoop.Countdown = IdleLoop.Skip;
+		if (IdleLoop.Skip < S9X_IDLE_SKIP_MAX)
+			IdleLoop.Skip = IdleLoop.Skip * 2 + 1;
+	}
+
+	IdleLoop.HeadEffects = IdleLoop.Effects;
+	IdleLoop.HeadCycles  = CPU.Cycles;
+	IdleLoop.HeadEnd     = end;
+	IdleLoop.Limit       = S9X_IDLE_NO_LIMIT;
+}
+
+/* WAI has just run and nothing has woken it.  Until an event does, each
+ * pass of the main loop fetches the same WAI and adds the same cycles.
+ * Returns the cycles of all the passes that end before the next event,
+ * for the caller to add; the pass that reaches the event is executed. */
+int32_t S9xIdleLoopWaitCycles (void)
+{
+	int32_t pass = CPU.MemSpeed + TWO_CYCLES;
+
+	if (CPU.Flags || !CPU.WaitingForInterrupt || finishedFrame
+			|| Settings.SA1 || idle_loop_elimination_enable
+			|| !CPU.PCBase || CPU.PCBase[Registers.PCw] != 0xcb
+			|| (Registers.PCw & MEMMAP_MASK) + ICPU.S9xOpLengths[0xcb] >= MEMMAP_BLOCK_SIZE
+			|| pass <= 0 || CPU.Cycles >= CPU.NextEvent)
+		return 0;
+
+	return ((CPU.NextEvent - 1 - CPU.Cycles) / pass) * pass;
+}
+
 void S9xUpdateMemorySpeeds (void)
 {
 	uint32_t block;
@@ -963,6 +1176,8 @@ static uint8_t S9xDoHDMA (uint8_t byte)
 void S9xDoHEventProcessing (void)
 {
 	uint8_t tmp;
+
+	S9X_BUS_EFFECT();
 
 	switch (CPU.WhichEvent)
 	{

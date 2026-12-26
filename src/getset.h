@@ -445,7 +445,11 @@ static void S9xSetPCBase_cold (uint32_t Address, uint8_t *GetAddress)
 	}
 }
 
-static INLINE void S9xSetPCBase (uint32_t Address)
+/* S9xSetPCBaseQuiet is for the transfers the idle loop detector sees
+ * for itself, branches and JMP.  Every other change of PC goes through
+ * S9xSetPCBase and counts as an effect: a trip that left the loop by a
+ * call or a return and came back was not a trip round the loop. */
+static INLINE void S9xSetPCBaseQuiet (uint32_t Address)
 {
 	int block;
 	uint8_t *GetAddress;
@@ -466,6 +470,12 @@ static INLINE void S9xSetPCBase (uint32_t Address)
 	}
 
 	S9xSetPCBase_cold(Address, GetAddress);
+}
+
+static INLINE void S9xSetPCBase (uint32_t Address)
+{
+	S9X_BUS_EFFECT();
+	S9xSetPCBaseQuiet(Address);
 }
 
 static INLINE uint8_t * S9xGetBasePointer (uint32_t Address)
