@@ -1655,6 +1655,10 @@ void S9xControlPostLoadState (struct SControlSnapshot *s)
 		COPY(mp5[1][1]);
 
 	#undef COPY
+
+		for ( j = 0; j < 4; j++)
+			if (mp5[j >> 1][j & 1] != CONTROLS_NONE && (mp5[j >> 1][j & 1] < JOYPAD0 || mp5[j >> 1][j & 1] > JOYPAD7))
+				mp5[j >> 1][j & 1] = CONTROLS_NONE;
 	}
 
 	if (s->ver > 2)

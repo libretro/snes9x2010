@@ -953,6 +953,13 @@ again:
 		}
 	}
 
+	/* That format is two images, one of 4 MB. */
+	if (tales && Memory.CalculatedSize <= 0x400000)
+	{
+		interleaved = FALSE;
+		tales = FALSE;
+	}
+
 	if (!Settings.ForceNotInterleaved && interleaved)
 	{
 		S9xMessage(S9X_MSG_INFO, S9X_CATEGORY_ROM, "ROM image is in interleaved format - converting...");

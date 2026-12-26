@@ -620,7 +620,7 @@ static void S9xSA1ReadVariableLengthData (uint8_t inc, uint8_t no_shift)
 		s &= 15;
 	}
 
-	data = S9xSA1GetWord(addr, WRAP_NONE) | (S9xSA1GetWord(addr + 2, WRAP_NONE) << 16);
+	data = S9xSA1GetWord(addr, WRAP_NONE) | ((uint32_t) S9xSA1GetWord(addr + 2, WRAP_NONE) << 16);
 
 	data >>= s;
 	Memory.FillRAM[0x230c] = (uint8_t) data;

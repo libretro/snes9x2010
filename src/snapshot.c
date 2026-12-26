@@ -1758,9 +1758,10 @@ uint8_t S9xUnfreezeGame (void)
 	struct SControlSnapshot	ctl_snap;
 	snap_block_t	b[B_COUNT];
 	snap_t	s;
+	struct STimings	own_timings;
 	uint32_t	old_flags, sa1_old_flags;
 	uint8_t	hdma_byte;
-	int	version;
+	int	version, i;
 
 	S9xRenderDrain();
 
@@ -1774,6 +1775,7 @@ uint8_t S9xUnfreezeGame (void)
 
 	old_flags     = CPU.Flags;
 	sa1_old_flags = SA1.Flags;
+	own_timings   = Timings;
 
 	if (Settings.FastSavestates)
 		S9xResetPPUFast();
@@ -1805,7 +1807,13 @@ uint8_t S9xUnfreezeGame (void)
 
 	if (b[B_SFX].data)
 		GSU.avRegAddr = (uint8_t *) &GSU.avReg;
-	UNFREEZE(B_SFX, &GSU, SnapFX);
+	if (Settings.SuperFX && b[B_SFX].data)
+	{
+		struct FxRegs_s	own = GSU;
+
+		UNFREEZE(B_SFX, &GSU, SnapFX);
+		S9xSuperFXPostLoadState(&own);
+	}
 	UNFREEZE(B_SA1, &SA1, SnapSA1);
 	UNFREEZE(B_SAR, &SA1Registers, SnapSA1Registers);
 	UNFREEZE(B_DP1, &DSP1, SnapDSP1);
@@ -1835,6 +1843,8 @@ uint8_t S9xUnfreezeGame (void)
 	CPU.Flags |= old_flags & (DEBUG_MODE_FLAG | TRACE_FLAG | SINGLE_STEP_FLAG);
 	ICPU.ShiftedPB = Registers.PB << 16;
 	ICPU.ShiftedDB = Registers.DB << 16;
+	S9xPPUPostLoadState();
+	S9xTimingPostLoadState(&own_timings);
 	S9xUpdateMemorySpeeds();
 	S9xIdleLoopReset();
 	S9xSetPCBase(Registers.PBPC);
@@ -1843,6 +1853,8 @@ uint8_t S9xUnfreezeGame (void)
 
 	/* After S9xReset, which clears it */
 	UNFREEZE(B_DMA, DMA, SnapDMA);
+	for (i = 0; i < 8; i++)
+		DMA[i].TransferMode &= 7;
 
 	CPU.InDMA = CPU.InHDMA = FALSE;
 	CPU.InDMAorHDMA = CPU.InWRAMDMAorHDMA = FALSE;

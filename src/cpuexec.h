@@ -223,6 +223,7 @@ void S9xMainLoop (void);
 void S9xReset (void);
 void S9xSoftReset (void);
 void S9xDoHEventProcessing (void);
+void S9xTimingPostLoadState (const struct STimings *own);
 void S9xDeinitUpdate (int width, int height);
 
 /* Direct-render hooks for the libretro backend. The implementation in

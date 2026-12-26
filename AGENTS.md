@@ -134,7 +134,9 @@ check bounds before the access rather than after it.
 - A fast load keeps decoded tiles whose VRAM is the same. Anything else that
   gets cached from the state has to be dropped in `S9xResetPPUFast`.
 - Every index and length a state restores is made safe after loading, as in
-  `S9xDSPPostLoadState`. A new field that indexes something goes there too.
+  `S9xPPUPostLoadState` and `S9xDSPPostLoadState`. A new field that indexes
+  something goes there too. What the cartridge decides, as the timing of a
+  scanline, is not taken from the state at all.
 - The makefile does not track headers: `make clean` after changing one.
 
 ## Tests
@@ -173,6 +175,9 @@ check bounds before the access rather than after it.
   refused and leave the game as it was, and a run-ahead loop shows what
   plain running shows. Run it against an AddressSanitizer build of the
   core too.
+  With a number after the ROM it also loads that many states with random
+  bytes changed and runs on from each. Do that with the sanitizer build, and
+  on a ROM of each chip, after a change to what a state holds.
 - `tools/frame_test.c` - every `retro_run` shows one frame, writes all of it,
   and nothing past the end of the buffer the frontend lent.
   Takes core options too: run it over the Mode 7 hires ones and the pseudo

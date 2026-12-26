@@ -1045,6 +1045,56 @@ static void S9xScheduleAfterTimer (void)
 	}
 }
 
+/* Everything the scheduler goes by, after a state has been loaded.  Where
+ * the events of a line are belongs to the cartridge and is kept, not taken
+ * from the state.  What the state says about where the machine was in the
+ * line is taken if it can have been there; an event that never comes, or a
+ * clock that does not move, is a frame that never ends. */
+void S9xTimingPostLoadState (const struct STimings *own)
+{
+	int32_t v_max = Timings.V_Max_Master;
+
+	Timings.H_Max_Master = own->H_Max_Master;
+	Timings.HBlankStart  = own->HBlankStart;
+	Timings.HBlankEnd    = own->HBlankEnd;
+	Timings.HDMAInit     = own->HDMAInit;
+	Timings.HDMAStart    = own->HDMAStart;
+	Timings.RenderPos    = own->RenderPos;
+	Timings.DMACPUSync   = own->DMACPUSync;
+	Timings.NMIDMADelay  = own->NMIDMADelay;
+	Timings.IRQPendCount = own->IRQPendCount;
+	Timings.APUSpeedup   = own->APUSpeedup;
+
+	if (v_max != SNES_MAX_NTSC_VCOUNTER && v_max != SNES_MAX_PAL_VCOUNTER)
+		Timings.V_Max_Master = own->V_Max_Master;
+	if (Timings.V_Max != Timings.V_Max_Master + 1)
+		Timings.V_Max = Timings.V_Max_Master;
+	if (Timings.H_Max != Timings.H_Max_Master - ONE_DOT_CYCLE)
+		Timings.H_Max = Timings.H_Max_Master;
+	if (Timings.WRAMRefreshPos != SNES_WRAM_REFRESH_HC_v2_MIN_ONE_DOT_CYCLE)
+		Timings.WRAMRefreshPos = SNES_WRAM_REFRESH_HC_v2;
+	Timings.InterlaceField &= 1;
+
+	/* An access can start just before the end of a line, and take the
+	   refresh with it. */
+	if (CPU.Cycles < 0 || CPU.Cycles >= Timings.H_Max * 2)
+		CPU.Cycles = 0;
+	if (CPU.V_Counter < 0 || CPU.V_Counter >= Timings.V_Max)
+		CPU.V_Counter = 0;
+	if (CPU.WhichEvent < HC_HBLANK_START_EVENT || CPU.WhichEvent > HC_IRQ_A_1_EVENT
+			|| CPU.NextEvent < 0 || CPU.NextEvent > Timings.H_Max)
+	{
+		CPU.WhichEvent = HC_HCOUNTER_MAX_EVENT;
+		CPU.NextEvent  = Timings.H_Max;
+	}
+	if (CPU.IRQPending < 0 || CPU.IRQPending > 2)
+		CPU.IRQPending = 0;
+
+	CPU.FastROMSpeed = (Memory.FillRAM[0x420d] & 1) ? SLOW_ONE_CYCLE - 2 : SLOW_ONE_CYCLE;
+	CPU.MemSpeed     = SLOW_ONE_CYCLE; /* until the PC is set */
+	CPU.MemSpeedx2   = SLOW_ONE_CYCLE * 2;
+}
+
 static INLINE uint8_t HDMAReadLineCount (int d)
 {
 	/* CPU.InDMA is set, so S9xGetXXX() / S9xSetXXX() incur no charges. */

@@ -119,6 +119,57 @@ static int refused(const unsigned char *data, size_t n, const char *what, size_t
 	return 1;
 }
 
+static uint32_t rng = 1;
+static uint32_t rnd(uint32_t n)
+{
+	rng = rng * 1664525 + 1013904223;
+	return (rng >> 8) % n;
+}
+
+/* Loads states with a few bytes changed and runs on from each.  They are
+ * whole, so they are loaded; what the game does then is its own affair, but
+ * the core has to stay inside its memory.  Memory blocks hold anything
+ * anyway: the bytes are taken from the others. */
+static void damaged(int rounds)
+{
+	static const char *const memory[] = { "VRA", "RAM", "SRA", "FIL", "CX4", "OBM" };
+	size_t starts[32], lens[32], pos, len;
+	unsigned char *copy = (unsigned char *) malloc(size);
+	int n = 0, i, j, k;
+
+	for (pos = 14; pos < size && n < 32; pos += len + 11)
+	{
+		len = (size_t) atoi((const char *) before + pos + 4);
+		for (i = 0; i < 6; i++)
+			if (!memcmp(before + pos, memory[i], 3))
+				break;
+		if (i < 6)
+			continue;
+		starts[n]  = pos + 11;
+		lens[n++]  = len;
+	}
+	for (i = 0; i < rounds; i++)
+	{
+		memcpy(copy, before, size);
+		for (j = 1 + (int) rnd(8); j; j--)
+		{
+			static const unsigned char few[] = { 0x00, 0x01, 0x7f, 0x80, 0xff };
+			k = (int) rnd((uint32_t) n);
+			copy[starts[k] + rnd((uint32_t) lens[k])] =
+				(unsigned char) (rnd(2) ? rnd(256) : few[rnd(5)]);
+		}
+		context = i & 1 ? RETRO_SAVESTATE_CONTEXT_RUNAHEAD_SAME_INSTANCE : RETRO_SAVESTATE_CONTEXT_NORMAL;
+		if (getenv("STATE_TEST_ROUND"))
+			fprintf(stderr, "round %d\n", i);
+		if (p_retro_unserialize(copy, size))
+			for (j = 0; j < 3; j++)
+				p_retro_run();
+	}
+	context = RETRO_SAVESTATE_CONTEXT_NORMAL;
+	free(copy);
+	printf("%d damaged states: ok\n", rounds);
+}
+
 int main(int argc, char **argv)
 {
 	struct retro_game_info game;
@@ -132,7 +183,7 @@ int main(int argc, char **argv)
 
 	if (argc < 3)
 	{
-		printf("usage: state_test core rom\n");
+		printf("usage: state_test core rom [damaged states]\n");
 		return 2;
 	}
 	if (!(core = dlopen(argv[1], RTLD_NOW)))
@@ -280,6 +331,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	printf("run-ahead: ok\n");
+	if (argc > 3)
+		damaged(atoi(argv[3]));
 	p_retro_unload_game();
 	p_retro_deinit();
 	free(before);

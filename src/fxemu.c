@@ -4529,6 +4529,51 @@ static void FxReset (struct FxInfo_s *psFxInfo)
 	fx_readRegisterSpace();
 }
 
+/* A state has pointers, as distances from others.  Those that only depend on
+ * the cartridge are the ones from before loading; the rest have to be where
+ * they can be. */
+void S9xSuperFXPostLoadState (const struct FxRegs_s *own)
+{
+	int	i;
+	uint8_t	screen = (GSU.vMode <= 3 && GSU.vScreenHeight <= 256);
+
+	GSU.nRamBanks = own->nRamBanks;
+	GSU.nRomBanks = own->nRomBanks;
+	GSU.pvCache   = own->pvCache;
+	for (i = 0; i < FX_RAM_BANKS; i++)
+		GSU.apvRamBank[i] = own->apvRamBank[i];
+
+	for (i = 0; i < 16 && GSU.pvDreg != &GSU.avReg[i]; i++) ;
+	if (i == 16)
+		GSU.pvDreg = &R0;
+	for (i = 0; i < 16 && GSU.pvSreg != &GSU.avReg[i]; i++) ;
+	if (i == 16)
+		GSU.pvSreg = &R0;
+
+	/* These are read from the registers before the GSU runs. */
+	GSU.vPrgBankReg &= 0xff;
+	GSU.vRomBankReg &= 0xff;
+	GSU.vRamBankReg &= FX_RAM_BANKS - 1;
+	GSU.pvRamBank    = GSU.apvRamBank[GSU.vRamBankReg & 0x3];
+	GSU.pvRomBank    = GSU.apvRomBank[GSU.vRomBankReg];
+	GSU.pvPrgBank    = GSU.apvRomBank[GSU.vPrgBankReg];
+
+	/* The columns of the screen start within the 256 KB the screen base
+	   can be set to, and are no longer than 64 KB. */
+#define FX_IN_SCREEN_RAM(p)	((uintptr_t) (p) - (uintptr_t) GSU.pvRam < 0x48000)
+	screen = screen && FX_IN_SCREEN_RAM(GSU.pvScreenBase);
+	for (i = 0; i < 32; i++)
+		screen = screen && FX_IN_SCREEN_RAM(GSU.apvScreen[i]) && GSU.x[i] >= 0 && GSU.x[i] < 0x10000;
+#undef FX_IN_SCREEN_RAM
+	if (!screen)
+	{
+		GSU.vMode         = 0;
+		GSU.vScreenHeight = 128;
+		GSU.pvScreenBase  = GSU.pvRam;
+		fx_computeScreenPointers();
+	}
+}
+
 void S9xResetSuperFX (void)
 {
    /* GSU cycles per scanline.  A scanline lasts SNES_CYCLES_PER_SCANLINE (1364)

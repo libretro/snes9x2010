@@ -3826,7 +3826,7 @@ static void S9xSetSuperFX (uint8_t byte, uint16_t address)
 			{
 				/* Write access to the cache*/
 				if ((address & 0x00f) == 0x00f)
-					GSU.vCacheFlags |= 1 << ((address & 0x1f0) >> 4);
+					GSU.vCacheFlags |= (uint32_t) 1 << ((address & 0x1f0) >> 4);
 			}
 
 			break;
@@ -6098,6 +6098,55 @@ void S9xResetPPUFast (void)
 	PPU.RecomputeClipWindows = TRUE;
 	IPPU.OBJChanged = TRUE;
 	IPPU.RenderThisFrame = TRUE;
+}
+
+/* Brings what a state has back to what the registers can hold.  Most of it
+ * indexes something. */
+void S9xPPUPostLoadState (void)
+{
+	int c;
+
+	PPU.VMA.Shift    &= 15;
+	PPU.WRAM         &= 0x1ffff;
+	PPU.BGMode       &= 7;
+	PPU.OBJSizeSelect &= 7;
+	PPU.OBJNameBase  &= 0xc000;
+	PPU.OBJNameSelect &= 0x6000;
+	PPU.OAMAddr      &= 0x1ff;
+	PPU.SavedOAMAddr &= 0x1ff;
+	PPU.FirstSprite  &= 0x7f;
+	PPU.LastSprite   &= 0x7f;
+	PPU.Brightness   &= 0x0f;
+	PPU.FixedColourRed   &= 0x1f;
+	PPU.FixedColourGreen &= 0x1f;
+	PPU.FixedColourBlue  &= 0x1f;
+
+	if (PPU.ScreenHeight != SNES_HEIGHT_EXTENDED)
+		PPU.ScreenHeight = SNES_HEIGHT;
+	if (PPU.Mosaic > 16 || !PPU.Mosaic)
+		if (PPU.Mosaic || PPU.BGMosaic[0] || PPU.BGMosaic[1] || PPU.BGMosaic[2] || PPU.BGMosaic[3])
+			PPU.Mosaic = 1;
+
+	for (c = 0; c < 4; c++)
+	{
+		PPU.BG[c].SCBase   &= 0x7c00;
+		PPU.BG[c].NameBase &= 0x7000;
+		PPU.BG[c].SCSize   &= 3;
+	}
+	for (c = 0; c < 6; c++)
+		PPU.ClipWindowOverlapLogic[c] &= 3;
+	for (c = 0; c < 256; c++)
+		PPU.CGDATA[c] &= 0x7fff;
+	for (c = 0; c < 128; c++)
+	{
+		struct SOBJ *obj = &PPU.OBJ[c];
+
+		obj->HPos      = (int16_t) (((obj->HPos & 0x1ff) ^ 0x100) - 0x100);
+		obj->VPos     &= 0xff;
+		obj->Name     &= 0x1ff;
+		obj->Palette  &= 7;
+		obj->Priority &= 3;
+	}
 }
 
 void S9xSoftResetPPU (void)

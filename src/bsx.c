@@ -1457,6 +1457,8 @@ void S9xBSXPostLoadState (void)
 	uint8_t	temp[16];
 	uint8_t	pd1, pd2;
 
+	BSX.out_index &= 31;
+
 	pd1 = BSX.dirty;
 	pd2 = BSX.dirty2;
 	memcpy(temp, BSX.MMC, sizeof(BSX.MMC));

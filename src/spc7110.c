@@ -2256,6 +2256,8 @@ void S9xSPC7110PreSaveState (void)
 
 void S9xSPC7110PostLoadState (void)
 {
+	int i;
+
 	r4801 = s7snap.r4801;
 	r4802 = s7snap.r4802;
 	r4803 = s7snap.r4803;
@@ -2316,7 +2318,7 @@ void S9xSPC7110PostLoadState (void)
 
 	rtc_state = s7snap.rtc_state;
 	spc7110_rtc_mode  = s7snap.rtc_mode;
-	rtc_index = (unsigned)           s7snap.rtc_index;
+	rtc_index = (unsigned)           s7snap.rtc_index & 15;
 	spc7110_rtc_subframe = (uint32_t) s7snap.rtc_subframe;
 
 	decomp_mode   = (unsigned) s7snap.decomp_mode;
@@ -2329,4 +2331,21 @@ void S9xSPC7110PostLoadState (void)
 	decomp_buffer_length   = (unsigned) s7snap.decomp_buffer_length;
 
    memcpy(context,s7snap.context,sizeof(ContextState) * 32);
+
+	/* The banks of the data ROM */
+	if (dx_offset >= (unsigned) Memory.CalculatedSize)
+		dx_offset = s7_datarom_addr((r4831 & 7) * 0x100000);
+	if (ex_offset >= (unsigned) Memory.CalculatedSize)
+		ex_offset = s7_datarom_addr((r4832 & 7) * 0x100000);
+	if (fx_offset >= (unsigned) Memory.CalculatedSize)
+		fx_offset = s7_datarom_addr((r4833 & 7) * 0x100000);
+
+	/* These index the buffer and the table of states. */
+	decomp_buffer_rdoffset &= SPC7110_DECOMP_BUFFER_SIZE - 1;
+	decomp_buffer_wroffset &= SPC7110_DECOMP_BUFFER_SIZE - 1;
+	if (decomp_buffer_length > SPC7110_DECOMP_BUFFER_SIZE)
+		decomp_buffer_length = 0;
+	for (i = 0; i < 32; i++)
+		if (context[i].index >= sizeof(evolution_table) / sizeof(evolution_table[0]))
+			context[i].index = 0;
 }

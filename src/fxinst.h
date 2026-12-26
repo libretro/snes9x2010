@@ -399,6 +399,8 @@ struct FxRegs_s
 
 extern struct FxRegs_s	GSU;
 
+void S9xSuperFXPostLoadState (const struct FxRegs_s *own);
+
 #ifdef FX_DO_ROMBUFFER
 /* Read R14 */
 #define READR14			GSU.vRomBuffer = ROM(R14)
