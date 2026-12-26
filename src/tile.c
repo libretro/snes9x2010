@@ -1077,8 +1077,10 @@ static uint8_t ConvertTile4h_even (uint8_t *pCache, uint32_t TileAddr, uint32_t 
 			BG.Buffered[TileNumber] = BG.ConvertTile(pCache, TileAddr, Tile & 0x3ff); \
 	}
 
+/* Of the decode that is drawn: in hires a flipped tile has the other half of
+ * the pixels, which can be empty when this one is not. */
 #define IS_BLANK_TILE() \
-	(BG.Buffered[TileNumber] == BLANK_TILE)
+	(((Tile & H_FLIP) ? BG.BufferedFlip : BG.Buffered)[TileNumber] == BLANK_TILE)
 
 #define SELECT_PALETTE() \
    GFX.RealScreenColors = &S9xCurRenderRegs->ScreenColors[((Tile >> BG.PaletteShift) & BG.PaletteMask) + BG.StartPalette]; \
@@ -1240,13 +1242,14 @@ static uint8_t ConvertTile4h_even (uint8_t *pCache, uint32_t TileAddr, uint32_t 
         GFX.DB[Offset + 2 * N] = GFX.DB[Offset + 2 * N + 1] = GFX.Z2; \
     }
 
-/* True when a <=8 pixel run starting at OffsetInLine could contain a
+/* True when a run of W pixels (8 for a tile, up to 16 for a mosaic one) starting at OffsetInLine could contain a
  * subpixel equal to 0, S9xCurRenderRegs->RealPPL, or (SNES_WIDTH - 1) * 2. Conservative
  * by design; edge runs fall back to the exact per-pixel macro. */
-#define HIRES_EDGE_RUN() \
+#define HIRES_EDGE_SPAN(W) \
     (OffsetInLine == 0 || \
-     OffsetInLine + 14 >= ((SNES_WIDTH - 1) << 1) || \
-     (OffsetInLine + 14 >= S9xCurRenderRegs->RealPPL && OffsetInLine <= S9xCurRenderRegs->RealPPL))
+     OffsetInLine + 2 * (W) - 2 >= ((SNES_WIDTH - 1) << 1) || \
+     (OffsetInLine + 2 * (W) - 2 >= S9xCurRenderRegs->RealPPL && OffsetInLine <= S9xCurRenderRegs->RealPPL))
+#define HIRES_EDGE_RUN() HIRES_EDGE_SPAN(8)
 
 /* Per-function bodies: explicit, fully inlined ----------------
  *
@@ -10693,7 +10696,7 @@ static void DrawMosaicPixel16_Hires (uint32_t Tile, uint32_t Offset, uint32_t St
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -10729,7 +10732,7 @@ static void DrawMosaicPixel16Add_Hires (uint32_t Tile, uint32_t Offset, uint32_t
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -10765,7 +10768,7 @@ static void DrawMosaicPixel16AddBrightness_Hires (uint32_t Tile, uint32_t Offset
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -10801,7 +10804,7 @@ static void DrawMosaicPixel16AddF1_2_Hires (uint32_t Tile, uint32_t Offset, uint
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -10837,7 +10840,7 @@ static void DrawMosaicPixel16AddS1_2_Hires (uint32_t Tile, uint32_t Offset, uint
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -10873,7 +10876,7 @@ static void DrawMosaicPixel16AddS1_2Brightness_Hires (uint32_t Tile, uint32_t Of
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -10909,7 +10912,7 @@ static void DrawMosaicPixel16Sub_Hires (uint32_t Tile, uint32_t Offset, uint32_t
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -10945,7 +10948,7 @@ static void DrawMosaicPixel16SubF1_2_Hires (uint32_t Tile, uint32_t Offset, uint
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -10981,7 +10984,7 @@ static void DrawMosaicPixel16SubS1_2_Hires (uint32_t Tile, uint32_t Offset, uint
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -11261,7 +11264,7 @@ static void DrawMosaicPixel16_HiresInterlace (uint32_t Tile, uint32_t Offset, ui
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -11297,7 +11300,7 @@ static void DrawMosaicPixel16Add_HiresInterlace (uint32_t Tile, uint32_t Offset,
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -11333,7 +11336,7 @@ static void DrawMosaicPixel16AddBrightness_HiresInterlace (uint32_t Tile, uint32
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -11369,7 +11372,7 @@ static void DrawMosaicPixel16AddF1_2_HiresInterlace (uint32_t Tile, uint32_t Off
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -11405,7 +11408,7 @@ static void DrawMosaicPixel16AddS1_2_HiresInterlace (uint32_t Tile, uint32_t Off
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -11441,7 +11444,7 @@ static void DrawMosaicPixel16AddS1_2Brightness_HiresInterlace (uint32_t Tile, ui
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -11477,7 +11480,7 @@ static void DrawMosaicPixel16Sub_HiresInterlace (uint32_t Tile, uint32_t Offset,
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -11513,7 +11516,7 @@ static void DrawMosaicPixel16SubF1_2_HiresInterlace (uint32_t Tile, uint32_t Off
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -11549,7 +11552,7 @@ static void DrawMosaicPixel16SubS1_2_HiresInterlace (uint32_t Tile, uint32_t Off
         return;
     SELECT_PALETTE();
     OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
+    hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
     if (Tile & V_FLIP)
@@ -14130,19 +14133,21 @@ static INLINE int m7hr_blend_stable(uint8_t p_tl, uint8_t p_tr, uint8_t p_bl, ui
  * main pixel at +2N+1 (see PPU/CGADSUB hires-math notes in the
  * non-Mode-7 plotter). N is unparenthesized; see M7N_PIXEL_N1x1. */
 /* Anomie placement; N is absolute x, see DRAW_PIXEL_H2x1. */
-#define M7N_PIXEL_H2x1(N, M, MATH_SELECTOR, MATH_OP, Z_EXPR) \
+/* N counts on through the rows of a mosaic block; COL is the column alone,
+ * which the pixels at the two ends of a line go by. */
+#define M7N_PIXEL_H2x1(N, COL, M, MATH_SELECTOR, MATH_OP, Z_EXPR) \
     if ((Z_EXPR) > GFX.DB[Offset + 2 * N] && (M)) \
     { \
         GFX.S[Offset + 2 * N + 1] = MATH_SELECTOR(MATH_OP, \
             GFX.ScreenColors[Pix], \
             GFX.SubScreen[Offset + 2 * N], \
             GFX.SubZBuffer[Offset + 2 * N]); \
-        if ((2 * N) != (SNES_WIDTH - 1) << 1) \
+        if ((COL) != SNES_WIDTH - 1) \
             GFX.S[Offset + 2 * N + 2] = MATH_SELECTOR(MATH_OP, \
                 (GFX.ClipColors ? 0 : GFX.SubScreen[Offset + 2 * N + 2]), \
                 GFX.RealScreenColors[Pix], \
                 GFX.SubZBuffer[Offset + 2 * N]); \
-        if ((2 * N) == 0 || (2 * N) == S9xCurRenderRegs->RealPPL) \
+        if ((COL) == 0) \
             GFX.S[Offset + 2 * N] = MATH_SELECTOR(MATH_OP, \
                 (GFX.ClipColors ? 0 : GFX.SubScreen[Offset + 2 * N]), \
                 GFX.RealScreenColors[Pix], \
@@ -15748,7 +15753,7 @@ static void DrawMode7BG1_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), NOMATH, ADD, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), NOMATH, ADD, ((D + 7)))
             }
         }
         else
@@ -15769,7 +15774,7 @@ static void DrawMode7BG1_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), NOMATH, ADD, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), NOMATH, ADD, ((D + 7)))
             }
         }
     }
@@ -15829,7 +15834,7 @@ static void DrawMode7BG1Add_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), REGMATH, ADD, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), REGMATH, ADD, ((D + 7)))
             }
         }
         else
@@ -15850,7 +15855,7 @@ static void DrawMode7BG1Add_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), REGMATH, ADD, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), REGMATH, ADD, ((D + 7)))
             }
         }
     }
@@ -15910,7 +15915,7 @@ static void DrawMode7BG1AddBrightness_Hires (uint32_t Left, uint32_t Right, int 
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), REGMATH, ADD_BRIGHTNESS, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), REGMATH, ADD_BRIGHTNESS, ((D + 7)))
             }
         }
         else
@@ -15931,7 +15936,7 @@ static void DrawMode7BG1AddBrightness_Hires (uint32_t Left, uint32_t Right, int 
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), REGMATH, ADD_BRIGHTNESS, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), REGMATH, ADD_BRIGHTNESS, ((D + 7)))
             }
         }
     }
@@ -15991,7 +15996,7 @@ static void DrawMode7BG1AddF1_2_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), MATHF1_2, ADD, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), MATHF1_2, ADD, ((D + 7)))
             }
         }
         else
@@ -16012,7 +16017,7 @@ static void DrawMode7BG1AddF1_2_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), MATHF1_2, ADD, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), MATHF1_2, ADD, ((D + 7)))
             }
         }
     }
@@ -16072,7 +16077,7 @@ static void DrawMode7BG1AddS1_2_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), MATHS1_2, ADD, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), MATHS1_2, ADD, ((D + 7)))
             }
         }
         else
@@ -16093,7 +16098,7 @@ static void DrawMode7BG1AddS1_2_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), MATHS1_2, ADD, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), MATHS1_2, ADD, ((D + 7)))
             }
         }
     }
@@ -16153,7 +16158,7 @@ static void DrawMode7BG1AddS1_2Brightness_Hires (uint32_t Left, uint32_t Right, 
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), MATHS1_2, ADD_BRIGHTNESS, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), MATHS1_2, ADD_BRIGHTNESS, ((D + 7)))
             }
         }
         else
@@ -16174,7 +16179,7 @@ static void DrawMode7BG1AddS1_2Brightness_Hires (uint32_t Left, uint32_t Right, 
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), MATHS1_2, ADD_BRIGHTNESS, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), MATHS1_2, ADD_BRIGHTNESS, ((D + 7)))
             }
         }
     }
@@ -16234,7 +16239,7 @@ static void DrawMode7BG1Sub_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), REGMATH, SUB, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), REGMATH, SUB, ((D + 7)))
             }
         }
         else
@@ -16255,7 +16260,7 @@ static void DrawMode7BG1Sub_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), REGMATH, SUB, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), REGMATH, SUB, ((D + 7)))
             }
         }
     }
@@ -16315,7 +16320,7 @@ static void DrawMode7BG1SubF1_2_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), MATHF1_2, SUB, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), MATHF1_2, SUB, ((D + 7)))
             }
         }
         else
@@ -16336,7 +16341,7 @@ static void DrawMode7BG1SubF1_2_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), MATHF1_2, SUB, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), MATHF1_2, SUB, ((D + 7)))
             }
         }
     }
@@ -16396,7 +16401,7 @@ static void DrawMode7BG1SubS1_2_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), MATHS1_2, SUB, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), MATHS1_2, SUB, ((D + 7)))
             }
         }
         else
@@ -16417,7 +16422,7 @@ static void DrawMode7BG1SubS1_2_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0xff), MATHS1_2, SUB, ((D + 7)))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0xff), MATHS1_2, SUB, ((D + 7)))
             }
         }
     }
@@ -17863,7 +17868,7 @@ static void DrawMode7BG2_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), NOMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), NOMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
         else
@@ -17884,7 +17889,7 @@ static void DrawMode7BG2_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), NOMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), NOMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
     }
@@ -17938,7 +17943,7 @@ static void DrawMode7BG2Add_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), REGMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), REGMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
         else
@@ -17959,7 +17964,7 @@ static void DrawMode7BG2Add_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), REGMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), REGMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
     }
@@ -18013,7 +18018,7 @@ static void DrawMode7BG2AddBrightness_Hires (uint32_t Left, uint32_t Right, int 
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), REGMATH, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), REGMATH, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
         else
@@ -18034,7 +18039,7 @@ static void DrawMode7BG2AddBrightness_Hires (uint32_t Left, uint32_t Right, int 
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), REGMATH, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), REGMATH, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
     }
@@ -18088,7 +18093,7 @@ static void DrawMode7BG2AddF1_2_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), MATHF1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), MATHF1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
         else
@@ -18109,7 +18114,7 @@ static void DrawMode7BG2AddF1_2_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), MATHF1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), MATHF1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
     }
@@ -18163,7 +18168,7 @@ static void DrawMode7BG2AddS1_2_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), MATHS1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), MATHS1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
         else
@@ -18184,7 +18189,7 @@ static void DrawMode7BG2AddS1_2_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), MATHS1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), MATHS1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
     }
@@ -18238,7 +18243,7 @@ static void DrawMode7BG2AddS1_2Brightness_Hires (uint32_t Left, uint32_t Right, 
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), MATHS1_2, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), MATHS1_2, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
         else
@@ -18259,7 +18264,7 @@ static void DrawMode7BG2AddS1_2Brightness_Hires (uint32_t Left, uint32_t Right, 
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), MATHS1_2, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), MATHS1_2, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
     }
@@ -18313,7 +18318,7 @@ static void DrawMode7BG2Sub_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), REGMATH, SUB, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), REGMATH, SUB, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
         else
@@ -18334,7 +18339,7 @@ static void DrawMode7BG2Sub_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), REGMATH, SUB, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), REGMATH, SUB, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
     }
@@ -18388,7 +18393,7 @@ static void DrawMode7BG2SubF1_2_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), MATHF1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), MATHF1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
         else
@@ -18409,7 +18414,7 @@ static void DrawMode7BG2SubF1_2_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), MATHF1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), MATHF1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
     }
@@ -18463,7 +18468,7 @@ static void DrawMode7BG2SubS1_2_Hires (uint32_t Left, uint32_t Right, int D)
                 Y = ((CC + DD) >> 8) & 0x3ff;
                 M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
                 b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), MATHS1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), MATHS1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
         else
@@ -18484,7 +18489,7 @@ static void DrawMode7BG2SubS1_2_Hires (uint32_t Left, uint32_t Right, int D)
                     b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
                 else
                     continue;
-                M7N_PIXEL_H2x1(x, Pix = (b & 0x7f), MATHS1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
+                M7N_PIXEL_H2x1(x, x, Pix = (b & 0x7f), MATHS1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
             }
         }
     }
@@ -20901,7 +20906,7 @@ static void DrawMode7MosaicBG1_Hires (uint32_t Left, uint32_t Right, int D)
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), NOMATH, ADD, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), NOMATH, ADD, ((D + 7)))
                     }
                 }
             }
@@ -20932,7 +20937,7 @@ static void DrawMode7MosaicBG1_Hires (uint32_t Left, uint32_t Right, int D)
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), NOMATH, ADD, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), NOMATH, ADD, ((D + 7)))
                     }
                 }
             }
@@ -21027,7 +21032,7 @@ static void DrawMode7MosaicBG1Add_Hires (uint32_t Left, uint32_t Right, int D)
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD, ((D + 7)))
                     }
                 }
             }
@@ -21058,7 +21063,7 @@ static void DrawMode7MosaicBG1Add_Hires (uint32_t Left, uint32_t Right, int D)
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD, ((D + 7)))
                     }
                 }
             }
@@ -21153,7 +21158,7 @@ static void DrawMode7MosaicBG1AddBrightness_Hires (uint32_t Left, uint32_t Right
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD_BRIGHTNESS, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD_BRIGHTNESS, ((D + 7)))
                     }
                 }
             }
@@ -21184,7 +21189,7 @@ static void DrawMode7MosaicBG1AddBrightness_Hires (uint32_t Left, uint32_t Right
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD_BRIGHTNESS, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD_BRIGHTNESS, ((D + 7)))
                     }
                 }
             }
@@ -21279,7 +21284,7 @@ static void DrawMode7MosaicBG1AddF1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, ADD, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, ADD, ((D + 7)))
                     }
                 }
             }
@@ -21310,7 +21315,7 @@ static void DrawMode7MosaicBG1AddF1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, ADD, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, ADD, ((D + 7)))
                     }
                 }
             }
@@ -21405,7 +21410,7 @@ static void DrawMode7MosaicBG1AddS1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD, ((D + 7)))
                     }
                 }
             }
@@ -21436,7 +21441,7 @@ static void DrawMode7MosaicBG1AddS1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD, ((D + 7)))
                     }
                 }
             }
@@ -21531,7 +21536,7 @@ static void DrawMode7MosaicBG1AddS1_2Brightness_Hires (uint32_t Left, uint32_t R
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD_BRIGHTNESS, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD_BRIGHTNESS, ((D + 7)))
                     }
                 }
             }
@@ -21562,7 +21567,7 @@ static void DrawMode7MosaicBG1AddS1_2Brightness_Hires (uint32_t Left, uint32_t R
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD_BRIGHTNESS, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD_BRIGHTNESS, ((D + 7)))
                     }
                 }
             }
@@ -21657,7 +21662,7 @@ static void DrawMode7MosaicBG1Sub_Hires (uint32_t Left, uint32_t Right, int D)
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, SUB, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, SUB, ((D + 7)))
                     }
                 }
             }
@@ -21688,7 +21693,7 @@ static void DrawMode7MosaicBG1Sub_Hires (uint32_t Left, uint32_t Right, int D)
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, SUB, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, SUB, ((D + 7)))
                     }
                 }
             }
@@ -21783,7 +21788,7 @@ static void DrawMode7MosaicBG1SubF1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, SUB, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, SUB, ((D + 7)))
                     }
                 }
             }
@@ -21814,7 +21819,7 @@ static void DrawMode7MosaicBG1SubF1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, SUB, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, SUB, ((D + 7)))
                     }
                 }
             }
@@ -21909,7 +21914,7 @@ static void DrawMode7MosaicBG1SubS1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, SUB, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, SUB, ((D + 7)))
                     }
                 }
             }
@@ -21940,7 +21945,7 @@ static void DrawMode7MosaicBG1SubS1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, SUB, ((D + 7)))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, SUB, ((D + 7)))
                     }
                 }
             }
@@ -24231,7 +24236,7 @@ static void DrawMode7MosaicBG2_Hires (uint32_t Left, uint32_t Right, int D)
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), NOMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), NOMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24262,7 +24267,7 @@ static void DrawMode7MosaicBG2_Hires (uint32_t Left, uint32_t Right, int D)
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), NOMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), NOMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24351,7 +24356,7 @@ static void DrawMode7MosaicBG2Add_Hires (uint32_t Left, uint32_t Right, int D)
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24382,7 +24387,7 @@ static void DrawMode7MosaicBG2Add_Hires (uint32_t Left, uint32_t Right, int D)
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24471,7 +24476,7 @@ static void DrawMode7MosaicBG2AddBrightness_Hires (uint32_t Left, uint32_t Right
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24502,7 +24507,7 @@ static void DrawMode7MosaicBG2AddBrightness_Hires (uint32_t Left, uint32_t Right
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24591,7 +24596,7 @@ static void DrawMode7MosaicBG2AddF1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24622,7 +24627,7 @@ static void DrawMode7MosaicBG2AddF1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24711,7 +24716,7 @@ static void DrawMode7MosaicBG2AddS1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24742,7 +24747,7 @@ static void DrawMode7MosaicBG2AddS1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24831,7 +24836,7 @@ static void DrawMode7MosaicBG2AddS1_2Brightness_Hires (uint32_t Left, uint32_t R
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24862,7 +24867,7 @@ static void DrawMode7MosaicBG2AddS1_2Brightness_Hires (uint32_t Left, uint32_t R
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, ADD_BRIGHTNESS, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24951,7 +24956,7 @@ static void DrawMode7MosaicBG2Sub_Hires (uint32_t Left, uint32_t Right, int D)
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, SUB, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, SUB, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -24982,7 +24987,7 @@ static void DrawMode7MosaicBG2Sub_Hires (uint32_t Left, uint32_t Right, int D)
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, SUB, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), REGMATH, SUB, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -25071,7 +25076,7 @@ static void DrawMode7MosaicBG2SubF1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -25102,7 +25107,7 @@ static void DrawMode7MosaicBG2SubF1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHF1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -25191,7 +25196,7 @@ static void DrawMode7MosaicBG2SubS1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }
@@ -25222,7 +25227,7 @@ static void DrawMode7MosaicBG2SubS1_2_Hires (uint32_t Left, uint32_t Right, int 
                     for ( h = MosaicStart; h < VMosaic; h++)
                     {
                         for ( w = x + HMosaic - 1; w >= x; w--)
-                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
+                            M7N_PIXEL_H2x1(w + h * S9xCurRenderRegs->PPL, w, (w >= (int32_t) Left && w < (int32_t) Right), MATHS1_2, SUB, ((D + ((b & 0x80) ? 11 : 3))))
                     }
                 }
             }

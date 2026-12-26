@@ -226,7 +226,7 @@ static const uint8_t dma_sa1_channels_chars[9][8] = {
 
 extern bool reduce_sprite_flicker;
 
-#define TILE_PLUS(t, x)	(((t) & 0xfc00) | ((t + x) & 0x3ff))
+#define TILE_PLUS(t, x)	(((t) & 0xfc00) | (((t) + (x)) & 0x3ff))
 
 uint8_t S9xGraphicsInit (void)
 {
@@ -737,6 +737,16 @@ static void DrawOBJS (int D)
 	}
 }
 
+/* Whether a tile is known to have nothing to draw.  Much of a layer usually
+ * is, and a renderer is a lot to call to find that out.  A tile that has not
+ * been decoded yet does not count; drawing it decodes it. */
+static INLINE int BackgroundTileBlank (uint32_t Tile)
+{
+	uint32_t	TileAddr = BG.TileAddress + ((Tile & 0x3ff) << BG.TileShift);
+
+	return (((Tile & H_FLIP) ? BG.BufferedFlip : BG.Buffered)[(TileAddr & 0xffff) >> BG.TileShift] == BLANK_TILE);
+}
+
 static void DrawBackground (int bg, uint8_t Zh, uint8_t Zl)
 {
 	void (*DrawTile) (uint32_t, uint32_t, uint32_t, uint32_t);
@@ -898,6 +908,42 @@ static void DrawBackground (int bg, uint8_t Zh, uint8_t Zl)
 				Width -= w;
 			}
 
+			if (BG.TileSizeH == 8)
+			{
+				/* Runs of tiles up to where the tilemap goes on in the
+				   other screen */
+				while (Width >= 8)
+				{
+					uint32_t	Run = 32 - (HTile & 0x1f);
+
+					if (Run > (Width >> 3))
+						Run = Width >> 3;
+
+					HTile = (HTile + Run) & 0x3f;
+					Width -= Run << 3;
+
+					for ( ; Run; Run--, t++, Offset += 8 * PixWidth)
+					{
+						Tile = READ_WORD(t);
+
+						if (BG.TileSizeV == 16)
+							Tile = TILE_PLUS(Tile, ((Tile & V_FLIP) ? t2 : t1));
+
+						if (BackgroundTileBlank(Tile))
+							continue;
+
+						GFX.Z1 = GFX.Z2 = (Tile & 0x2000) ? Zh : Zl;
+						DrawTile(Tile, Offset, VirtAlign, Lines);
+					}
+
+					if (HTile == 32)
+						t = b2;
+					else
+					if (HTile == 0)
+						t = b1;
+				}
+			}
+			else
 			while (Width >= 8)
 			{
 				Tile = READ_WORD(t);
@@ -906,29 +952,16 @@ static void DrawBackground (int bg, uint8_t Zh, uint8_t Zl)
 				if (BG.TileSizeV == 16)
 					Tile = TILE_PLUS(Tile, ((Tile & V_FLIP) ? t2 : t1));
 
-				if (BG.TileSizeH == 8)
-				{
+				Tile = TILE_PLUS(Tile, (Tile & H_FLIP) ? 1 - (HTile & 1) : (HTile & 1));
+				if (!BackgroundTileBlank(Tile))
 					DrawTile(Tile, Offset, VirtAlign, Lines);
-					t++;
-					if (HTile == 31)
-						t = b2;
-					else
-					if (HTile == 63)
-						t = b1;
-				}
+
+				t += HTile & 1;
+				if (HTile == 63)
+					t = b2;
 				else
-				{
-					if (!(Tile & H_FLIP))
-						DrawTile(TILE_PLUS(Tile, (HTile & 1)), Offset, VirtAlign, Lines);
-					else
-						DrawTile(TILE_PLUS(Tile, 1 - (HTile & 1)), Offset, VirtAlign, Lines);
-					t += HTile & 1;
-					if (HTile == 63)
-						t = b2;
-					else
-					if (HTile == 127)
-						t = b1;
-				}
+				if (HTile == 127)
+					t = b1;
 
 				HTile++;
 				Offset += 8 * PixWidth;
@@ -1385,7 +1418,8 @@ static void DrawBackgroundOffset (int bg, uint8_t Zh, uint8_t Zl, int VOffOff)
 					if (Span1 > BatchLines)
 						Span1 = BatchLines;
 
-					DrawClippedTile(DrawnTile, Offset, l, w, VirtAlign, Span1);
+					if (!BackgroundTileBlank(DrawnTile))
+						DrawClippedTile(DrawnTile, Offset, l, w, VirtAlign, Span1);
 
 					if (Span1 < BatchLines)
 					{
@@ -1447,7 +1481,8 @@ static void DrawBackgroundOffset (int bg, uint8_t Zh, uint8_t Zl, int VOffOff)
 						else
 							Drawn2 = TILE_PLUS(Tile2, 1 - (HTile & 1));
 
-						DrawClippedTile(Drawn2, Offset + Span1 * S9xCurRenderRegs->PPL, l, w, 0, BatchLines - Span1);
+						if (!BackgroundTileBlank(Drawn2))
+							DrawClippedTile(Drawn2, Offset + Span1 * S9xCurRenderRegs->PPL, l, w, 0, BatchLines - Span1);
 					}
 				}
 

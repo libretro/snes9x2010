@@ -1,7 +1,8 @@
 /* tile_tier_test.c - checks the SIMD renderers against what they replace.
  *
  * The hires backdrop, on SSE2 and on NEON, against a pixel at a
- * time; then the run-time selected tile renderers.
+ * time; then a hires tile with nothing in one half of its pixels, which
+ * must not hide the other; then the run-time selected tile renderers.
  *
  * On x86 the core carries tile renderers for SSSE3, SSE4.1, AVX2 and
  * AVX-512 and picks one set when it starts (S9xInstallTileRenderers in
@@ -67,8 +68,9 @@ static const char *const fn_name[11] =
    "1x1 add sub half brightness", "2x1", "hires"
 };
 
-static uint8_t  cache[2][T_TILES * 64], cached[2][T_TILES];
 #endif
+
+static uint8_t  cache[2][T_TILES * 64], cached[2][T_TILES];
 
 static uint8_t  depth[3][T_CELLS], subz[T_CELLS];
 static uint16_t pixels[3][T_CELLS], subs[T_CELLS];
@@ -246,6 +248,50 @@ static int test_tiers(uint16_t *palette)
 }
 #endif
 
+/* In hires a tile's even and odd pixels are decoded apart, and a flipped
+ * tile is drawn from the other half.  Whether that half is empty is all that
+ * says whether there is something to draw. */
+static int test_blank_half(void)
+{
+   unsigned flip, half, i;
+
+   BG.Buffer       = cache[0];
+   BG.BufferFlip   = cache[1];
+   BG.Buffered     = cached[0];
+   BG.BufferedFlip = cached[1];
+   BG.TileShift    = 5;
+   BG.PaletteShift = 10;
+   GFX.Z1          = GFX.Z2 = 0xff;
+
+   for (half = 0; half < 2; half++)
+   {
+      cached[half][1]     = TRUE;
+      cached[half ^ 1][1] = BLANK_TILE;
+      memset(cache[half] + 64, 1, 64);
+      memset(cache[half ^ 1] + 64, 0, 64);
+
+      for (flip = 0; flip < 2; flip++)
+      {
+         int drawn = 0;
+
+         target(1);
+         memset(depth[1], 0, sizeof(depth[1]));
+         DrawTile16_Hires(1 | (flip ? H_FLIP : 0), T_PPL * 2 + 16, 0, 8);
+         for (i = 0; i < T_CELLS; i++)
+            drawn |= depth[1][i];
+
+         if ((drawn != 0) != (flip == half))
+         {
+            printf("half tile FAIL: half %u, flip %u\n", half, flip);
+            return 1;
+         }
+      }
+   }
+
+   printf("half tile ok\n");
+   return 0;
+}
+
 int main(void)
 {
    uint16_t *palette;
@@ -276,6 +322,8 @@ int main(void)
       palette[i] = (uint16_t) rnd();
 
    failed = test_backdrop(palette);
+   if (!failed)
+      failed = test_blank_half();
 #if defined(TILE_HAVE_X86_TIERS)
    if (!failed)
       failed = test_tiers(palette);
