@@ -227,7 +227,7 @@ void S9xDeinitUpdate (int width, int height);
    resolution promotion forces a fallback. Other backends may stub these
    to no-ops. Definitions live in libretro/libretro.c. */
 void S9xLibretroSwFbAcquire (int width, int height);
-void S9xLibretroSwFbAbort (void);
+void S9xLibretroSwFbGrow (int width, int height, int rows);
 void S9xResumeScreenRefresh (void);
 
 #define S9X_CLEAR_IRQ(source) \

@@ -4,17 +4,24 @@
  * guard around it, and checks after each retro_run that
  *
  *   - the core has shown exactly one frame,
+ *   - a frame in the lent buffer has the size the buffer was asked for,
  *   - it has written every pixel of it, and
  *   - it has written nothing around it.
  *
  * What a frame leaves unwritten is whatever the frontend had there before,
  * and the end of the last line is the end of the frontend's memory.  It says
- * as well how many frames did not come in the buffer lent for them.  A frame
- * that changes to a wider mode on the way cannot, others should.
+ * as well how many frames did not come in the buffer lent for them.  The
+ * first one cannot, nor the first and the last of a run of frames that get
+ * wider on the way; others should.
+ *
+ * Core options can follow the number of frames.  With no-read first among
+ * them, no buffer is lent to a core that says it will read from it, as some
+ * of RetroArch's drivers do.
  *
  *   cc -O2 -Ilibretro/libretro-common/include -o frame_test \
  *      tools/frame_test.c -ldl
- *   ./frame_test ./snes9x2010_libretro.so framehash_test.sfc [frames] */
+ *   ./frame_test ./snes9x2010_libretro.so framehash_test.sfc \
+ *      [frames [no-read] [option=value ...]] */
 
 #include <dlfcn.h>
 #include <stdio.h>
@@ -23,7 +30,8 @@
 
 #include "libretro.h"
 
-#define MARK   0xF81E
+/* No pixel of the core's: it leaves the lowest bit of green clear */
+#define MARK   0xF83F
 #define GUARD  2048
 #define PIXELS (1024 * 1024)
 
@@ -44,7 +52,10 @@ static void (*p_retro_run) (void);
 static uint16_t memory[GUARD + PIXELS + GUARD];
 static uint16_t *const buffer = memory + GUARD;
 static size_t   lent;
-static int      frame, shown, elsewhere, unwritten, outside;
+static unsigned lent_width, lent_height;
+static int      frame, shown, elsewhere, unwritten, outside, resized;
+static int      no_read;
+static char   **options;
 
 static bool environment(unsigned cmd, void *data)
 {
@@ -53,14 +64,27 @@ static bool environment(unsigned cmd, void *data)
 	if (cmd == RETRO_ENVIRONMENT_SET_PIXEL_FORMAT)
 		return true;
 	if (cmd == RETRO_ENVIRONMENT_GET_VARIABLE)
-		((struct retro_variable *) data)->value = NULL;
+	{
+		struct retro_variable *var = (struct retro_variable *) data;
+		size_t n = strlen(var->key);
+		char **o;
+		var->value = NULL;
+		for (o = options; o && *o; o++)
+			if (!strncmp(*o, var->key, n) && (*o)[n] == '=')
+				var->value = *o + n + 1;
+		return var->value != NULL;
+	}
 	if (cmd == RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER)
 	{
 		struct retro_framebuffer *fb = (struct retro_framebuffer *) data;
+		if (no_read && (fb->access_flags & RETRO_MEMORY_ACCESS_READ))
+			return false;
 		fb->data         = buffer;
 		fb->pitch        = fb->width * sizeof(uint16_t);
 		fb->format       = RETRO_PIXEL_FORMAT_RGB565;
-		fb->memory_flags = 0;
+		fb->memory_flags = no_read ? 0 : RETRO_MEMORY_TYPE_CACHED;
+		lent_width       = fb->width;
+		lent_height      = fb->height;
 		lent             = (size_t) fb->width * fb->height;
 		for (i = 0; i < GUARD + lent + GUARD; i++)
 			memory[i] = MARK;
@@ -73,11 +97,15 @@ static void video(const void *data, unsigned width, unsigned height, size_t pitc
 {
 	size_t i;
 
-	(void) pitch;
 	shown++;
 	if (data != buffer)
 	{
 		elsewhere++;
+		return;
+	}
+	if (width != lent_width || height != lent_height || pitch != width * sizeof(uint16_t))
+	{
+		resized++;
 		return;
 	}
 	for (i = 0; i < (size_t) width * height; i++)
@@ -105,8 +133,13 @@ int main(int argc, char **argv)
 
 	if (argc < 3)
 	{
-		printf("usage: frame_test core rom [frames]\n");
+		printf("usage: frame_test core rom [frames [no-read] [option=value ...]]\n");
 		return 2;
+	}
+	if (argc > 4)
+	{
+		no_read = !strcmp(argv[4], "no-read");
+		options = argv + 4 + no_read;
 	}
 	if (!(core = dlopen(argv[1], RTLD_NOW)))
 	{
@@ -150,10 +183,11 @@ int main(int argc, char **argv)
 	{
 		shown = 0;
 		p_retro_run();
-		if (shown != 1 || unwritten || outside)
+		if (shown != 1 || unwritten || outside || resized)
 		{
-			printf("run %d: %d frames shown, %d pixels unwritten, %d written outside\n",
-					frame, shown, unwritten, outside);
+			printf("run %d: %d frames shown, %d pixels unwritten, %d written outside%s\n",
+					frame, shown, unwritten, outside,
+					resized ? ", not the size that was lent" : "");
 			return 1;
 		}
 	}

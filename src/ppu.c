@@ -2656,8 +2656,8 @@ static void S9xComputeClipWindows (void)
 /* Mid-frame resolution promotion.
  *
  * Kept apart from the drawing because none of it belongs to a rendered
- * span: it widens or doubles the frame, abandons any direct-render
- * redirect the frontend handed us, and reads back and rewrites pixels
+ * span: it widens or doubles the frame, moves it if the buffer the
+ * frontend lent is too small for that, and reads back and rewrites pixels
  * already drawn.  A renderer that does not run in step with the CPU
  * has to do this on the CPU's side, once the drawing it would disturb
  * has finished.
@@ -2675,13 +2675,12 @@ static void S9xPromoteResolution (void)
 			   otherwise to 2x as on hardware / 2x Mode 7 hires. */
 			int factor = (PPU.BGMode == 7 && Settings.Mode7Hires == 4) ? 4 : 2;
 
-			/* Mid-frame width promotion needs a wider buffer than
-			   we acquired. Bail out of any sw_fb redirect first;
-			   afterwards GFX.Screen points at the persistent buffer
-			   sized for max width, with the partial render copied
-			   into it. */
+			/* May move the frame to a buffer that is wide enough, with
+			   what has been drawn.  In the second field of an
+			   interlaced frame that is all of the first. */
 			S9xRenderDrain();  /* rewrites pixels already drawn */
-			S9xLibretroSwFbAbort();
+			S9xLibretroSwFbGrow(SNES_WIDTH * factor, IPPU.RenderedScreenHeight,
+					IPPU.DoubleHeightPixels ? IPPU.RenderedScreenHeight : (int) GFX.StartY);
 
 			/* Have to back out of the regular speed hack */
 			for ( y = 0; y < GFX.StartY; y++)
@@ -2718,10 +2717,8 @@ static void S9xPromoteResolution (void)
 		{
 			register int32_t y;
 
-			/* Same for mid-frame height promotion: acquired buffer
-			   is sized for unpromoted height. */
 			S9xRenderDrain();  /* rewrites pixels already drawn */
-			S9xLibretroSwFbAbort();
+			S9xLibretroSwFbGrow(IPPU.RenderedScreenWidth, PPU.ScreenHeight << 1, (int) GFX.StartY);
 
 			IPPU.DoubleHeightPixels = TRUE;
 			IPPU.RenderedScreenHeight = PPU.ScreenHeight << 1;
@@ -3187,12 +3184,6 @@ void S9xMode7VertResample (void)
 	if (IPPU.M7VertStartY < 0)
 		return;
 
-	/* The sw_fb hook may have given us a 224-row frontend buffer at
-	 * frame start. We need to write rows 224..447, which would overrun
-	 * a 224-row buffer. Abort sw_fb so GFX.Screen points back at the
-	 * persistent buffer (sized for max width * max height, ~478 rows). */
-	S9xLibretroSwFbAbort();
-
 	m7_start = IPPU.M7VertStartY;
 	ppl      = GFX.PPL;
 	width    = IPPU.RenderedScreenWidth;
@@ -3213,6 +3204,10 @@ void S9xMode7VertResample (void)
 	 * allocated as GFX.Pitch * 512, i.e. 512 rows at RealPPL. */
 	if ((uint32_t) PPU.ScreenHeight * 2 > (((uint32_t) GFX.RealPPL * 512) / ppl))
 		return;
+
+	/* Rows 224..447 are past the end of a buffer lent for 224. */
+	S9xLibretroSwFbGrow(IPPU.RenderedScreenWidth, PPU.ScreenHeight * 2, PPU.ScreenHeight);
+	ppl = GFX.PPL;
 
 	/* Bottom-up walk over the original PPU.ScreenHeight rows. */
 	for (y = (int32_t)PPU.ScreenHeight - 1; y >= 0; y--)

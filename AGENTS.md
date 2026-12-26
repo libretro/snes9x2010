@@ -162,6 +162,8 @@ check bounds before the access rather than after it.
   core too.
 - `tools/frame_test.c` - every `retro_run` shows one frame, writes all of it,
   and nothing past the end of the buffer the frontend lent.
+  Takes core options too: run it over the Mode 7 hires ones and the pseudo
+  hires blend after a change to rendering, and once with `no-read`.
 - `sh tools/no-libm-check.sh` - no source of the core calls a libm
   function. The core is linked without libm; such a call links where the
   compiler expands it inline and leaves an undefined symbol where it

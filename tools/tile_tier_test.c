@@ -2,7 +2,7 @@
  *
  * The hires backdrop, on SSE2 and on NEON, against a pixel at a
  * time; then a hires tile with nothing in one half of its pixels, which
- * must not hide the other; then the run-time selected tile renderers.
+ * must not hide the other; then a wide mosaic block at the end of a line; then the run-time selected tile renderers.
  *
  * On x86 the core carries tile renderers for SSSE3, SSE4.1, AVX2 and
  * AVX-512 and picks one set when it starts (S9xInstallTileRenderers in
@@ -292,6 +292,41 @@ static int test_blank_half(void)
    return 0;
 }
 
+/* A mosaic block can be sixteen pixels wide.  At the right end of a line it
+ * must not write the first pixel of the next one, which after the last line
+ * is past the end of the frontend's buffer. */
+static int test_mosaic_edge(void)
+{
+   unsigned y;
+
+   BG.Buffer      = BG.BufferFlip   = cache[0];
+   BG.Buffered    = BG.BufferedFlip = cached[0];
+   cached[0][1]   = TRUE;
+   memset(cache[0] + 64, 1, 64);
+   GFX.Z1         = GFX.Z2 = 0xff;
+
+   target(1);
+   memset(depth[1], 0, sizeof(depth[1]));
+   for (y = 0; y < T_ROWS; y++)
+      GFX.S[y * T_PPL + 512] = 0x1234;
+   DrawMosaicPixel16_Hires(1, T_PPL + 480, 0, 0, 16, 4);
+
+   for (y = 0; y < T_ROWS; y++)
+      if (GFX.S[y * T_PPL + 512] != 0x1234)
+      {
+         printf("mosaic edge FAIL: line %u goes on past its end\n", y);
+         return 1;
+      }
+   if (!GFX.DB[T_PPL + 510])
+   {
+      printf("mosaic edge FAIL: nothing drawn\n");
+      return 1;
+   }
+
+   printf("mosaic edge ok\n");
+   return 0;
+}
+
 int main(void)
 {
    uint16_t *palette;
@@ -324,6 +359,8 @@ int main(void)
    failed = test_backdrop(palette);
    if (!failed)
       failed = test_blank_half();
+   if (!failed)
+      failed = test_mosaic_edge();
 #if defined(TILE_HAVE_X86_TIERS)
    if (!failed)
       failed = test_tiers(palette);

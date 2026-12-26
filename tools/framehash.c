@@ -219,7 +219,7 @@ static bool fh_environment(unsigned cmd, void *data)
          fb->data         = fh_fb;
          fb->pitch        = FH_FB_W * sizeof(unsigned short);
          fb->format       = RETRO_PIXEL_FORMAT_RGB565;
-         fb->memory_flags = 0;
+         fb->memory_flags = RETRO_MEMORY_TYPE_CACHED;
          return true;
       }
 

@@ -368,10 +368,9 @@ static bool libretro_sw_fb_checked = false;
    a frontend-supplied software framebuffer. The renderer writes pixels
    there directly, and S9xDeinitUpdate hands fb.data to video_cb instead
    of GFX.Screen. The acquire happens at the cpuexec.c hook (after this
-   frame's resolution is known); abort happens at the ppu.c promotion
-   sites if a mid-frame mode change forces a wider/taller buffer.
-   Saved fields hold the originals for the abort/release-after-frame
-   restoration. */
+   frame's resolution is known); the promotion sites in ppu.c call
+   S9xLibretroSwFbGrow if a mid-frame mode change makes the frame wider or
+   taller.  Saved fields hold the originals for the restoration. */
 static bool      sw_fb_active        = false;
 static void     *sw_fb_data          = NULL;
 static unsigned  sw_fb_width         = 0;
@@ -379,6 +378,12 @@ static unsigned  sw_fb_height        = 0;
 static size_t    sw_fb_pitch         = 0;
 static uint16_t   *sw_fb_saved_screen  = NULL;
 static int       sw_fb_saved_pitch   = 0;
+/* Whether this frame grew on the way, and the size the last one had in the
+   end if it did.  Such frames come in runs: an effect that changes to a
+   wider mode at some line does so in every frame it lasts. */
+static bool      sw_fb_grew          = false;
+static unsigned  sw_fb_next_width    = 0;
+static unsigned  sw_fb_next_height   = 0;
 
 /* Persistent buffer pointers. GFX.Screen is allowed to be temporarily
    overwritten by the sw_fb redirect and various swap paths; we always
@@ -1678,15 +1683,20 @@ static void report_buttons(void)
  *
  * Mid-frame mode changes can promote the rendered area beyond what we
  * acquired (BGMode 5/6 or pseudo-hires switched on after the frame
- * started, or interlace toggled on). The promotion code in ppu.c calls
- * S9xLibretroSwFbAbort() before its line-doubling loops; that copies
- * whatever has been rendered so far back to the persistent GFX.Screen
- * (which is sized for the worst case) and restores the GFX.* fields.
- * The promotion then proceeds in the persistent buffer and the frame
- * finishes on the no-sw_fb path. */
+ * started, or interlace toggled on). If the last frame ended larger than
+ * it began, this one most likely will too, so the buffer is asked for at
+ * the size that one had, drawn in as far as it goes, and grown into where
+ * it is. A guess that is wrong costs a copy, for that one frame:
+ * S9xLibretroSwFbGrow moves a frame that outgrows its buffer into the
+ * core's own, and S9xDeinitUpdate one that did not grow into it.
+ *
+ * Growing, and blending afterwards, reads what has been drawn. A frontend
+ * may lend memory that is slow to read or cannot be, so a frame that is
+ * going to asks for memory it can read, and otherwise stays at home. */
 static void sw_fb_acquire_internal(unsigned width, unsigned height)
 {
 	struct retro_framebuffer fb;
+	bool reads;
 
 	/* Defensive restore: if a previous frame left GFX.Screen pointing
 	   at a frontend buffer (sw_fb_saved_screen non-NULL means we have
@@ -1705,22 +1715,34 @@ static void sw_fb_acquire_internal(unsigned width, unsigned height)
 		sw_fb_saved_screen = NULL;
 	}
 	sw_fb_active = false;
+	sw_fb_grew   = false;
 
-	if (!libretro_supports_sw_fb || !IPPU.RenderThisFrame || snes_ntsc_filter)
+	if (!libretro_supports_sw_fb || !IPPU.RenderThisFrame || snes_ntsc_filter
+			|| S9xHdPackActive())
 		return;
 	if (width == 0 || height == 0)
 		return;
 
+	reads = pseudo_hires_blend && IPPU.PseudoHires;
+	if (sw_fb_next_width >= width && sw_fb_next_height >= height)
+	{
+		width  = sw_fb_next_width;
+		height = sw_fb_next_height;
+		reads  = true;
+	}
+
 	memset(&fb, 0, sizeof(fb));
 	fb.width        = width;
 	fb.height       = height;
-	fb.access_flags = RETRO_MEMORY_ACCESS_WRITE;
+	fb.access_flags = RETRO_MEMORY_ACCESS_WRITE | (reads ? RETRO_MEMORY_ACCESS_READ : 0);
 
 	if (!environ_cb(RETRO_ENVIRONMENT_GET_CURRENT_SOFTWARE_FRAMEBUFFER, &fb))
 		return;
 	if (fb.format != RETRO_PIXEL_FORMAT_RGB565)
 		return;
 	if (!fb.data)
+		return;
+	if (reads && !(fb.memory_flags & RETRO_MEMORY_TYPE_CACHED))
 		return;
 	/* Reject buffers wider than our persistent GFX.Screen: the renderer
 	   indexes GFX.SubScreen with the same Offset += GFX.PPL stride it
@@ -1754,50 +1776,7 @@ void S9xLibretroSwFbAcquire(int width, int height)
 	sw_fb_acquire_internal((unsigned)width, (unsigned)height);
 }
 
-/* Abort an in-progress sw_fb redirect. Called from ppu.c when mid-frame
-   resolution promotion forces us off the direct-render path. Copies any
-   pixels rendered so far from fb.data back to the original GFX.Screen,
-   then restores the GFX.* fields. After this returns sw_fb_active is
-   false and GFX.Screen points at the persistent worst-case buffer. */
-void S9xLibretroSwFbAbort(void)
-{
-	unsigned y;
-	const uint8_t *src;
-	uint8_t *dst;
-	size_t copy_bytes;
-
-	if (!sw_fb_active)
-		return;
-
-	/* Copy the partial render back. We don't know how much of the buffer
-	   was actually written, but the renderer has been writing scanlines
-	   0..(height-1) in order via GFX.S, and the post-render hires/
-	   interlace promotion is the only thing that needs to re-read those
-	   pixels. Copy the full acquired region; cost is bounded by
-	   sw_fb_pitch * sw_fb_height = at most 1208 * 478 = 577 KB, only
-	   when a mid-frame promotion fires. */
-	src = (const uint8_t *)sw_fb_data;
-	dst = (uint8_t *)sw_fb_saved_screen;
-	copy_bytes = sw_fb_width * sizeof(uint16_t);
-	for (y = 0; y < sw_fb_height; y++)
-	{
-		memcpy(dst, src, copy_bytes);
-		src += sw_fb_pitch;
-		dst += sw_fb_saved_pitch;
-	}
-
-	GFX.Screen   = sw_fb_saved_screen;
-	GFX.Pitch    = sw_fb_saved_pitch;
-	GFX.RealPPL  = GFX.Pitch >> 1;
-	GFX.PPL      = GFX.RealPPL << (IPPU.DoubleHeightPixels ? 1 : 0);
-
-	sw_fb_active = false;
-	sw_fb_saved_screen = NULL;  /* mark restored */
-}
-
-/* Release the redirect after S9xMainLoop completes successfully (no
-   abort). Restores GFX.* without copying back, since S9xDeinitUpdate
-   already called video_cb on fb.data. */
+/* Goes back to the core's own buffer, without copying anything. */
 static void sw_fb_release(void)
 {
 	if (!sw_fb_active)
@@ -1811,6 +1790,33 @@ static void sw_fb_release(void)
 	sw_fb_saved_screen = NULL;  /* mark restored - prevents the
 	                               defensive re-restore in the next
 	                               acquire from undoing valid state */
+}
+
+/* Puts the first rows of the frame, as wide as it is drawn so far, into the
+   core's own buffer, which is large enough for any frame, and goes on there. */
+static void sw_fb_leave(unsigned width, unsigned rows)
+{
+	unsigned y;
+	const uint8_t *src = (const uint8_t *)sw_fb_data;
+	uint8_t *dst       = (uint8_t *)sw_fb_saved_screen;
+
+	for (y = 0; y < rows; y++)
+	{
+		memcpy(dst, src, width * sizeof(uint16_t));
+		src += sw_fb_pitch;
+		dst += sw_fb_saved_pitch;
+	}
+	sw_fb_release();
+}
+
+/* The frame is about to get wider or taller than it was at its first line.
+   rows are those that have been drawn.  It stays where it is if the buffer
+   was asked for with that in mind. */
+void S9xLibretroSwFbGrow(int width, int height, int rows)
+{
+	sw_fb_grew = true;
+	if (sw_fb_active && ((unsigned)width > sw_fb_width || (unsigned)height > sw_fb_height))
+		sw_fb_leave(IPPU.RenderedScreenWidth, (unsigned)rows);
 }
 
 void retro_run(void)
@@ -2552,6 +2558,14 @@ void S9xDeinitUpdate(int width, int height)
 			libretro_sw_fb_checked = true;
 		}
 
+		/* It was expected to grow, and did not: the frontend takes its
+		   buffer back at the size it lent it, or not at all. */
+		if (sw_fb_active && ((unsigned)width != sw_fb_width || (unsigned)height != sw_fb_height))
+			sw_fb_leave((unsigned)width, (unsigned)height);
+
+		sw_fb_next_width  = sw_fb_grew ? (unsigned)width  : 0;
+		sw_fb_next_height = sw_fb_grew ? (unsigned)height : 0;
+
 		/* Pseudo-hires composite-blur post-pass. Operates on the live
 		   buffer (sw_fb or GFX.Screen) just before presentation, only
 		   for genuine pseudo-hires frames; true Mode 5/6 hires and lores
@@ -2571,17 +2585,19 @@ void S9xDeinitUpdate(int width, int height)
 			   present it. video_cb gets exactly the (data, width,
 			   height, pitch) values returned by the env call. No copy. */
 			video_cb(sw_fb_data, sw_fb_width, sw_fb_height, sw_fb_pitch);
-			sw_fb_release();
 		}
 		else
 		{
 			/* Either sw_fb is unsupported, or this frame's acquire
-			   was skipped/aborted. Hand GFX.Screen to the frontend;
+			   was skipped, or the frame had to leave the buffer. Hand GFX.Screen to the frontend;
 			   the frontend's own copy into its swapchain is
 			   unavoidable on this path. */
 			video_cb(GFX.Screen, width, height, GFX.Pitch);
 		}
 	}
+
+	/* The buffer is the frontend's again, whichever way this went. */
+	sw_fb_release();
 }
 
 /* Dummy functions that should probably be implemented correctly later. */
