@@ -474,7 +474,7 @@ void S9xAPUExecute (void);
 void S9xAPUSetReferenceTime (int32_t cpucycles);
 void S9xAPUTimingSetSpeedup (int ticks);
 void S9xAPUAllowTimeOverflow (uint8_t allow);
-void S9xAPULoadState (uint8_t * block);
+void S9xAPULoadState (const uint8_t * block);
 void S9xAPUSaveState (uint8_t * block);
 
 void S9xInitSound (void);

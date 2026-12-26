@@ -118,6 +118,12 @@ check bounds before the access rather than after it.
   `dsp_settle_brr` decodes what is still of use when it is heard again.
   Anything new that reads a voice's buffer has to settle it first.
 
+## Save states
+
+- `snapshot.c` reads and writes the frontend's buffer directly, with no
+  allocation: run-ahead and rewind do both every frame. Loading checks the
+  whole state before it changes anything.
+
 ## Tests
 
 - `tools/framehash.c` - a headless host that prints digests of the
@@ -143,6 +149,9 @@ check bounds before the access rather than after it.
   buffers, in every interpolation mode, against the digests of the same
   DSP run clock by clock. Games use a small part of what it can do; run
   this after any change to the DSP, and once with SIMD off.
+- `tools/state_test.c` - save states that are cut short or damaged are
+  refused and leave the game as it was. Run it against an
+  AddressSanitizer build of the core too.
 - `sh tools/no-libm-check.sh` - no source of the core calls a libm
   function. The core is linked without libm; such a call links where the
   compiler expands it inline and leaves an undefined symbol where it

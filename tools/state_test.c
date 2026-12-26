@@ -1,0 +1,214 @@
+/* state_test.c - damaged save states are refused and change nothing.
+ *
+ * Runs a ROM in a core, takes a state, and hands it back cut short at many
+ * lengths and with its block headers damaged.  Each has to be refused, and
+ * the state taken after that has to be the one from before.  The buffers
+ * are exactly as long as the core is told, so an AddressSanitizer build of
+ * the core and of this shows any read past the end.  Then the whole state
+ * has to load, and save as it was.
+ *
+ *   cc -O2 -Ilibretro/libretro-common/include -o state_test \
+ *      tools/state_test.c -ldl
+ *   ./state_test ./snes9x2010_libretro.so framehash_test.sfc */
+
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "libretro.h"
+
+#define SYM(name) \
+	*(void **) &p_##name = dlsym(core, #name); \
+	if (!p_##name) { printf("state_test: no %s\n", #name); return 1; }
+
+static void (*p_retro_set_environment) (retro_environment_t);
+static void (*p_retro_set_video_refresh) (retro_video_refresh_t);
+static void (*p_retro_set_audio_sample) (retro_audio_sample_t);
+static void (*p_retro_set_audio_sample_batch) (retro_audio_sample_batch_t);
+static void (*p_retro_set_input_poll) (retro_input_poll_t);
+static void (*p_retro_set_input_state) (retro_input_state_t);
+static void (*p_retro_init) (void);
+static void (*p_retro_deinit) (void);
+static bool (*p_retro_load_game) (const struct retro_game_info *);
+static void (*p_retro_unload_game) (void);
+static void (*p_retro_run) (void);
+static size_t (*p_retro_serialize_size) (void);
+static bool (*p_retro_serialize) (void *, size_t);
+static bool (*p_retro_unserialize) (const void *, size_t);
+
+static bool environment(unsigned cmd, void *data)
+{
+	if (cmd == RETRO_ENVIRONMENT_SET_PIXEL_FORMAT)
+		return true;
+	if (cmd == RETRO_ENVIRONMENT_GET_VARIABLE)
+		((struct retro_variable *) data)->value = NULL;
+	return false;
+}
+
+static void video(const void *d, unsigned w, unsigned h, size_t p) { (void) d; (void) w; (void) h; (void) p; }
+static void sample(int16_t l, int16_t r) { (void) l; (void) r; }
+static size_t batch(const int16_t *d, size_t n) { (void) d; return n; }
+static void poll(void) { }
+static int16_t input(unsigned p, unsigned d, unsigned i, unsigned id) { (void) p; (void) d; (void) i; (void) id; return 0; }
+
+static unsigned char *before, *after;
+static size_t size;
+
+/* Loads n bytes, which must fail and leave the machine alone. */
+static int refused(const unsigned char *data, size_t n, const char *what, size_t at)
+{
+	unsigned char *copy = (unsigned char *) malloc(n ? n : 1);
+	bool loaded;
+
+	memcpy(copy, data, n);
+	loaded = p_retro_unserialize(copy, n);
+	free(copy);
+
+	if (loaded)
+	{
+		printf("%s at %lu was loaded\n", what, (unsigned long) at);
+		return 0;
+	}
+	if (!p_retro_serialize(after, size) || memcmp(before, after, size))
+	{
+		printf("%s at %lu was refused, but changed the game\n", what, (unsigned long) at);
+		return 0;
+	}
+	return 1;
+}
+
+int main(int argc, char **argv)
+{
+	struct retro_game_info game;
+	unsigned char *rom, *bad;
+	void *core;
+	FILE *f;
+	long len;
+	size_t pos;
+	int i, blocks = 0, cuts = 0;
+
+	if (argc < 3)
+	{
+		printf("usage: state_test core rom\n");
+		return 2;
+	}
+	if (!(core = dlopen(argv[1], RTLD_NOW)))
+	{
+		printf("state_test: %s\n", dlerror());
+		return 1;
+	}
+	SYM(retro_set_environment) SYM(retro_set_video_refresh) SYM(retro_set_audio_sample)
+	SYM(retro_set_audio_sample_batch) SYM(retro_set_input_poll) SYM(retro_set_input_state)
+	SYM(retro_init) SYM(retro_deinit) SYM(retro_load_game) SYM(retro_unload_game) SYM(retro_run)
+	SYM(retro_serialize_size) SYM(retro_serialize) SYM(retro_unserialize)
+
+	if (!(f = fopen(argv[2], "rb")))
+	{
+		printf("state_test: cannot read %s\n", argv[2]);
+		return 1;
+	}
+	fseek(f, 0, SEEK_END);
+	len = ftell(f);
+	rewind(f);
+	rom = (unsigned char *) malloc(len);
+	if (fread(rom, 1, len, f) != (size_t) len)
+		return 1;
+	fclose(f);
+
+	p_retro_set_environment(environment);
+	p_retro_set_video_refresh(video);
+	p_retro_set_audio_sample(sample);
+	p_retro_set_audio_sample_batch(batch);
+	p_retro_set_input_poll(poll);
+	p_retro_set_input_state(input);
+	p_retro_init();
+	memset(&game, 0, sizeof(game));
+	game.path = argv[2];
+	game.data = rom;
+	game.size = len;
+	if (!p_retro_load_game(&game))
+	{
+		printf("state_test: core refused %s\n", argv[2]);
+		return 1;
+	}
+	for (i = 0; i < 200; i++)
+		p_retro_run();
+
+	size   = p_retro_serialize_size();
+	before = (unsigned char *) malloc(size);
+	after  = (unsigned char *) malloc(size);
+	bad    = (unsigned char *) malloc(size);
+	if (!p_retro_serialize(before, size))
+	{
+		printf("the state does not fit the size the core gave\n");
+		return 1;
+	}
+	if (p_retro_serialize(after, size - 1))
+	{
+		printf("a buffer that is too small was accepted\n");
+		return 1;
+	}
+
+	/* Loading sets the HDMA channels from $420C, which is not what they are
+	 * once a frame's are done.  They are not used again before the next
+	 * frame sets them, so begin with a state that has been through it. */
+	if (!p_retro_unserialize(before, size) || !p_retro_serialize(before, size))
+	{
+		printf("the state does not load\n");
+		return 1;
+	}
+
+	/* The magic line, then block after block to the end. */
+	for (pos = 14; pos < size; blocks++)
+	{
+		size_t next = pos + 11 + (size_t) atoi((const char *) before + pos + 4);
+		size_t cut[5];
+
+		cut[0] = pos;
+		cut[1] = pos + 5;
+		cut[2] = pos + 11;
+		cut[3] = pos + 12;
+		cut[4] = next - 1;
+		for (i = 0; i < 5; i++, cuts++)
+			if (cut[i] < next && !refused(before, cut[i], "a state cut short", cut[i]))
+				return 1;
+
+		memcpy(bad, before, size);
+		bad[pos] ^= 0x20;
+		if (!refused(bad, size, "a wrong name", pos))
+			return 1;
+		memcpy(bad, before, size);
+		memcpy(bad + pos + 4, "999999", 6);
+		if (!refused(bad, size, "a length past the end", pos))
+			return 1;
+		memcpy(bad, before, size);
+		memcpy(bad + pos + 4, "--\377\377\377\377", 6);
+		if (!refused(bad, size, "a negative length", pos))
+			return 1;
+		pos = next;
+	}
+	if (pos != size)
+	{
+		printf("the blocks end at %lu, the state at %lu\n", (unsigned long) pos, (unsigned long) size);
+		return 1;
+	}
+
+	for (i = 0; i < 50; i++)
+		p_retro_run();
+	if (!p_retro_unserialize(before, size) || !p_retro_serialize(after, size) ||
+			memcmp(before, after, size))
+	{
+		printf("the state does not load back as it was\n");
+		return 1;
+	}
+
+	printf("%d blocks, %d cuts: ok\n", blocks, cuts);
+	p_retro_unload_game();
+	p_retro_deinit();
+	free(before);
+	free(after);
+	free(bad);
+	free(rom);
+	return 0;
+}

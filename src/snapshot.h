@@ -189,10 +189,9 @@
 #define FILE_NOT_FOUND		(-3)
 #define SNAPSHOT_INCONSISTENT	(-6)
 
-void S9xFreezeToStream(STREAM stream);
+/* Both work on the buffer S9xSetStreamBuffer was given. */
 uint8_t S9xFreezeGame (void);
 uint8_t S9xUnfreezeGame (void);
-int S9xUnfreezeFromStream (STREAM stream);
 
 int32_t SnapshotSize(void);
 

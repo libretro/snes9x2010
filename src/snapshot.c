@@ -324,6 +324,7 @@ enum
 	#field \
 }
 
+/* DMA as a whole, for the field table */
 struct SDMASnapshot
 {
 	struct SDMA	dma[8];
@@ -1124,34 +1125,61 @@ static FreezeData	SnapBSX[] =
 	ARRAY_ENTRY(6, test2192, 32, uint8_ARRAY_V)
 };
 
-static uint8_t S9xOpenSnapshotFile(STREAM *file, unsigned write)
+/* A state in the frontend's buffer.  It is written and read right there:
+ * saving puts every field where it belongs, and loading borrows the blocks
+ * until they have been copied into the machine, once. */
+typedef struct
 {
-   if((*file = OPEN_STREAM(write)) != 0)
-      return (TRUE);
-   return (FALSE);
-}
+	uint8_t	*data;
+	size_t	size;
+	size_t	pos;
+	uint8_t	full;	/* a block did not fit */
+} snap_t;
 
-static void FreezeBlock (STREAM stream, const char *name, uint8_t *block, int size)
+typedef struct
 {
-	char	buffer[20];
+	const uint8_t	*data;	/* NULL if the state does not have it */
+	int	len;
+} snap_block_t;
+
+#define BLOCK_HEADER	11
+
+/* Starts a block and returns where its contents go. */
+static uint8_t *FreezeOpen (snap_t *s, const char *name, int size)
+{
+	char	header[20];
+	uint8_t	*block;
+
+	if (s->full || s->size - s->pos < (size_t) size + BLOCK_HEADER)
+	{
+		s->full = TRUE;
+		return NULL;
+	}
 
 	/* check if it fits in 6 digits. (letting it go over and using strlen isn't safe)*/
 	if (size <= 999999)
-		sprintf(buffer, "%s:%06d:", name, size);
+		sprintf(header, "%s:%06d:", name, size);
 	else
 	{
 		/* to make it fit, pack it in the bytes instead of as digits*/
-		sprintf(buffer, "%s:------:", name);
-		buffer[6] = (unsigned char) ((unsigned) size >> 24);
-		buffer[7] = (unsigned char) ((unsigned) size >> 16);
-		buffer[8] = (unsigned char) ((unsigned) size >> 8);
-		buffer[9] = (unsigned char) ((unsigned) size);
+		sprintf(header, "%s:------:", name);
+		header[6] = (unsigned char) ((unsigned) size >> 24);
+		header[7] = (unsigned char) ((unsigned) size >> 16);
+		header[8] = (unsigned char) ((unsigned) size >> 8);
+		header[9] = (unsigned char) ((unsigned) size);
 	}
 
-	buffer[11] = 0;
+	block = s->data + s->pos;
+	memcpy(block, header, BLOCK_HEADER);
+	s->pos += (size_t) size + BLOCK_HEADER;
+	return block + BLOCK_HEADER;
+}
 
-	WRITE_STREAM(buffer, 11, stream);
-	WRITE_STREAM(block, (uint64_t)size, stream);
+static void FreezeBlock (snap_t *s, const char *name, const uint8_t *block, int size)
+{
+	uint8_t	*ptr = FreezeOpen(s, name, size);
+	if (ptr)
+		memcpy(ptr, block, size);
 }
 
 static int FreezeSize (int size, int type)
@@ -1171,9 +1199,9 @@ static int FreezeSize (int size, int type)
 	}
 }
 
-static void FreezeStruct (STREAM stream, const char *name, void *base, FreezeData *fields, int num_fields)
+static void FreezeStruct (snap_t *s, const char *name, void *base, FreezeData *fields, int num_fields)
 {
-	uint8_t	*addr, *block, *ptr;
+	uint8_t	*addr, *ptr;
 	uint16_t	word;
 	uint32_t	dword;
 	int64_t	qaword;
@@ -1190,10 +1218,9 @@ static void FreezeStruct (STREAM stream, const char *name, void *base, FreezeDat
 			len += FreezeSize(fields[i].size, fields[i].type);
 	}
 
-	block = (uint8_t*)malloc(len);
-	if (!block)
+	ptr = FreezeOpen(s, name, len);
+	if (!ptr)
 		return;
-	ptr = block;
 
 	for (i = 0; i < num_fields; i++)
 	{
@@ -1287,309 +1314,183 @@ static void FreezeStruct (STREAM stream, const char *name, void *base, FreezeDat
 				break;
 		}
 	}
-
-	FreezeBlock(stream, name, block, len);
-	free(block);
-}
-
-void S9xFreezeToStream (STREAM stream)
-{
-	struct SDMASnapshot	dma_snap;
-	struct SControlSnapshot	ctl_snap;
-	char	buffer[1024];
-	static uint8_t	soundsnapshot[SPC_SAVE_STATE_BLOCK_SIZE];
-
-        S9xPackStatus();
-
-	snprintf(buffer, sizeof(buffer), "%s:%04d\n", SNAPSHOT_MAGIC, SNAPSHOT_VERSION);
-	WRITE_STREAM(buffer, (uint64_t)strlen(buffer), stream);
-
-	strcpy(buffer, "NAM:000001:");
-	WRITE_STREAM(buffer, (uint64_t)strlen(buffer) + 1, stream);
-
-	FreezeStruct(stream, "CPU", &CPU, SnapCPU, COUNT(SnapCPU));
-
-	FreezeStruct(stream, "REG", &Registers, SnapRegisters, COUNT(SnapRegisters));
-
-	FreezeStruct(stream, "PPU", &PPU, SnapPPU, COUNT(SnapPPU));
-
-	dma_snap.dma[0] = DMA[0];
-	dma_snap.dma[1] = DMA[1];
-	dma_snap.dma[2] = DMA[2];
-	dma_snap.dma[3] = DMA[3];
-	dma_snap.dma[4] = DMA[4];
-	dma_snap.dma[5] = DMA[5];
-	dma_snap.dma[6] = DMA[6];
-	dma_snap.dma[7] = DMA[7];
-
-	FreezeStruct(stream, "DMA", &dma_snap, SnapDMA, COUNT(SnapDMA));
-
-	FreezeBlock (stream, "VRA", Memory.VRAM, 0x10000);
-
-	FreezeBlock (stream, "RAM", Memory.RAM, 0x20000);
-
-	FreezeBlock (stream, "SRA", Memory.SRAM, 0x80000);
-
-	FreezeBlock (stream, "FIL", Memory.FillRAM, 0x8000);
-
-	S9xAPUSaveState(soundsnapshot);
-	FreezeBlock (stream, "SND", soundsnapshot, SPC_SAVE_STATE_BLOCK_SIZE);
-
-	S9xControlPreSaveState(&ctl_snap);
-	FreezeStruct(stream, "CTL", &ctl_snap, SnapControls, COUNT(SnapControls));
-
-	FreezeStruct(stream, "TIM", &Timings, SnapTimings, COUNT(SnapTimings));
-
-	if (Settings.SuperFX)
-	{
-		GSU.avRegAddr = (uint8_t *) &GSU.avReg;
-		FreezeStruct(stream, "SFX", &GSU, SnapFX, COUNT(SnapFX));
-	}
-
-	if (Settings.SA1)
-	{
-		S9xSA1PackStatus();
-		FreezeStruct(stream, "SA1", &SA1, SnapSA1, COUNT(SnapSA1));
-		FreezeStruct(stream, "SAR", &SA1Registers, SnapSA1Registers, COUNT(SnapSA1Registers));
-	}
-
-	if (Settings.DSP == 1)
-		FreezeStruct(stream, "DP1", &DSP1, SnapDSP1, COUNT(SnapDSP1));
-
-	if (Settings.DSP == 2)
-		FreezeStruct(stream, "DP2", &DSP2, SnapDSP2, COUNT(SnapDSP2));
-
-	if (Settings.DSP == 4)
-		FreezeStruct(stream, "DP4", &DSP4, SnapDSP4, COUNT(SnapDSP4));
-
-	if (Settings.C4)
-		FreezeBlock (stream, "CX4", Memory.C4RAM, 8192);
-
-	if (Settings.SETA == ST_010)
-		FreezeStruct(stream, "ST0", &ST010, SnapST010, COUNT(SnapST010));
-
-	if (Settings.OBC1)
-	{
-		FreezeStruct(stream, "OBC", &OBC1, SnapOBC1, COUNT(SnapOBC1));
-		FreezeBlock (stream, "OBM", Memory.OBC1RAM, 8192);
-	}
-
-	if (Settings.MSU1)
-	{
-		S9xMSU1PreSaveState();
-		FreezeStruct(stream, "MS1", &MSU1, SnapMSU1, COUNT(SnapMSU1));
-	}
-
-	if (Settings.SPC7110)
-	{
-		S9xSPC7110PreSaveState();
-		FreezeStruct(stream, "S71", &s7snap, SnapSPC7110Snap, COUNT(SnapSPC7110Snap));
-	}
-
-	if (Settings.SRTC)
-	{
-		S9xSRTCPreSaveState();
-		FreezeStruct(stream, "SRT", &srtcsnap, SnapSRTCSnap, COUNT(SnapSRTCSnap));
-	}
-
-	if (Settings.SRTC || Settings.SPC7110RTC)
-		FreezeBlock (stream, "CLK", RTCData.reg, 20);
-
-	if (Settings.BS)
-		FreezeStruct(stream, "BSX", &BSX, SnapBSX, COUNT(SnapBSX));
 }
 
 uint8_t S9xFreezeGame (void)
 {
-	STREAM	stream = NULL;
+	struct SControlSnapshot	ctl_snap;
+	snap_t	s;
+	uint8_t	*ptr;
+	char	header[32];
+	size_t	len;
 
 	/* The renderer writes state a snapshot saves, so it must have
 	   finished before one is taken or loaded. */
 	S9xRenderDrain();
 
-	if (S9xOpenSnapshotFile(&stream, 1))
-	{
-		S9xFreezeToStream(stream);
-		CLOSE_STREAM(stream);
+	S9xPackStatus();
 
-		return (TRUE);
+	s.data = s9x_stream_buffer;
+	s.size = (size_t) s9x_stream_buffer_size;
+	s.pos  = 0;
+	s.full = FALSE;
+
+	len = sprintf(header, "%s:%04d\n", SNAPSHOT_MAGIC, SNAPSHOT_VERSION);
+	if (s.size < len)
+		return (FALSE);
+	memcpy(s.data, header, len);
+	s.pos = len;
+
+	FreezeBlock(&s, "NAM", (const uint8_t *) "", 1);
+
+	FreezeStruct(&s, "CPU", &CPU, SnapCPU, COUNT(SnapCPU));
+
+	FreezeStruct(&s, "REG", &Registers, SnapRegisters, COUNT(SnapRegisters));
+
+	FreezeStruct(&s, "PPU", &PPU, SnapPPU, COUNT(SnapPPU));
+
+	FreezeStruct(&s, "DMA", DMA, SnapDMA, COUNT(SnapDMA));
+
+	FreezeBlock(&s, "VRA", Memory.VRAM, 0x10000);
+
+	FreezeBlock(&s, "RAM", Memory.RAM, 0x20000);
+
+	FreezeBlock(&s, "SRA", Memory.SRAM, 0x80000);
+
+	FreezeBlock(&s, "FIL", Memory.FillRAM, 0x8000);
+
+	ptr = FreezeOpen(&s, "SND", SPC_SAVE_STATE_BLOCK_SIZE);
+	if (ptr)
+		S9xAPUSaveState(ptr);
+
+	S9xControlPreSaveState(&ctl_snap);
+	FreezeStruct(&s, "CTL", &ctl_snap, SnapControls, COUNT(SnapControls));
+
+	FreezeStruct(&s, "TIM", &Timings, SnapTimings, COUNT(SnapTimings));
+
+	if (Settings.SuperFX)
+	{
+		GSU.avRegAddr = (uint8_t *) &GSU.avReg;
+		FreezeStruct(&s, "SFX", &GSU, SnapFX, COUNT(SnapFX));
 	}
 
-	return (FALSE);
+	if (Settings.SA1)
+	{
+		S9xSA1PackStatus();
+		FreezeStruct(&s, "SA1", &SA1, SnapSA1, COUNT(SnapSA1));
+		FreezeStruct(&s, "SAR", &SA1Registers, SnapSA1Registers, COUNT(SnapSA1Registers));
+	}
+
+	if (Settings.DSP == 1)
+		FreezeStruct(&s, "DP1", &DSP1, SnapDSP1, COUNT(SnapDSP1));
+
+	if (Settings.DSP == 2)
+		FreezeStruct(&s, "DP2", &DSP2, SnapDSP2, COUNT(SnapDSP2));
+
+	if (Settings.DSP == 4)
+		FreezeStruct(&s, "DP4", &DSP4, SnapDSP4, COUNT(SnapDSP4));
+
+	if (Settings.C4)
+		FreezeBlock(&s, "CX4", Memory.C4RAM, 8192);
+
+	if (Settings.SETA == ST_010)
+		FreezeStruct(&s, "ST0", &ST010, SnapST010, COUNT(SnapST010));
+
+	if (Settings.OBC1)
+	{
+		FreezeStruct(&s, "OBC", &OBC1, SnapOBC1, COUNT(SnapOBC1));
+		FreezeBlock(&s, "OBM", Memory.OBC1RAM, 8192);
+	}
+
+	if (Settings.MSU1)
+	{
+		S9xMSU1PreSaveState();
+		FreezeStruct(&s, "MS1", &MSU1, SnapMSU1, COUNT(SnapMSU1));
+	}
+
+	if (Settings.SPC7110)
+	{
+		S9xSPC7110PreSaveState();
+		FreezeStruct(&s, "S71", &s7snap, SnapSPC7110Snap, COUNT(SnapSPC7110Snap));
+	}
+
+	if (Settings.SRTC)
+	{
+		S9xSRTCPreSaveState();
+		FreezeStruct(&s, "SRT", &srtcsnap, SnapSRTCSnap, COUNT(SnapSRTCSnap));
+	}
+
+	if (Settings.SRTC || Settings.SPC7110RTC)
+		FreezeBlock(&s, "CLK", RTCData.reg, 20);
+
+	if (Settings.BS)
+		FreezeStruct(&s, "BSX", &BSX, SnapBSX, COUNT(SnapBSX));
+
+	return (!s.full);
 }
 
-uint8_t S9xUnfreezeGame (void)
+/* Finds the next block if it has this name, and moves on past it. */
+static int UnfreezeFind (snap_t *s, const char *name, snap_block_t *block)
 {
-	STREAM stream = NULL;
+	char	header[BLOCK_HEADER + 1];
+	int	len;
 
-	S9xRenderDrain();
+	block->data = NULL;
+	block->len  = 0;
 
-	if (S9xOpenSnapshotFile(&stream, 0))
-	{
-		int result = S9xUnfreezeFromStream(stream);
-		CLOSE_STREAM(stream);
-
-		if (result == SUCCESS)
-			return (TRUE);
-	}
-
-	return (FALSE);
-}
-
-static bool CheckBlockName(STREAM stream, const char *name, int *len)
-{
-	char	buffer[16];
-	uint64_t rewind = FIND_STREAM(stream);
-	uint64_t l      = READ_STREAM(buffer, (uint64_t)11, stream);
-
-	buffer[l]       = 0;
-
-	*len            = 0;
-
-   (void)rewind;
-
-	REVERT_STREAM(stream, FIND_STREAM(stream) - l, 0);
-
-	if (buffer[4] == '-')
-	{
-		*len = (((unsigned char)buffer[6]) << 24)
-			| (((unsigned char)buffer[7]) << 16)
-			| (((unsigned char)buffer[8]) << 8)
-			| (((unsigned char)buffer[9]) << 0);
-	}
-	else
-		*len = atoi(buffer + 4);
-
-	if (l != 11 || strncmp(buffer, name, 3) != 0 || buffer[3] != ':')
-		return false;
-
-	if (*len <= 0)
-		return false;
-
-	return true;
-}
-
-static void SkipBlockWithName(STREAM stream, const char *name)
-{
-	int len;
-	bool matchesName = CheckBlockName(stream, name, &len);
-	if (matchesName)
-	{
-		uint64_t rewind  = FIND_STREAM(stream);
-		rewind          += len + 11;
-		REVERT_STREAM(stream, rewind, 0);
-	}
-}
-
-static int UnfreezeBlock (STREAM stream, const char *name, uint8_t *block, int size)
-{
-	char	buffer[20];
-   uint64_t len    = 0;
-   uint64_t rem    = 0;
-	uint64_t	rewind = FIND_STREAM(stream);
-	uint64_t   l    = READ_STREAM(buffer, 11, stream);
-
-	buffer[l]       = 0;
-
-	if (l != 11 || strncmp(buffer, name, 3) != 0 || buffer[3] != ':')
-   {
-err:
-      /*fprintf(stdout, "absent: %s(%d); next: '%.11s'\n", name, size, buffer);*/
-      REVERT_STREAM(stream, FIND_STREAM(stream) - l, 0);
-      return (WRONG_FORMAT);
-   }
-
-	if (buffer[4] == '-')
-	{
-		len = (((unsigned char) buffer[6]) << 24)
-			| (((unsigned char) buffer[7]) << 16)
-			| (((unsigned char) buffer[8]) << 8)
-			| (((unsigned char) buffer[9]) << 0);
-	}
-	else
-		len = (uint64_t)atoi(buffer + 4);
-
-	if (len <= 0)
-		goto err;
-
-	if (len > size)
-	{
-		rem = len - size;
-		len = size;
-	}
-
-	if (!Settings.FastSavestates)
-		memset(block, 0, size);
-
-	if (READ_STREAM(block, len, stream) != len)
-	{
-		REVERT_STREAM(stream, rewind, 0);
+	if (s->size - s->pos < BLOCK_HEADER)
 		return (WRONG_FORMAT);
-	}
 
-	if (rem)
-	{
-		char *junk = (char*)malloc((size_t)rem);
-		len = READ_STREAM(junk, rem, stream);
-		free(junk);
-		if (len != rem)
-		{
-			REVERT_STREAM(stream, rewind, 0);
-			return (WRONG_FORMAT);
-		}
-	}
+	memcpy(header, s->data + s->pos, BLOCK_HEADER);
+	header[BLOCK_HEADER] = 0;
 
+	if (strncmp(header, name, 3) != 0 || header[3] != ':')
+		return (WRONG_FORMAT);
+
+	if (header[4] == '-')
+		len = (int) ((uint32_t) (uint8_t) header[6] << 24 |
+			(uint32_t) (uint8_t) header[7] << 16 |
+			(uint32_t) (uint8_t) header[8] << 8 |
+			(uint32_t) (uint8_t) header[9]);
+	else
+		len = atoi(header + 4);
+
+	if (len <= 0 || s->size - s->pos - BLOCK_HEADER < (size_t) len)
+		return (WRONG_FORMAT);
+
+	block->data = s->data + s->pos + BLOCK_HEADER;
+	block->len  = len;
+	s->pos     += (size_t) len + BLOCK_HEADER;
 	return (SUCCESS);
 }
 
-static int UnfreezeBlockCopy (STREAM stream, const char *name, uint8_t **block, int size)
+/* A block of another size is cut off, or leaves the rest zero. */
+static void UnfreezeBlock (uint8_t *dst, int size, const snap_block_t *block)
 {
-	int	result;
+	int	len = block->len < size ? block->len : size;
 
-	/* check block name first to avoid memory allocation */
-	int blockLength;
-	if (!CheckBlockName(stream, name, &blockLength))
-	{
-		return 0;
-	}
+	if (!block->data)
+		return;
 
-	*block = (uint8_t*)malloc(size);
-
-	result = UnfreezeBlock(stream, name, *block, size);
-	if (result != SUCCESS)
-	{
-		free(*block);
-		*block = NULL;
-		return (result);
-	}
-
-	return SUCCESS;
+	memcpy(dst, block->data, len);
+	if (len < size)
+		memset(dst + len, 0, size - len);
 }
 
-static int UnfreezeStructCopy (STREAM stream, const char *name, uint8_t **block, FreezeData *fields, int num_fields, int version)
+static void UnfreezeStruct (void *sbase, FreezeData *fields, int num_fields, const snap_block_t *block, int version)
 {
-	int i;
-	int len = 0;
-
-	for ( i = 0; i < num_fields; i++)
-	{
-		if (version >= fields[i].debuted_in && version < fields[i].deleted_in)
-			len += FreezeSize(fields[i].size, fields[i].type);
-	}
-
-	return (UnfreezeBlockCopy(stream, name, block, len));
-}
-
-static void UnfreezeStructFromCopy (void *sbase, FreezeData *fields, int num_fields, uint8_t *block, int version)
-{
-	uint8_t	*ptr = block;
+	const uint8_t	*ptr = block->data;
+	const uint8_t	*end = ptr + block->len;
 	uint16_t	word;
 	uint32_t	dword;
 	int64_t	qaword;
 	uint8_t	*addr, *relativeTo;
 	void	*base;
 	int	relativeAddr;
-	int	i, j;
+	int	i, j, size;
+
+	if (!ptr)
+		return;
 
 	for (i = 0; i < num_fields; i++)
 	{
@@ -1601,6 +1502,16 @@ static void UnfreezeStructFromCopy (void *sbase, FreezeData *fields, int num_fie
 
 		if (fields[i].type == uint8_INDIR_ARRAY_V || fields[i].type == uint16_INDIR_ARRAY_V || fields[i].type == uint32_INDIR_ARRAY_V)
 			addr = (uint8_t *) (*((intptr_t *) addr));
+
+		/* A block that stops short leaves the rest zero. */
+		size = FreezeSize(fields[i].size, fields[i].type);
+		if (end - ptr < size)
+		{
+			ptr = end;
+			if (fields[i].offset >= 0)
+				memset(addr, 0, size);
+		}
+		else
 
 		switch (fields[i].type)
 		{
@@ -1722,372 +1633,178 @@ static void UnfreezeStructFromCopy (void *sbase, FreezeData *fields, int num_fie
 	}
 }
 
-int S9xUnfreezeFromStream (STREAM stream)
+/* The blocks of a state, in their order in it. */
+enum
 {
-	const uint8_t fast = Settings.FastSavestates;
+	B_NAM, B_CPU, B_REG, B_PPU, B_DMA, B_VRA, B_RAM, B_SRA, B_FIL, B_SND,
+	B_CTL, B_TIM, B_SFX, B_SA1, B_SAR, B_DP1, B_DP2, B_DP4, B_CX4, B_ST0,
+	B_OBC, B_OBM, B_MS1, B_S71, B_SRT, B_CLK, B_BSX,
+	B_COUNT
+};
 
-	struct SDMASnapshot	dma_snap;
-	struct SControlSnapshot	ctl_snap;
-	int		version;
-	char		buffer[PATH_MAX + 1];
-	uint8_t		hdma_byte;
-	int		result            = SUCCESS;
-	uint8_t *local_cpu           = NULL;
-	uint8_t *local_registers     = NULL;
-	uint8_t *local_ppu           = NULL;
-	uint8_t *local_dma           = NULL;
-	uint8_t *local_vram          = NULL;
-	uint8_t *local_ram           = NULL;
-	uint8_t *local_sram          = NULL;
-	uint8_t *local_fillram       = NULL;
-	uint8_t *local_apu_sound     = NULL;
-	uint8_t *local_control_data  = NULL;
-	uint8_t *local_timing_data   = NULL;
-	uint8_t *local_superfx       = NULL;
-	uint8_t *local_sa1           = NULL;
-	uint8_t *local_sa1_registers = NULL;
-	uint8_t *local_dsp1          = NULL;
-	uint8_t *local_dsp2          = NULL;
-	uint8_t *local_dsp4          = NULL;
-	uint8_t *local_cx4_data      = NULL;
-	uint8_t *local_st010         = NULL;
-	uint8_t *local_obc1          = NULL;
-	uint8_t *local_obc1_data     = NULL;
-	uint8_t *local_msu1          = NULL;
-	uint8_t *local_spc7110       = NULL;
-	uint8_t *local_srtc          = NULL;
-	uint8_t *local_rtc_data      = NULL;
-	uint8_t *local_bsx_data      = NULL;
-	size_t snapshot_magic_len  = strlen(SNAPSHOT_MAGIC);
-	uint64_t len               = (uint64_t)snapshot_magic_len + 1 + 4 + 1;
+/* Finds every block of a state, and whether those this cartridge needs are
+ * there.  The machine is not touched: a state that is cut short or damaged
+ * is refused with the game still as it was. */
+static int UnfreezeScan (snap_t *s, snap_block_t *b, int *version)
+{
+	static const char	names[B_COUNT][4] =
+	{
+		"NAM", "CPU", "REG", "PPU", "DMA", "VRA", "RAM", "SRA", "FIL", "SND",
+		"CTL", "TIM", "SFX", "SA1", "SAR", "DP1", "DP2", "DP4", "CX4", "ST0",
+		"OBC", "OBM", "MS1", "S71", "SRT", "CLK", "BSX"
+	};
+	const size_t	magic_len = sizeof(SNAPSHOT_MAGIC) - 1;
+	const size_t	len       = magic_len + 1 + 4 + 1;
+	uint8_t	need[B_COUNT];
+	char	digits[5];
+	int	i;
 
-	if (READ_STREAM(buffer, len, stream) != len)
+	if (s->size < len || memcmp(s->data, SNAPSHOT_MAGIC, magic_len) != 0)
 		return (WRONG_FORMAT);
 
-	if (strncmp(buffer, SNAPSHOT_MAGIC, snapshot_magic_len) != 0)
-		return (WRONG_FORMAT);
-
-	version = atoi(&buffer[strlen(SNAPSHOT_MAGIC) + 1]);
-	if (version > SNAPSHOT_VERSION)
+	memcpy(digits, s->data + magic_len + 1, 4);
+	digits[4] = 0;
+	*version  = atoi(digits);
+	if (*version > SNAPSHOT_VERSION)
 		return (WRONG_VERSION);
+	s->pos = len;
 
-	result = UnfreezeBlock(stream, "NAM", (uint8_t *) buffer, PATH_MAX);
-	if (result != SUCCESS)
-		return (result);
+	for (i = 0; i < B_COUNT; i++)
+		need[i] = (i <= B_TIM);
+	need[B_SFX] = Settings.SuperFX;
+	need[B_SA1] = Settings.SA1;
+	need[B_SAR] = Settings.SA1;
+	need[B_DP1] = (Settings.DSP == 1);
+	need[B_DP2] = (Settings.DSP == 2);
+	need[B_DP4] = (Settings.DSP == 4);
+	need[B_CX4] = Settings.C4;
+	need[B_ST0] = (Settings.SETA == ST_010);
+	need[B_OBC] = Settings.OBC1;
+	need[B_OBM] = Settings.OBC1;
+	need[B_MS1] = Settings.MSU1;
+	need[B_S71] = Settings.SPC7110;
+	need[B_SRT] = Settings.SRTC;
+	need[B_CLK] = (Settings.SRTC || Settings.SPC7110RTC);
+	need[B_BSX] = Settings.BS;
 
+	for (i = 0; i < B_COUNT; i++)
+		if (UnfreezeFind(s, names[i], &b[i]) != SUCCESS && need[i])
+			return (WRONG_FORMAT);
 
-	do
+	return (SUCCESS);
+}
+
+#define UNFREEZE(id, base, fields)	UnfreezeStruct(base, fields, COUNT(fields), &b[id], version)
+
+uint8_t S9xUnfreezeGame (void)
+{
+	struct SControlSnapshot	ctl_snap;
+	snap_block_t	b[B_COUNT];
+	snap_t	s;
+	uint32_t	old_flags, sa1_old_flags;
+	uint8_t	hdma_byte;
+	int	version;
+
+	S9xRenderDrain();
+
+	s.data = s9x_stream_buffer;
+	s.size = (size_t) s9x_stream_buffer_size;
+	s.pos  = 0;
+	s.full = FALSE;
+
+	if (UnfreezeScan(&s, b, &version) != SUCCESS)
+		return (FALSE);
+
+	old_flags     = CPU.Flags;
+	sa1_old_flags = SA1.Flags;
+
+	if (Settings.FastSavestates)
+		S9xResetPPUFast();
+	else
+		S9xReset();
+
+	UNFREEZE(B_CPU, &CPU, SnapCPU);
+	UNFREEZE(B_REG, &Registers, SnapRegisters);
+	UNFREEZE(B_PPU, &PPU, SnapPPU);
+
+	UnfreezeBlock(Memory.VRAM, 0x10000, &b[B_VRA]);
+	UnfreezeBlock(Memory.RAM, 0x20000, &b[B_RAM]);
+	UnfreezeBlock(Memory.SRAM, 0x80000, &b[B_SRA]);
+	UnfreezeBlock(Memory.FillRAM, 0x8000, &b[B_FIL]);
+
+	S9xAPULoadState(b[B_SND].data);
+
+	UNFREEZE(B_CTL, &ctl_snap, SnapControls);
+	UNFREEZE(B_TIM, &Timings, SnapTimings);
+
+	if (b[B_SFX].data)
+		GSU.avRegAddr = (uint8_t *) &GSU.avReg;
+	UNFREEZE(B_SFX, &GSU, SnapFX);
+	UNFREEZE(B_SA1, &SA1, SnapSA1);
+	UNFREEZE(B_SAR, &SA1Registers, SnapSA1Registers);
+	UNFREEZE(B_DP1, &DSP1, SnapDSP1);
+	UNFREEZE(B_DP2, &DSP2, SnapDSP2);
+	UNFREEZE(B_DP4, &DSP4, SnapDSP4);
+	if (Settings.C4)
+		UnfreezeBlock(Memory.C4RAM, 8192, &b[B_CX4]);
+	UNFREEZE(B_ST0, &ST010, SnapST010);
+	UNFREEZE(B_OBC, &OBC1, SnapOBC1);
+	if (Settings.OBC1)
+		UnfreezeBlock(Memory.OBC1RAM, 8192, &b[B_OBM]);
+
+	UNFREEZE(B_MS1, &MSU1, SnapMSU1);
+	if (Settings.MSU1)
+		S9xMSU1PostLoadState();
+
+	UNFREEZE(B_S71, &s7snap, SnapSPC7110Snap);
+	UNFREEZE(B_SRT, &srtcsnap, SnapSRTCSnap);
+	UnfreezeBlock(RTCData.reg, 20, &b[B_CLK]);
+	UNFREEZE(B_BSX, &BSX, SnapBSX);
+
+	CPU.Flags |= old_flags & (DEBUG_MODE_FLAG | TRACE_FLAG | SINGLE_STEP_FLAG);
+	ICPU.ShiftedPB = Registers.PB << 16;
+	ICPU.ShiftedDB = Registers.DB << 16;
+	S9xUpdateMemorySpeeds();
+	S9xIdleLoopReset();
+	S9xSetPCBase(Registers.PBPC);
+	S9xUnpackStatus();
+	S9xFixCycles();
+
+	/* After S9xReset, which clears it */
+	UNFREEZE(B_DMA, DMA, SnapDMA);
+
+	CPU.InDMA = CPU.InHDMA = FALSE;
+	CPU.InDMAorHDMA = CPU.InWRAMDMAorHDMA = FALSE;
+	CPU.HDMARanInDMA = 0;
+
+	S9xFixColourBrightness();
+	IPPU.RenderThisFrame = TRUE;
+	IPPU.OBJChanged = TRUE;
+
+	hdma_byte = Memory.FillRAM[0x420c];
+	S9xSetCPU(hdma_byte, 0x420c);
+
+	S9xControlPostLoadState(&ctl_snap);
+
+	if (b[B_SA1].data && b[B_SAR].data)
 	{
-		result = UnfreezeStructCopy(stream, "CPU", &local_cpu, SnapCPU, COUNT(SnapCPU), version);
-		if (result != SUCCESS)
-			break;
-
-		result = UnfreezeStructCopy(stream, "REG", &local_registers, SnapRegisters, COUNT(SnapRegisters), version);
-		if (result != SUCCESS)
-			break;
-
-		result = UnfreezeStructCopy(stream, "PPU", &local_ppu, SnapPPU, COUNT(SnapPPU), version);
-		if (result != SUCCESS)
-			break;
-
-		result = UnfreezeStructCopy(stream, "DMA", &local_dma, SnapDMA, COUNT(SnapDMA), version);
-		if (result != SUCCESS)
-			break;
-
-		if (fast)
-			result = UnfreezeBlock(stream, "VRA", Memory.VRAM, 0x10000);
-		else
-			result = UnfreezeBlockCopy(stream, "VRA", &local_vram, 0x10000);
-		if (result != SUCCESS)
-			break;
-
-		if (fast)
-			result = UnfreezeBlock(stream, "RAM", Memory.RAM, 0x20000);
-		else
-			result = UnfreezeBlockCopy(stream, "RAM", &local_ram, 0x20000);
-		if (result != SUCCESS)
-			break;
-
-		if (fast)
-			result = UnfreezeBlock(stream, "SRA", Memory.SRAM, 0x80000);
-		else
-		result = UnfreezeBlockCopy (stream, "SRA", &local_sram, 0x80000);
-		if (result != SUCCESS)
-			break;
-
-		if (fast)
-			result = UnfreezeBlock(stream, "FIL", Memory.FillRAM, 0x8000);
-		else
-			result = UnfreezeBlockCopy(stream, "FIL", &local_fillram, 0x8000);
-		if (result != SUCCESS)
-			break;
-
-		result = UnfreezeBlockCopy (stream, "SND", &local_apu_sound, SPC_SAVE_STATE_BLOCK_SIZE);
-		if (result != SUCCESS)
-			break;
-
-		result = UnfreezeStructCopy(stream, "CTL", &local_control_data, SnapControls, COUNT(SnapControls), version);
-		if (result != SUCCESS)
-			break;
-
-		result = UnfreezeStructCopy(stream, "TIM", &local_timing_data, SnapTimings, COUNT(SnapTimings), version);
-		if (result != SUCCESS)
-			break;
-
-		result = UnfreezeStructCopy(stream, "SFX", &local_superfx, SnapFX, COUNT(SnapFX), version);
-		if (result != SUCCESS && Settings.SuperFX)
-			break;
-
-		result = UnfreezeStructCopy(stream, "SA1", &local_sa1, SnapSA1, COUNT(SnapSA1), version);
-		if (result != SUCCESS && Settings.SA1)
-			break;
-
-		result = UnfreezeStructCopy(stream, "SAR", &local_sa1_registers, SnapSA1Registers, COUNT(SnapSA1Registers), version);
-		if (result != SUCCESS && Settings.SA1)
-			break;
-
-		result = UnfreezeStructCopy(stream, "DP1", &local_dsp1, SnapDSP1, COUNT(SnapDSP1), version);
-		if (result != SUCCESS && Settings.DSP == 1)
-			break;
-
-		result = UnfreezeStructCopy(stream, "DP2", &local_dsp2, SnapDSP2, COUNT(SnapDSP2), version);
-		if (result != SUCCESS && Settings.DSP == 2)
-			break;
-
-		result = UnfreezeStructCopy(stream, "DP4", &local_dsp4, SnapDSP4, COUNT(SnapDSP4), version);
-		if (result != SUCCESS && Settings.DSP == 4)
-			break;
-
-		if (Settings.C4)
-		{
-			if (fast)
-				result = UnfreezeBlock(stream, "CX4", Memory.C4RAM, 8192);
-			else
-				result = UnfreezeBlockCopy(stream, "CX4", &local_cx4_data, 8192);
-			if (result != SUCCESS)
-			break;
-		}
-		else
-		{
-			SkipBlockWithName(stream, "CX4");
-		}
-
-		result = UnfreezeStructCopy(stream, "ST0", &local_st010, SnapST010, COUNT(SnapST010), version);
-		if (result != SUCCESS && Settings.SETA == ST_010)
-			break;
-
-		result = UnfreezeStructCopy(stream, "OBC", &local_obc1, SnapOBC1, COUNT(SnapOBC1), version);
-		if (result != SUCCESS && Settings.OBC1)
-			break;
-
-		if (Settings.OBC1)
-		{
-			if (fast)
-				result = UnfreezeBlock(stream, "OBM", Memory.OBC1RAM, 8192);
-			else
-				result = UnfreezeBlockCopy(stream, "OBM", &local_obc1_data, 8192);
-			if (result != SUCCESS)
-			break;
-		}
-		else
-		{
-			SkipBlockWithName(stream, "OBM");
-		}
-
-		result = UnfreezeStructCopy(stream, "MS1", &local_msu1, SnapMSU1, COUNT(SnapMSU1), version);
-		if (result != SUCCESS && Settings.MSU1)
-			break;
-
-		result = UnfreezeStructCopy(stream, "S71", &local_spc7110, SnapSPC7110Snap, COUNT(SnapSPC7110Snap), version);
-		if (result != SUCCESS && Settings.SPC7110)
-			break;
-
-		result = UnfreezeStructCopy(stream, "SRT", &local_srtc, SnapSRTCSnap, COUNT(SnapSRTCSnap), version);
-		if (result != SUCCESS && Settings.SRTC)
-			break;
-
-		result = UnfreezeBlockCopy (stream, "CLK", &local_rtc_data, 20);
-		if (result != SUCCESS && (Settings.SRTC || Settings.SPC7110RTC))
-			break;
-
-		result = UnfreezeStructCopy(stream, "BSX", &local_bsx_data, SnapBSX, COUNT(SnapBSX), version);
-		if (result != SUCCESS && Settings.BS)
-			break;
-
-		result = SUCCESS;
-	} while (0);
-
-	if (result == SUCCESS)
-	{
-		uint32_t old_flags     = CPU.Flags;
-		uint32_t sa1_old_flags = SA1.Flags;
-
-		if (fast)
-		{
-			S9xResetPPUFast();
-		}
-		else
-		{
-			/* Don't call this if you bypassed the "local_" buffers and modified the "Memory." buffers directly. */
-			S9xReset();
-		}
-
-		UnfreezeStructFromCopy(&CPU, SnapCPU, COUNT(SnapCPU), local_cpu, version);
-
-		UnfreezeStructFromCopy(&Registers, SnapRegisters, COUNT(SnapRegisters), local_registers, version);
-
-		UnfreezeStructFromCopy(&PPU, SnapPPU, COUNT(SnapPPU), local_ppu, version);
-
-		UnfreezeStructFromCopy(&dma_snap, SnapDMA, COUNT(SnapDMA), local_dma, version);
-
-		if (local_vram)
-			memcpy(Memory.VRAM, local_vram, 0x10000);
-
-		if (local_ram)
-			memcpy(Memory.RAM, local_ram, 0x20000);
-
-		if (local_sram)
-			memcpy(Memory.SRAM, local_sram, 0x80000);
-
-		if (local_fillram)
-			memcpy(Memory.FillRAM, local_fillram, 0x8000);
-
-		S9xAPULoadState(local_apu_sound);
-
-		UnfreezeStructFromCopy(&ctl_snap, SnapControls, COUNT(SnapControls), local_control_data, version);
-
-		UnfreezeStructFromCopy(&Timings, SnapTimings, COUNT(SnapTimings), local_timing_data, version);
-
-		if (local_superfx)
-		{
-			GSU.avRegAddr = (uint8_t *) &GSU.avReg;
-			UnfreezeStructFromCopy(&GSU, SnapFX, COUNT(SnapFX), local_superfx, version);
-		}
-
-		if (local_sa1)
-			UnfreezeStructFromCopy(&SA1, SnapSA1, COUNT(SnapSA1), local_sa1, version);
-
-		if (local_sa1_registers)
-			UnfreezeStructFromCopy(&SA1Registers, SnapSA1Registers, COUNT(SnapSA1Registers), local_sa1_registers, version);
-
-		if (local_dsp1)
-			UnfreezeStructFromCopy(&DSP1, SnapDSP1, COUNT(SnapDSP1), local_dsp1, version);
-
-		if (local_dsp2)
-			UnfreezeStructFromCopy(&DSP2, SnapDSP2, COUNT(SnapDSP2), local_dsp2, version);
-
-		if (local_dsp4)
-			UnfreezeStructFromCopy(&DSP4, SnapDSP4, COUNT(SnapDSP4), local_dsp4, version);
-
-		if (local_cx4_data)
-			memcpy(Memory.C4RAM, local_cx4_data, 8192);
-
-		if (local_st010)
-			UnfreezeStructFromCopy(&ST010, SnapST010, COUNT(SnapST010), local_st010, version);
-
-		if (local_obc1)
-			UnfreezeStructFromCopy(&OBC1, SnapOBC1, COUNT(SnapOBC1), local_obc1, version);
-
-		if (local_obc1_data)
-			memcpy(Memory.OBC1RAM, local_obc1_data, 8192);
-
-		if (local_msu1)
-		{
-			UnfreezeStructFromCopy(&MSU1, SnapMSU1, COUNT(SnapMSU1), local_msu1, version);
-			if (Settings.MSU1)
-				S9xMSU1PostLoadState();
-		}
-
-		if (local_spc7110)
-			UnfreezeStructFromCopy(&s7snap, SnapSPC7110Snap, COUNT(SnapSPC7110Snap), local_spc7110, version);
-
-		if (local_srtc)
-			UnfreezeStructFromCopy(&srtcsnap, SnapSRTCSnap, COUNT(SnapSRTCSnap), local_srtc, version);
-
-		if (local_rtc_data)
-			memcpy(RTCData.reg, local_rtc_data, 20);
-
-		if (local_bsx_data)
-			UnfreezeStructFromCopy(&BSX, SnapBSX, COUNT(SnapBSX), local_bsx_data, version);
-
-		CPU.Flags |= old_flags & (DEBUG_MODE_FLAG | TRACE_FLAG | SINGLE_STEP_FLAG);
-		ICPU.ShiftedPB = Registers.PB << 16;
-		ICPU.ShiftedDB = Registers.DB << 16;
-		S9xUpdateMemorySpeeds();
-		S9xIdleLoopReset();
-		S9xSetPCBase(Registers.PBPC);
-		S9xUnpackStatus();
-		S9xFixCycles();
-
-		DMA[0] = dma_snap.dma[0];
-		DMA[1] = dma_snap.dma[1];
-		DMA[2] = dma_snap.dma[2];
-		DMA[3] = dma_snap.dma[3];
-		DMA[4] = dma_snap.dma[4];
-		DMA[5] = dma_snap.dma[5];
-		DMA[6] = dma_snap.dma[6];
-		DMA[7] = dma_snap.dma[7];
-
-		CPU.InDMA = CPU.InHDMA = FALSE;
-		CPU.InDMAorHDMA = CPU.InWRAMDMAorHDMA = FALSE;
-		CPU.HDMARanInDMA = 0;
-
-		S9xFixColourBrightness();
-		IPPU.RenderThisFrame = TRUE;
-		IPPU.OBJChanged = TRUE;
-
-		hdma_byte = Memory.FillRAM[0x420c];
-		S9xSetCPU(hdma_byte, 0x420c);
-
-		S9xControlPostLoadState(&ctl_snap);
-
-		if (local_sa1 && local_sa1_registers)
-		{
-			SA1.Flags |= sa1_old_flags & TRACE_FLAG;
-			S9xSA1PostLoadState();
-		}
-
-		if (Settings.SDD1)
-			S9xSDD1PostLoadState();
-
-		if (local_spc7110)
-			S9xSPC7110PostLoadState();
-
-		if (local_srtc)
-			S9xSRTCPostLoadState();
-
-		if (local_bsx_data)
-			S9xBSXPostLoadState();
+		SA1.Flags |= sa1_old_flags & TRACE_FLAG;
+		S9xSA1PostLoadState();
 	}
 
-	if (local_cpu)			free(local_cpu);
-	if (local_registers)		free(local_registers);
-	if (local_ppu)			free(local_ppu);
-	if (local_dma)			free(local_dma);
-	if (local_vram)			free(local_vram);
-	if (local_ram)			free(local_ram);
-	if (local_sram)			free(local_sram);
-	if (local_fillram)		free(local_fillram);
-	if (local_apu_sound)		free(local_apu_sound);
-	if (local_control_data)		free(local_control_data);
-	if (local_timing_data)		free(local_timing_data);
-	if (local_superfx)		free(local_superfx);
-	if (local_sa1)			free(local_sa1);
-	if (local_sa1_registers)	free(local_sa1_registers);
-	if (local_dsp1)			free(local_dsp1);
-	if (local_dsp2)			free(local_dsp2);
-	if (local_dsp4)			free(local_dsp4);
-	if (local_cx4_data)		free(local_cx4_data);
-	if (local_st010)		free(local_st010);
-	if (local_obc1)			free(local_obc1);
-	if (local_msu1)			free(local_msu1);
-	if (local_obc1_data)		free(local_obc1_data);
-	if (local_spc7110)		free(local_spc7110);
-	if (local_srtc)			free(local_srtc);
-	if (local_rtc_data)		free(local_rtc_data);
-	if (local_bsx_data)		free(local_bsx_data);
+	if (Settings.SDD1)
+		S9xSDD1PostLoadState();
 
-	return (result);
+	if (b[B_S71].data)
+		S9xSPC7110PostLoadState();
+
+	if (b[B_SRT].data)
+		S9xSRTCPostLoadState();
+
+	if (b[B_BSX].data)
+		S9xBSXPostLoadState();
+
+	return (TRUE);
 }
 
 static int32_t BlockSize (const char *name, int data_size)

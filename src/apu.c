@@ -3738,12 +3738,13 @@ void S9xAPUSaveState (uint8_t *block)
 }
 
 #if defined(ANDROID) || defined(__QNX__)
-void __attribute__((optimize(0))) S9xAPULoadState (uint8_t *block)
+void __attribute__((optimize(0))) S9xAPULoadState (const uint8_t *block)
 #else
-void S9xAPULoadState (uint8_t *block)
+void S9xAPULoadState (const uint8_t *block)
 #endif
 {
-	uint8_t *ptr = block;
+	/* The copy functions are shared with saving, and only read here. */
+	uint8_t *ptr = (uint8_t *) block;
 
 	S9xResetAPU();
 

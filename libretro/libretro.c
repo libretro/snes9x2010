@@ -1899,14 +1899,11 @@ void retro_run(void)
 	audio_upload_samples();
 }
 
-/* Decide whether this (de)serialisation may take the fast in-place path.
+/* Decide whether loading this state may take the fast path.
  *
  * "Fast" here means the state is one the core itself produced moments ago and
- * is about to consume again, so S9xUnfreezeFromStream can read the big blocks
- * straight into VRAM/WRAM/SRAM/fillram instead of staging them through
- * local copies. The staging exists so a truncated or corrupt state cannot
- * half-apply, which matters for a file off disk and does not matter for
- * runahead, preemptive frames or netplay rollback.
+ * is about to consume again, so S9xUnfreezeGame only has to drop what it has
+ * cached instead of resetting the whole machine first.
  *
  * RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT is the supported way to ask. Every
  * context other than NORMAL is a frontend-internal state, and all three of
