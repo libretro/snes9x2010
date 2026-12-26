@@ -11718,31 +11718,41 @@ static void DrawBackdrop16_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_t R
      *   if (1 > DB[N]) { S[N] = ScreenColors[0]; DB[N] = 1; }
      * which is "fill pixel where Z buffer is still zero". DB is u8,
      * S is u16, both contiguous on the row, no palette gather, no
-     * color math. Process 8 pixels per __m128i: pcmpeqb on DB gives
-     * the write mask, masked-store the constant fill colour, masked-
-     * store 1 to the depth byte. */
+     * color math. pcmpeqb on DB gives the write mask, and
+     * taking it (-1) away from DB the 1 to store there. */
     {
         const __m128i vColor = _mm_set1_epi16((short) fill_color);
-        const __m128i vOne8  = _mm_set1_epi8(1);
         for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
         {
             x = Left;
-            for (; x + 8 <= Right; x += 8)
+            /* Sixteen at a time, and nothing to do where all are drawn */
+            for (; x + 16 <= Right; x += 16)
             {
-                __m128i db = _mm_loadl_epi64((const __m128i *)(GFX.DB + Offset + x));
+                uint16_t *s   = GFX.S + Offset + x;
+                __m128i db    = _mm_loadu_si128((const __m128i *)(GFX.DB + Offset + x));
                 __m128i mask8 = _mm_cmpeq_epi8(db, _mm_setzero_si128());
-                __m128i newdb = _mm_or_si128(_mm_and_si128(mask8, vOne8),
-                                             _mm_andnot_si128(mask8, db));
-                _mm_storel_epi64((__m128i *)(GFX.DB + Offset + x), newdb);
-                __m128i mask16 = _mm_unpacklo_epi8(mask8, mask8);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)(GFX.S + Offset + x));
-                __m128i sNew = _mm_or_si128(_mm_and_si128(mask16, vColor),
-                                            _mm_andnot_si128(mask16, sOld));
-                _mm_storeu_si128((__m128i *)(GFX.S + Offset + x), sNew);
+                int     todo  = _mm_movemask_epi8(mask8);
+
+                if (!todo)
+                    continue;
+                _mm_storeu_si128((__m128i *)(GFX.DB + Offset + x), _mm_sub_epi8(db, mask8));
+                if (todo != 0xffff)
+                {
+                    __m128i lo = _mm_unpacklo_epi8(mask8, mask8);
+                    __m128i hi = _mm_unpackhi_epi8(mask8, mask8);
+                    __m128i s0 = _mm_loadu_si128((const __m128i *) s);
+                    __m128i s1 = _mm_loadu_si128((const __m128i *) (s + 8));
+
+                    _mm_storeu_si128((__m128i *) s,       _mm_or_si128(_mm_and_si128(lo, vColor), _mm_andnot_si128(lo, s0)));
+                    _mm_storeu_si128((__m128i *) (s + 8), _mm_or_si128(_mm_and_si128(hi, vColor), _mm_andnot_si128(hi, s1)));
+                }
+                else
+                {
+                    _mm_storeu_si128((__m128i *) s,       vColor);
+                    _mm_storeu_si128((__m128i *) (s + 8), vColor);
+                }
             }
-            /* Scalar tail covers width-mod-8 leftover. Most cases (256-
-             * pixel main screen, 512-pixel HiRes) are a clean multiple
-             * of 8, but clip-window spans can leave 1-7 pixels. */
+            /* Clip windows can leave a few. */
             for (; x < Right; x++)
                 BACKDROP_PIXEL_N1x1(x, NOMATH, ADD)
         }
@@ -11796,34 +11806,51 @@ static void DrawBackdrop16Add_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_
      *       S[N] = COLOR_ADD(main_color, operand);
      *       DB[N] = 1;
      *   }
-     * SSE2 processes 8 pixels per pass: Z-mask, per-pixel select Sub
+     * SSE2 processes 16 pixels per pass: Z-mask, per-pixel select Sub
      * vs Fixed, per-channel saturating add via the helper (no LUT). */
     {
         const __m128i vMain  = _mm_set1_epi16((short) main_color);
         const __m128i vFixed = _mm_set1_epi16((short) fixed);
-        const __m128i vOne8  = _mm_set1_epi8(1);
+        const __m128i vFlat  = tile_color_add_sse2(vMain, vFixed);
+        const __m128i v20    = _mm_set1_epi8(0x20);
         for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
         {
             x = Left;
-            for (; x + 8 <= Right; x += 8)
+            for (; x + 16 <= Right; x += 16)
             {
-                __m128i db = _mm_loadl_epi64((const __m128i *)(GFX.DB + Offset + x));
-                __m128i z_mask8 = _mm_cmpeq_epi8(db, _mm_setzero_si128());
-                if (_mm_movemask_epi8(z_mask8) == 0) continue;
+                uint16_t *s   = GFX.S + Offset + x;
+                const uint16_t *sub = GFX.SubScreen + Offset + x;
+                __m128i db    = _mm_loadu_si128((const __m128i *)(GFX.DB + Offset + x));
+                __m128i mask8 = _mm_cmpeq_epi8(db, _mm_setzero_si128());
+                __m128i sd, bit, m, pix;
 
-                __m128i sd = _mm_loadl_epi64((const __m128i *)(GFX.SubZBuffer + Offset + x));
-                __m128i vSub = _mm_loadu_si128((const __m128i *)(GFX.SubScreen + Offset + x));
-                __m128i operand = tile_select_sub_or_fixed_sse2(sd, vSub, vFixed);
-                __m128i pix = tile_color_add_sse2(vMain, operand);
+                if (!_mm_movemask_epi8(mask8))
+                    continue;
+                _mm_storeu_si128((__m128i *)(GFX.DB + Offset + x), _mm_sub_epi8(db, mask8));
 
-                __m128i z_mask16 = _mm_unpacklo_epi8(z_mask8, z_mask8);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)(GFX.S + Offset + x));
-                __m128i sNew = _mm_or_si128(_mm_and_si128(z_mask16, pix),
-                                            _mm_andnot_si128(z_mask16, sOld));
-                _mm_storeu_si128((__m128i *)(GFX.S + Offset + x), sNew);
-                __m128i newdb = _mm_or_si128(_mm_and_si128(z_mask8, vOne8),
-                                             _mm_andnot_si128(z_mask8, db));
-                _mm_storel_epi64((__m128i *)(GFX.DB + Offset + x), newdb);
+                /* Nothing on the subscreen here: one colour */
+                sd  = _mm_loadu_si128((const __m128i *)(GFX.SubZBuffer + Offset + x));
+                bit = _mm_cmpeq_epi8(_mm_and_si128(sd, v20), v20);
+                if (!_mm_movemask_epi8(_mm_and_si128(bit, mask8)))
+                {
+                    m   = _mm_unpacklo_epi8(mask8, mask8);
+                    pix = _mm_loadu_si128((const __m128i *) s);
+                    _mm_storeu_si128((__m128i *) s, _mm_or_si128(_mm_and_si128(m, vFlat), _mm_andnot_si128(m, pix)));
+                    m   = _mm_unpackhi_epi8(mask8, mask8);
+                    pix = _mm_loadu_si128((const __m128i *) (s + 8));
+                    _mm_storeu_si128((__m128i *) (s + 8), _mm_or_si128(_mm_and_si128(m, vFlat), _mm_andnot_si128(m, pix)));
+                    continue;
+                }
+
+                pix = tile_color_add_sse2(vMain, tile_select_sub_or_fixed_sse2(sd, _mm_loadu_si128((const __m128i *) sub), vFixed));
+                m   = _mm_unpacklo_epi8(mask8, mask8);
+                _mm_storeu_si128((__m128i *) s, _mm_or_si128(_mm_and_si128(m, pix),
+                        _mm_andnot_si128(m, _mm_loadu_si128((const __m128i *) s))));
+                pix = tile_color_add_sse2(vMain, tile_select_sub_or_fixed_sse2(_mm_unpackhi_epi64(sd, sd),
+                        _mm_loadu_si128((const __m128i *) (sub + 8)), vFixed));
+                m   = _mm_unpackhi_epi8(mask8, mask8);
+                _mm_storeu_si128((__m128i *) (s + 8), _mm_or_si128(_mm_and_si128(m, pix),
+                        _mm_andnot_si128(m, _mm_loadu_si128((const __m128i *) (s + 8)))));
             }
             for (; x < Right; x++)
                 BACKDROP_PIXEL_N1x1(x, REGMATH, ADD)

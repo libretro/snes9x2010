@@ -1,7 +1,7 @@
 /* tile_tier_test.c - checks the SIMD renderers against what they replace.
  *
- * The hires backdrop, on SSE2 and on NEON, against a pixel at a
- * time; then a hires tile with nothing in one half of its pixels, which
+ * The hires backdrop and the 256 pixel one, on SSE2 and on NEON, against a
+ * pixel at a time; then a hires tile with nothing in one half of its pixels, which
  * must not hide the other; then a wide mosaic block at the end of a line; then the run-time selected tile renderers.
  *
  * On x86 the core carries tile renderers for SSSE3, SSE4.1, AVX2 and
@@ -168,6 +168,60 @@ static int test_backdrop(const uint16_t *palette)
    }
 
    printf("backdrop ok, %u spans\n", (unsigned) (T_ROUNDS / 4));
+   return 0;
+}
+
+/* The backdrop of a 256 pixel line, plain and added to the subscreen or the
+ * fixed colour. */
+static int test_backdrop_1x1(const uint16_t *palette)
+{
+   unsigned round;
+
+   GFX.RealScreenColors = palette;
+   for (round = 0; round < T_ROUNDS / 4; round++)
+   {
+      uint32_t left = (rnd() & 3) ? rnd() % 257 : 0, right = (rnd() & 3) ? rnd() % 257 : 256, i, l, x;
+      const int add = (int) (rnd() & 1);
+      uint32_t at   = T_PPL * 2;
+      uint16_t main_color;
+
+      /* Runs of what is drawn and what is not, as a picture has them */
+      for (i = 0; i < T_PPL; )
+      {
+         uint32_t n = 1 + rnd() % 40;
+         uint8_t  z = (uint8_t) ((rnd() & 1) ? 0 : 1 + rnd() % 255);
+
+         for (; n && i < T_PPL; n--, i++)
+            depth[0][T_PPL * 2 + i] = z;
+      }
+
+      GFX.ClipColors  = (uint8_t) (rnd() & 1);
+      GFX.FixedColour = (uint16_t) rnd();
+      regs.StartY     = 0;
+      regs.EndY       = rnd() % 4;
+
+      target(1);
+      main_color = GFX.ClipColors ? 0 : palette[0];
+      for (l = regs.StartY; l <= regs.EndY; l++, at += regs.PPL)
+         for (x = left; x < right; x++)
+            if (!GFX.DB[at + x])
+            {
+               uint16_t with    = (GFX.SubZBuffer[at + x] & 0x20) ? GFX.SubScreen[at + x] : GFX.FixedColour;
+               GFX.S[at + x]    = add ? COLOR_ADD(main_color, with) : main_color;
+               GFX.DB[at + x]   = 1;
+            }
+      target(2);
+      (add ? DrawBackdrop16Add_Normal1x1 : DrawBackdrop16_Normal1x1)(T_PPL * 2, left, right);
+
+      if (differ())
+      {
+         printf("backdrop 1x1 FAIL: round %u left %u right %u add %d clip %u\n", round,
+               (unsigned) left, (unsigned) right, add, (unsigned) GFX.ClipColors);
+         return 1;
+      }
+   }
+
+   printf("backdrop 1x1 ok, %u spans\n", (unsigned) (T_ROUNDS / 4));
    return 0;
 }
 
@@ -357,6 +411,8 @@ int main(void)
       palette[i] = (uint16_t) rnd();
 
    failed = test_backdrop(palette);
+   if (!failed)
+      failed = test_backdrop_1x1(palette);
    if (!failed)
       failed = test_blank_half();
    if (!failed)
