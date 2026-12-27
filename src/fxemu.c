@@ -4673,6 +4673,27 @@ void S9xSuperFXCelDelayTick (void)
 		GSU.vCelHeld = *cel;
 }
 
+/* Three bytes of a state.  Those from before they were in it have zeroes
+ * there, and go on with the hold as it is. */
+void S9xSuperFXCelDelaySave (uint8_t *to)
+{
+	if (fx_cel_delay <= 0)
+		return;
+	to[0] = GSU.vCelHeld;
+	to[1] = (uint8_t) (GSU.vCelHoldLines & 0xff);
+	to[2] = (uint8_t) (0x80 | (GSU.vCelHoldLines >> 8));
+}
+
+void S9xSuperFXCelDelayLoad (const uint8_t *from)
+{
+	if (fx_cel_delay <= 0 || !(from[2] & 0x80))
+		return;
+	GSU.vCelHeld      = from[0];
+	GSU.vCelHoldLines = from[1] | ((uint32_t) (from[2] & 0x7f) << 8);
+	if (GSU.vCelHoldLines > (uint32_t) fx_cel_delay)
+		GSU.vCelHoldLines = (uint32_t) fx_cel_delay;
+}
+
 static uint8_t fx_checkStartAddress (void)
 {
 	/* Execution bank rules ported from mainline snes9x (65ef81ca,

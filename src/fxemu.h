@@ -175,6 +175,8 @@ extern struct FxInfo_s	SuperFX;
 
 void S9xResetSuperFX (void);
 void S9xSuperFXCelDelayTick (void);
+void S9xSuperFXCelDelaySave (uint8_t *to);
+void S9xSuperFXCelDelayLoad (const uint8_t *from);
 extern int fx_cel_delay;
 void S9xSuperFXExec (void);
 

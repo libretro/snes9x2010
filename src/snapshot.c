@@ -1418,6 +1418,8 @@ uint8_t S9xFreezeGame (void)
 	/* Whether the next read of VRAM is the first since its address was set,
 	   in the place of a register that can only be read. */
 	Memory.FillRAM[0x2139] = IPPU.FirstVRAMRead;
+	if (Settings.SuperFX)
+		S9xSuperFXCelDelaySave(&Memory.FillRAM[0x213a]);
 	FreezeBlock(&s, "FIL", Memory.FillRAM, 0x8000);
 
 	ptr = FreezeOpen(&s, "SND", SPC_SAVE_STATE_BLOCK_SIZE);
@@ -1874,6 +1876,8 @@ uint8_t S9xUnfreezeGame (void)
 	IPPU.RenderThisFrame = TRUE;
 	IPPU.OBJChanged = TRUE;
 	IPPU.FirstVRAMRead = Memory.FillRAM[0x2139] & 1;
+	if (Settings.SuperFX)
+		S9xSuperFXCelDelayLoad(&Memory.FillRAM[0x213a]);
 
 	hdma_byte = Memory.FillRAM[0x420c];
 	S9xSetCPU(hdma_byte, 0x420c);

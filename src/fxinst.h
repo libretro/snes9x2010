@@ -388,12 +388,9 @@ struct FxRegs_s
 						   after a savestate load line fills are re-charged once;
 						   the mispricing is bounded and one-time. */
 	uint32_t	vCelHoldLines;			/* Winter Gold pose-cel hold (fx_cel_delay): lines left
-						   to keep $70:EBC0 zeroed from CPU view.  Like
-						   vHwFillMask, deliberately not serialized: the hold
-						   spans one frame of a race-start handshake and only
-						   that game sets a delay, so a savestate landing inside
-						   the window at worst re-times that publish by a frame.
-						   See S9xSuperFXCelDelayTick. */
+						   to keep $70:EBC0 zeroed from CPU view.  In a state
+						   it is with the read-only registers, see
+						   S9xSuperFXCelDelaySave and ...Tick. */
 	uint8_t		vCelHeld;			/* The cel value being held back (0 = none). */
 };
 
