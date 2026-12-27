@@ -80,7 +80,7 @@ static void plot (uint32_t x, uint32_t y)
 		if (c & (1u << b))
 			*p |= 0x80 >> (x & 7);
 	}
-	S9xFxHiresPlotAfter(t);
+	S9xFxHiresPlotAfter(y, t);
 }
 
 static void color (void)

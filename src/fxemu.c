@@ -4169,7 +4169,7 @@ static void fx_plot_hires (void)
 	}
 	S9xFxHiresPlotBefore(x, y, tile);
 	(*fx_PlotTable[GSU.vMode])();
-	S9xFxHiresPlotAfter(tile);
+	S9xFxHiresPlotAfter(y, tile);
 }
 
 static void fx_sbk_hires (void)

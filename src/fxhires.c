@@ -4,6 +4,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <retro_inline.h>
+
+
 #include "snes9x.h"
 #include "memmap.h"
 #include "ppu.h"
@@ -356,9 +359,31 @@ static uint32_t fh_new (uint32_t bytes)
 	return id;
 }
 
-static int fh_is (uint32_t id, const uint8_t *tile, uint32_t bytes)
+/* Eight pixels of one colour. */
+static INLINE uint64_t fh_eight (uint32_t c)
 {
-	return (!id || fh.key_bytes[id] == bytes) && !memcmp(fh.key[id], tile, bytes);
+	return (((uint64_t) 0x01010101 << 32) | 0x01010101) * c;
+}
+
+/* Two tiles of the console, 32 bytes or 64. */
+static INLINE int fh_same (const uint8_t *a, const uint8_t *b, uint32_t bytes)
+{
+	uint64_t	x[4], y[4];
+
+	memcpy(x, a, 32);
+	memcpy(y, b, 32);
+	if ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]))
+		return FALSE;
+	if (bytes == 32)
+		return TRUE;
+	memcpy(x, a + 32, 32);
+	memcpy(y, b + 32, 32);
+	return !((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]));
+}
+
+static INLINE int fh_is (uint32_t id, const uint8_t *tile, uint32_t bytes)
+{
+	return (!id || fh.key_bytes[id] == bytes) && fh_same(fh.key[id], tile, bytes);
 }
 
 /* The tile as it is on the console: every pixel a square. */
@@ -400,7 +425,7 @@ static uint32_t fh_own (uint32_t at, const uint8_t *tile, uint32_t bytes)
 	{
 		fh_drop(id);
 		id = 0;
-		if (memcmp(fh.key[0], tile, bytes))
+		if (!fh_same(fh.key[0], tile, bytes))
 		{
 			id = fh_new(bytes);
 			fh_from_native(id, tile, bytes);
@@ -734,10 +759,14 @@ static int fh_fill_line (uint32_t y, uint32_t bytes)
 
 		for (k = 0; k < width * sc; k += 8)
 		{
-			static const uint8_t	none[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+			uint64_t	eight;
 
-			if (!memcmp(fh.line[j] + k, none, 8))
-				memset(fh.line[j] + k, c * 0x11, 8);
+			memcpy(&eight, fh.line[j] + k, 8);
+			if (!eight)
+			{
+				eight = fh_eight(c * 0x11u);
+				memcpy(fh.line[j] + k, &eight, 8);
+			}
 			else
 				for (i = k; i < k + 8; i++)
 				{
@@ -755,15 +784,25 @@ static int fh_fill_line (uint32_t y, uint32_t bytes)
 		const size_t	size  = (size_t) ((width - col * 8 < 8) ? width - col * 8 : 8) * sc;
 		uint32_t	id;
 		uint8_t	*out;
+		uint64_t	one;
 
 		if (at + bytes > fh_ram_size())
 			continue;
 		id  = fh_own((uint32_t) (at >> 5), tile, bytes);
 		out = fh_pixels(id) + (y & 7) * sc * 8 * sc;
+		one = fh_eight(fh.line[0][x0]);
 		for (j = 0; j < sc; j++, out += 8 * sc)
 		{
-			memcpy(out, fh.line[j] + x0, size);
-			if (!fh.fine[id] && (fh.line[j][x0] != fh.line[0][x0] || memcmp(out, out + 1, size - 1)))
+			uint64_t	other = 0, eight;
+			size_t	a;
+
+			for (a = 0; a < size; a += 8)
+			{
+				memcpy(&eight, fh.line[j] + x0 + a, 8);
+				memcpy(out + a, &eight, 8);
+				other |= eight ^ one;
+			}
+			if (other)
 				fh.fine[id] = 1;
 		}
 	}
@@ -1685,6 +1724,9 @@ void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
 	uint32_t	id, j, last;
 	uint8_t	*out;
 	int	drawn = FALSE;
+	/* two colours in turns are only right as they are on the console if
+	   there is nothing finer in the tile */
+	const int	turns = bytes == 32 && (GSU.vPlotOptionReg & 0x02);
 
 	last       = fh.current;
 	fh.current = 0;
@@ -1699,7 +1741,7 @@ void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
 			return;
 	}
 
-	if (bytes == 32 && !(GSU.vPlotOptionReg & 0x02))
+	if (bytes == 32 && !turns)
 		c = (c & 0x0f) * 0x11;
 
 	if (fh.rest.left && x == fh.rest.x && y == fh.rest.y)
@@ -1708,7 +1750,7 @@ void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
 		fh.rest.x++;
 		drawn = TRUE;
 		/* The loop has done nothing since but this. */
-		if (last && fh.current_at == at >> 5 && fh.ram[at >> 5] == last && fh.refs[last] == 1 && fh.fine[last])
+		if (last && fh.current_at == at >> 5 && fh.ram[at >> 5] == last && fh.refs[last] == 1 && (fh.fine[last] || !turns))
 		{
 			fh.current = last;
 			return;
@@ -1738,19 +1780,37 @@ void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
 	id = fh_own((uint32_t) (at >> 5), tile, bytes);
 	fh.current    = id;
 	fh.current_at = (uint32_t) (at >> 5);
-	if (drawn && fh.fine[id])
+	if (drawn && (fh.fine[id] || !turns))
 		return;
 	if (bytes == 32)
 		c = ((((x ^ y) & 1) ? (c >> 4) : c) & 0x0f) * 0x11;
 	out = fh_pixels(id) + ((y & 7) * 8 * sc + (x & 7)) * sc;
-	for (j = 0; j < sc; j++, out += 8 * sc)
-		memset(out, (int) c, sc);
+	c  *= 0x01010101;
+	if (sc == 4)
+		for (j = 0; j < 4; j++, out += 32)
+			memcpy(out, &c, 4);
+	else
+		for (j = 0; j < 2; j++, out += 16)
+			memcpy(out, &c, 2);
 }
 
-void S9xFxHiresPlotAfter (const uint8_t *tile)
+/* The rest of the tile is as it was. */
+void S9xFxHiresPlotAfter (uint32_t y, const uint8_t *tile)
 {
-	if (fh.current)
-		memcpy(fh.key[fh.current], tile, fh.key_bytes[fh.current]);
+	const uint32_t	row = (y & 7) * 2;
+	uint8_t	*key;
+
+	if (!fh.current)
+		return;
+	key   = fh.key[fh.current] + row;
+	tile += row;
+	memcpy(key,        tile,        2);
+	memcpy(key + 0x10, tile + 0x10, 2);
+	if (fh.key_bytes[fh.current] == 64)
+	{
+		memcpy(key + 0x20, tile + 0x20, 2);
+		memcpy(key + 0x30, tile + 0x30, 2);
+	}
 }
 
 /* ---------------------------------------------------------------- */

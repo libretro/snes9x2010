@@ -40,7 +40,7 @@ void S9xFxHiresDeinit (void);
 
 /* GSU: around each PLOT that writes to the tile at `tile`. */
 void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile);
-void S9xFxHiresPlotAfter (const uint8_t *tile);
+void S9xFxHiresPlotAfter (uint32_t y, const uint8_t *tile);
 /* Before an SBK. */
 void S9xFxHiresMark (void);
 
