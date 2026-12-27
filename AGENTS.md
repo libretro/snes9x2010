@@ -117,8 +117,10 @@ the frames and samples must come out exactly as if it had not.
   whole when the first wall is drawn, and so is the one of the floors,
   ceilings and sky (`fh_read_planes`). All of a third of the screen is made
   from them at that point, and its PLOTs only fetch it (`fh_strip_plot`), so
-  what the game draws in front stays in front. Strips beside each other are
-  one wall if the texture lines up. An end is where a line of the texture is
+  what the game draws in front stays in front. The game's record of each wall
+  (`struct fh_segment`) says which strips it has, and gives the column of the
+  texture for any finer pixel by its angle and distance. The step up a strip
+  is only as exact as the game's, as that is where its floors end. An end is where a line of the texture is
   if one stays within the native pixels, or else a straight line that does,
   and so is where two floors meet. Their dither is by the finer pixel.
   The lists are the game's: a loaded state makes the walls again from them.

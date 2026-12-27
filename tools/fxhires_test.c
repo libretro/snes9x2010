@@ -662,7 +662,7 @@ static void run (int rounds)
 }
 
 /* A flat wall: how large a texel is goes evenly from one side to the other. */
-struct wall { double size, grows, eye, before, slope; int from, to, bottom, top, period; };
+struct wall { double size, grows, eye, before, slope; int from, to, bottom, top, period, left, angle, far, start; };
 
 static double wall_line (const struct wall *w, double x, double v)
 {
@@ -677,9 +677,18 @@ static double wall_top (const struct wall *w, double x)
 	return top > before ? top : before;
 }
 
-static uint8_t wall_color (const struct wall *w, double v)
+/* How far along its texture a wall is, x pixels into this third. */
+static int wall_place (const struct wall *w, double x)
 {
-	return (uint8_t) (1 + ((int) v % w->period) / 4);
+	const double	angle = atan2(FH_MIDDLE - (w->left + (x - 1) / 2), FH_MIDDLE) - w->angle * 3.14159265358979 / 32768;
+
+	return w->start - (int) floor(w->far * tan(angle) / 2);
+}
+
+/* A colour for every four texels up, and one of four for every eight along. */
+static uint8_t wall_color (const struct wall *w, double v, double x)
+{
+	return (uint8_t) (1 + ((int) v % w->period) / 4 + 32 * ((wall_place(w, x) >> 3) & 3));
 }
 
 static void put_word (uint32_t at, uint32_t v)
@@ -688,7 +697,7 @@ static void put_word (uint32_t at, uint32_t v)
 	ram[at + 1] = (uint8_t) (v >> 8);
 }
 
-static uint8_t	texture[0x10000], maps[0x10000], sky[0x10000];
+static uint8_t	texture[0x10000], maps[0x10000], sky[0x10000], columns[0x10000];
 
 /* What is behind the walls: a ceiling or the sky down to the horizon, and two
  * floors that meet on a line. */
@@ -732,10 +741,19 @@ static void walls (int rounds)
 	rom[0x8000 + FH_PLANE_SKY + 10] = 0x12;
 	rom[0x8000 + FH_SKY_SHEET]      = 0x13;
 	rom[0x8000 + FH_SKY_BANK]       = 4;
-	Memory.CalculatedSize = 0x8000 + FH_FLOORS_TO;
+	memset(rom + 0x9000, 0, FH_SEGMENT_CODE);
+	memcpy(rom + 0x9000, fh_segment, sizeof(fh_segment));
+	memcpy(rom + 0x9000 + FH_SEGMENT_ANGLE, fh_segment_angle, sizeof(fh_segment_angle));
+	memcpy(rom + 0x9000 + FH_SEGMENT_FACE, fh_segment_face, sizeof(fh_segment_face));
+	memcpy(rom + 0x9000 + FH_SEGMENT_COLUMN, fh_segment_column, sizeof(fh_segment_column));
+	rom[0x9001] = 0x00;
+	rom[0x9002] = 0x70;
+	rom[0x9005] = 0x14;
+	rom[0x9000 + FH_SEGMENT_COLUMN + 1] = 5;
+	Memory.CalculatedSize = 0x9000 + FH_SEGMENT_CODE;
 	S9xFxHiresSetScale(1);
 	S9xFxHiresDetect();
-	if (!S9xFxHiresSupported() || !fh.strips || !fh.planes || S9xFxHiresSetScale(sc) != sc)
+	if (!S9xFxHiresSupported() || !fh.strips || !fh.planes || !fh.segments || S9xFxHiresSetScale(sc) != sc)
 	{
 		printf("FAIL the walls not found\n");
 		failed = 1;
@@ -748,37 +766,47 @@ static void walls (int rounds)
 			maps[i] += (i >> 8) & 1;
 		sky[i]  = (uint8_t) (240 + ((i >> 7) & 7) + (((i >> 14) & 1) << 3));
 	}
-	/* 64 and 128 texels, a colour for every four */
-	for (i = 0, j = 0; i < 2; i++)
+	/* 64 and 128 texels up, and a table of columns for each */
+	for (i = 0; i < 2; i++)
 	{
-		j = i * 0x100;
-		for (k = 0; k < (i ? 32 : 16); k++)
-			if (k & 1)
-			{
-				texture[j++] = 256 - 4;
-				texture[j++] = 1 + k;
-			}
-			else
-			{
-				texture[j++] = 4;
-				for (n = 0; n < 4; n++)
-					texture[j++] = 1 + k;
-			}
-		texture[j] = 0;
+		for (n = 0; n < 4; n++)
+		{
+			j = i * 0x400 + n * 0x100;
+			for (k = 0; k < (i ? 32 : 16); k++)
+				if (k & 1)
+				{
+					texture[j++] = 256 - 4;
+					texture[j++] = 1 + k + n * 32;
+				}
+				else
+				{
+					texture[j++] = 4;
+					for (x = 0; x < 4; x++)
+						texture[j++] = 1 + k + n * 32;
+				}
+		}
+		for (k = 0; k < 128; k++)
+		{
+			columns[i * 0x400 + 2 + k * 3]     = 0;
+			columns[i * 0x400 + 2 + k * 3 + 1] = i * 4 + ((k >> 3) & 3);
+			columns[i * 0x400 + 2 + k * 3 + 2] = 2;
+		}
 	}
 	for (i = 0; i < 0x80; i++)
 		GSU.apvRomBank[i] = maps;
 	GSU.apvRomBank[2]  = texture;
 	GSU.apvRomBank[4]  = sky;
+	GSU.apvRomBank[5]  = columns;
 	GSU.vPrgBankReg    = 1;
 	GSU.vPlotOptionReg = 1;
 
 	while (rounds-- && !failed)
 	{
-		uint32_t	at = 0xa000;
+		uint32_t	at = 0xa000, record;
 
 		clear(0);
-		half = 8 + rnd(20);
+		half   = 8 + rnd(20);
+		p.left = rnd(3) * 36;
 		for (i = 0; i < 2; i++)
 		{
 			double	a = 0.3 + rnd(700) / 100.0, b = a * (0.4 + rnd(200) / 100.0);
@@ -793,6 +821,12 @@ static void walls (int rounds)
 			w[i].eye    = rnd(140) + rnd(256) / 256.0;
 			w[i].before = rnd(2) ? (int) rnd(120) : -1e6;
 			w[i].slope  = ((int) rnd(200) - 100) / 100.0;
+			w[i].left   = p.left;
+			w[i].angle  = ((int) rnd(200) - 100) * 0x10000 / 1000;
+			/* at most this far from seeing it from straight ahead */
+			w[i].angle += (int) (atan2(FH_MIDDLE - p.left - 18, FH_MIDDLE) * 32768 / 3.14159265358979);
+			w[i].far    = 100 + rnd(400);
+			w[i].start  = 10000 + rnd(1000);
 		}
 
 		/* the lists */
@@ -828,20 +862,41 @@ static void walls (int rounds)
 				put_word(at,      y1 - y + 1);
 				put_word(at + 2,  step);
 				put_word(at + 4,  y1 | 0x200);
-				put_word(at + 6,  u->period == 64 ? 0 : 0x100);
+				put_word(at + 6,  (u->period == 64 ? 0 : 0x400) + (((wall_place(u, k * 2 + 1) >> 3) & 3) << 8));
 				put_word(at + 8,  v);
-				put_word(at + 10, 7);
+				put_word(at + 10, 0x2c | ((p.left + k) << 8));
 				put_word(at + 12, 0);
 				at += 14;
 			}
 		}
+
+		/* the records of the two, and one that is not seen */
+		record = 0x7000 + FH_SEGMENT_BYTES;
+		for (i = 0, n = 0xa000; i < 3; i++, record += FH_SEGMENT_BYTES)
+		{
+			const struct wall	*u = &w[i / 2];
+
+			put_word(record, (i == 1) ? 0xffff : 0);
+			put_word(record + FH_SEG_PIECES, n);
+			if (i != 1)
+				while (n < (int) at && ((ram[n + 11] - p.left >= half) == (i == 2)))
+					n += 14;
+			put_word(record + FH_SEG_PIECES + 2, n);
+			put_word(record + FH_SEG_ANGLE, u->angle);
+			put_word(record + FH_SEG_ANGLE + 2, u->far);
+			ram[record + FH_SEG_FACE] = 100;
+			put_word(record + FH_SEG_ANGLE + 4, u->start - 100);
+			ram[record + 0x2c] = u->period + 1;
+			ram[record + 0x2d] = 127;
+			put_word(record + 0x2e, u->period == 64 ? 0 : 0x400);
+		}
+		put_word(0x28, record);
 
 		/* the list of the planes, as long as each run is */
 		p.at    = FH_HORIZON + rnd(90);
 		p.slope = ((int) rnd(200) - 100) / 100.0;
 		p.open  = rnd(2);
 		p.turn  = rnd(0x10000);
-		p.left  = rnd(3) * 0x24;
 		put_word(0x20, 0xc000);
 		put_word(0x22, p.turn);
 		put_word(0x24, p.left);
@@ -899,7 +954,7 @@ static void walls (int rounds)
 					{
 						double	v = u->eye - (y + 0.5 - FH_HORIZON) / (u->size + u->grows * (k * 2 + 1));
 
-						GSU.vColorReg = wall_color(u, v < 0 ? 0 : v);
+						GSU.vColorReg = wall_color(u, v < 0 ? 0 : v, k * 2 + 1);
 					}
 					plot(k * 2, y);
 					plot(k * 2 + 1, y);
@@ -929,8 +984,9 @@ static void walls (int rounds)
 						v  = u->eye - (yy - FH_HORIZON) / size;
 						if (v >= u->bottom && yy >= wall_top(u, xx))
 						{
-							if (is == wall_color(u, v))
-								best = d;
+							for (k = -1; k <= 1; k++)
+								if (is == wall_color(u, v, xx + k * 0.5 / sc))
+									best = d;
 						}
 						/* a light goes on past the end of its plane */
 						else
@@ -957,7 +1013,7 @@ static void walls (int rounds)
 	for (n = 0; n < 2000 && !failed; n++)
 	{
 		for (i = 1 + rnd(200); i; i--)
-			ram[(rnd(3) ? 0xa000 : table) + rnd(rnd(2) ? 1200 : 80) + (rnd(4) ? 0 : 0x2000)] = rnd(4) ? rnd(256) : rnd(2) * 0xff;
+			ram[(rnd(3) ? 0xa000 : rnd(2) ? 0x7000 : table) + rnd(rnd(2) ? 1200 : 80) + (rnd(4) ? 0 : 0x2000)] = rnd(4) ? rnd(256) : rnd(2) * 0xff;
 		S9xFxHiresStateLoaded();
 		for (i = 0; i < 2; i++)
 		{

@@ -123,6 +123,38 @@ static const uint8_t fh_plane_sky[22]  =
 #define FH_PLANE_SKY    0x21c
 #define FH_SKY          0xffff  /* in place of where the colour is */
 #define FH_EDGES        24      /* of planes, in a strip */
+/* What the console has worked the walls out from: a record for each of them,
+ * with where its pieces are and, for each texture on it, how high and wide
+ * that is and the table of its columns.  How far along the wall a strip is
+ * takes the wall's angle, how far off it is and where the texture begins.
+ *
+ *	iwt r11,#ssss; lms r12,(ee); cache; ibt r4,#3e; ibt r6,#28; from r11; ...
+ * and then the tables, zeroes as above. */
+static const uint8_t fh_segment[18]        =
+{
+	0xfb, 0x00, 0x00, 0x3d, 0xac, 0x00, 0x02, 0xa4, 0x3e, 0xa6, 0x28, 0xbb, 0x1b,
+	0x54, 0xbb, 0x6c, 0x09, 0xe6
+};
+static const uint8_t fh_segment_angle[12]  =
+{
+	0xa0, 0x38, 0x5b, 0x12, 0x40, 0xd0, 0xd0, 0x13, 0x40, 0xd0, 0xd0, 0x15
+};
+static const uint8_t fh_segment_face[4]    = { 0xa0, 0x16, 0x5b, 0x17 };
+static const uint8_t fh_segment_column[14] =
+{
+	0xa0, 0x00, 0x3f, 0xdf, 0xb5, 0x64, 0x57, 0x78, 0x3f, 0x83, 0x1e, 0x5d, 0xb9,
+	0x11
+};
+#define FH_SEGMENT_ANGLE   0x23
+#define FH_SEGMENT_FACE    0x30
+#define FH_SEGMENT_COLUMN  0x7a
+#define FH_SEGMENT_CODE    0x90
+#define FH_SEGMENT_BYTES   0x3e /* of a record, and where in it: */
+#define FH_SEG_FACE        0x16
+#define FH_SEG_PIECES      0x28 /* first, and after the last */
+#define FH_SEG_ANGLE       0x38 /* then how far off, and the texture's place */
+#define FH_SEGMENTS        192
+#define FH_MIDDLE          54   /* of all strips: 45 degrees from the first */
 #define FH_WALL_PLOT    0x05f
 #define FH_WALLS_FROM   0x040
 #define FH_WALLS_TO     0x1a0
@@ -147,8 +179,20 @@ struct fh_piece
 	int32_t	end[2];                  /* bottom and top on screen, in 1/256 */
 	uint8_t	line[2];                 /* the same for ends on one line, or 0 */
 	int16_t	next, prev;              /* the same wall in the strips beside */
+	int16_t	segment;                 /* the wall it is on, or -1 */
 	uint16_t	column;
-	uint8_t	y, n, tag;
+	uint8_t	y, n;
+	uint8_t	part, x;                 /* which texture of that, and the strip */
+	uint16_t	height;                  /* of the texture, if that is known, or 256 */
+};
+
+/* A wall.  A texture's place is start - far * (x * cos - 54 * sin) /
+ * (54 * cos + x * sin), for x strips from the middle. */
+struct fh_segment
+{
+	uint32_t	at, first, end;
+	int32_t	cosine, sine;            /* 2.14 */
+	int32_t	far, start;
 };
 
 /* Where one plane ends and another begins, with no wall in between. */
@@ -167,10 +211,14 @@ struct fh_walls
 	uint8_t	light[FH_STRIP_H][FH_STRIPS];    /* and of the sky, the colour */
 	struct fh_border	border[FH_STRIPS][FH_EDGES];
 	uint8_t	borders[FH_STRIPS];
+	struct fh_segment	segment[FH_SEGMENTS];
+	int	segments;
 	struct fh_piece	piece[FH_PIECES];
 	int16_t	first[FH_STRIPS + 1];
 	uint8_t	texture[256];
 	int32_t	length;
+	const uint8_t	*texture_at;             /* what is in there */
+	const uint8_t	*texture_map;
 };
 
 struct fh_record
@@ -216,6 +264,7 @@ static struct
 	/* walls in strips */
 	const uint8_t	*strips;         /* the code, in ROM */
 	int	planes;                  /* and it has the floors this way */
+	const uint8_t	*segments;       /* the code for the walls, or NULL */
 	struct fh_walls	*walls;
 	int	third, saved_third;      /* 0 not drawing, 1 walls, 2 floors */
 	int	third_ok;                /* walls holds it */
@@ -692,6 +741,72 @@ static uint32_t fh_word (uint32_t at)
 	return GSU.pvRam[at & 0xffff] | ((uint32_t) GSU.pvRam[(at + 1) & 0xffff] << 8);
 }
 
+/* The sine of an angle that has 0x10000 for all around, 2.14. */
+static int32_t fh_sine (uint32_t angle)
+{
+	const int	back = (angle & 0x8000) != 0;
+	int32_t	z, zz, y;
+
+	angle &= 0x7fff;
+	if (angle > 0x4000)
+		angle = 0x8000 - angle;
+	/* z - z^3 / 6 + z^5 / 120 - z^7 / 5040 of a quarter */
+	z  = (int32_t) ((angle * 51472) >> 14);          /* 1.15 of pi / 2 */
+	zz = (z * (z >> 1)) >> 14;
+	y  = 32768 - zz / 42;
+	y  = 32768 - (int32_t) (((int64_t) zz * y) >> 15) / 20;
+	y  = 32768 - (int32_t) (((int64_t) zz * y) >> 15) / 6;
+	y  = (int32_t) (((int64_t) z * y) >> 16);
+	return back ? -y : y;
+}
+
+static int32_t fh_signed (uint32_t v)
+{
+	return (v & 0x8000) ? (int32_t) v - 0x10000 : (int32_t) v;
+}
+
+/* The records of the walls that are on the screen. */
+static void fh_read_segments (struct fh_walls *w)
+{
+	const uint8_t	*code = fh.segments;
+	uint32_t	at, end;
+	int	i;
+
+	w->segments = 0;
+	if (!code)
+		return;
+	at  = (code[1] | ((uint32_t) code[2] << 8)) + FH_SEGMENT_BYTES;
+	end = fh_word(code[5] * 2);
+	for (i = 0; i < FH_SEGMENTS && at < end && end < 0x10000; i++, at += FH_SEGMENT_BYTES)
+	{
+		struct fh_segment	*g    = &w->segment[w->segments];
+		const uint32_t	angle = fh_word(at + FH_SEG_ANGLE);
+
+		g->at     = at;
+		g->first  = fh_word(at + FH_SEG_PIECES);
+		g->end    = fh_word(at + FH_SEG_PIECES + 2);
+		if (fh_word(at) == 0xffff || g->first >= g->end)
+			continue;
+		g->sine   = fh_sine(angle);
+		g->cosine = fh_sine(angle + 0x4000);
+		g->far    = fh_signed(fh_word(at + FH_SEG_ANGLE + 2));
+		g->start  = (int32_t) (fh_word(at + FH_SEG_ANGLE + 4) + GSU.pvRam[(at + FH_SEG_FACE) & 0xffff]);
+		w->segments++;
+	}
+}
+
+static int16_t fh_segment_of (const struct fh_walls *w, uint32_t piece, int16_t last)
+{
+	int	i;
+
+	if (last >= 0 && piece >= w->segment[last].first && piece < w->segment[last].end)
+		return last;
+	for (i = 0; i < w->segments; i++)
+		if (piece >= w->segment[i].first && piece < w->segment[i].end)
+			return (int16_t) i;
+	return -1;
+}
+
 /* The console has a piece for each time that a texture starts again, from the
  * top down, and leaves out a few texels in between.  Here that is one piece. */
 static int fh_goes_on (struct fh_piece *above, const struct fh_piece *p)
@@ -699,10 +814,10 @@ static int fh_goes_on (struct fh_piece *above, const struct fh_piece *p)
 	int32_t	height, period;
 
 	if (above->y != p->y - p->n || above->step != p->step || above->column != p->column
-			|| above->rom != p->rom || above->map != p->map)
+			|| above->rom != p->rom || above->map != p->map || above->segment != p->segment)
 		return FALSE;
 	height = p->v + p->n * p->step - above->v;
-	period = (height + 0x1000) & ~0x1fff;
+	period = (p->height < 256) ? p->height * 256 : (height + 0x1000) & ~0x1fff;
 	if (!period || (above->period && above->period != period)
 			|| height - period > 4 * p->step + 0x400 || period - height > 4 * p->step + 0x400)
 		return FALSE;
@@ -719,8 +834,10 @@ static void fh_read_strips (struct fh_walls *w)
 	const uint8_t	*code = fh.strips;
 	const uint32_t	table = (code[3] | ((uint32_t) code[4] << 8)) + 2;
 	const uint8_t	*maps = GSU.apvRomBank[code[1] & 0x7f];
+	int16_t	last = -1;
 	int	n = 0, i, links;
 
+	fh_read_segments(w);
 	for (i = 0; i < FH_STRIPS; i++)
 	{
 		uint32_t	at = fh_word(table + i * 2);
@@ -736,7 +853,12 @@ static void fh_read_strips (struct fh_walls *w)
 			p->step   = (int32_t) fh_word(at + 2);
 			p->v      = (int32_t) (((v >> 8) << 8) | (v & 0xff));
 			p->column = (uint16_t) fh_word(at + 6);
-			p->tag    = (uint8_t) fh_word(at + 10);
+			p->part   = (uint8_t) fh_word(at + 10);
+			p->x      = (uint8_t) (fh_word(at + 10) >> 8);
+			p->segment = last = fh_segment_of(w, at, last);
+			p->height  = 256;
+			if (last >= 0 && (GSU.pvRam[(w->segment[last].at + p->part) & 0xffff] & 0xfe))
+				p->height = GSU.pvRam[(w->segment[last].at + p->part) & 0xffff] & 0xfe;
 			p->map    = maps + (size & 0xff00);
 			p->rom    = GSU.apvRomBank[(where >> 8) & 0x7f];
 			p->next   = p->prev = -1;
@@ -764,26 +886,6 @@ static int32_t fh_texture_at (const struct fh_piece *p, int32_t y)
 	return p->middle + (int32_t) (((int64_t) (FH_HORIZON * 256 - y) * p->fine) >> 8);
 }
 
-/* How far two strips are from being the same wall: how much the texture moves
- * from one to the other where they are beside each other.  -1 if they cannot
- * be. */
-static int32_t fh_wall_moves (const struct fh_piece *a, const struct fh_piece *b)
-{
-	const int32_t	low  = (a->y < b->y) ? a->y : b->y;
-	const int32_t	ta   = (int32_t) a->y - a->n, tb = (int32_t) b->y - b->n;
-	const int32_t	high = (ta > tb) ? ta : tb;
-	const int32_t	ds   = a->step - b->step;
-	int32_t	d;
-
-	if (a->tag != b->tag || low < high || (ds * 5 > a->step + 10) || (ds * 5 < -a->step - 10))
-		return -1;
-	d = (low + high) * 128 + 256;
-	d = fh_texture_at(a, d) - fh_texture_at(b, d);
-	if (d < 0)
-		d = -d;
-	return (d < 6 * a->fine) ? d : -1;
-}
-
 /* An end as the console draws it: between two pixels. */
 static int32_t fh_native_end (const struct fh_piece *p, int top)
 {
@@ -794,25 +896,6 @@ static int32_t fh_native_end (const struct fh_piece *p, int top)
 static int32_t fh_line_of (const struct fh_piece *p, int32_t v)
 {
 	return FH_HORIZON * 256 + (int32_t) (((int64_t) (p->middle - v) * 256) / p->fine);
-}
-
-/* Whether three strips beside each other are on one flat wall.  The lines that
- * are straight on the wall are straight on the screen. */
-static int fh_flat (const struct fh_piece *a, const struct fh_piece *b, const struct fh_piece *c)
-{
-	int	i;
-
-	for (i = 0; i < 2; i++)
-	{
-		const int32_t	v = fh_texture_at(b, fh_native_end(b, i));
-		const int32_t	to = fh_line_of(b, v) - fh_line_of(a, v);
-		const int32_t	on = fh_line_of(c, v) - fh_line_of(b, v);
-		const int32_t	most = 160 + (to < 0 ? -to : to) / 8;
-
-		if (to - on > most || on - to > most)
-			return FALSE;
-	}
-	return TRUE;
 }
 
 /* The console has the step in 1/256.  Close to a wall that is too coarse: many
@@ -843,25 +926,6 @@ static void fh_smooth (struct fh_walls *w, int first)
 		for (k = 0; k < n; k++, i = w->piece[i].next)
 			w->piece[i].fine = from + (to - from) * (2 * k + 1) / (2 * n);
 	}
-}
-
-/* Whether a wall bends between the two in the middle.  Far from the horizon
- * the lines are less exact, for the console rounds the step. */
-static int fh_bends (const struct fh_piece *a, const struct fh_piece *b, const struct fh_piece *c, const struct fh_piece *d)
-{
-	int	i;
-
-	for (i = 0; i < 2; i++)
-	{
-		const int32_t	line = fh_native_end(b, i), v = fh_texture_at(b, line);
-		const int32_t	off  = (line < FH_HORIZON * 256) ? FH_HORIZON * 256 - line : line - FH_HORIZON * 256;
-		const int32_t	turn = (fh_line_of(d, v) - fh_line_of(c, v)) - (fh_line_of(b, v) - fh_line_of(a, v));
-		const int32_t	most = 192 + 2 * off / b->step;
-
-		if (turn > most || turn < -most)
-			return TRUE;
-	}
-	return FALSE;
 }
 
 /* The straight line that is closest to these ends, and how far off it is at
@@ -947,7 +1011,7 @@ static void fh_find_end (struct fh_walls *w, int first, int top)
 			;
 		line = i + fh_line_along(end + i, k - i, &at, &slope);
 
-		if (same - i >= 4 && same >= line)
+		if (same - i >= 2 && same >= line)
 		{
 			const int32_t	eight = to & ~0x7ffff;
 			const int32_t	v     = (eight > from) ? eight : from + (to - from) / 2;
@@ -958,7 +1022,7 @@ static void fh_find_end (struct fh_walls *w, int first, int top)
 				p[k]->line[top] = (uint8_t) (i + 1);
 			}
 		}
-		else if (line - i >= 4)
+		else if (line - i >= 3)
 			for (j = line, k = i; k < j; k++)
 			{
 				p[k]->end[top]  = at + slope * (2 * (k - i) - (j - i) + 1) / 2;
@@ -1007,27 +1071,75 @@ static int32_t fh_end_at (const struct fh_walls *w, const struct fh_piece *p, in
 }
 
 /* A column of a texture: so many of one, or so many that follow. */
-static void fh_read_column (struct fh_walls *w, const struct fh_piece *p)
+static void fh_read_column (struct fh_walls *w, const uint8_t *rom, uint32_t at, const uint8_t *map, uint32_t height)
 {
-	uint32_t	at = p->column, n = 0, k, count;
+	uint32_t	n = 0, k, count;
 
-	while (n < 256)
+	if (w->texture_at == rom + at && w->texture_map == map)
+		return;
+	w->texture_at  = rom + at;
+	w->texture_map = map;
+	while (n < height)
 	{
-		count = p->rom[at++ & 0xffff];
+		count = rom[at++ & 0xffff];
 		if (!count)
 			break;
 		if (count & 0x80)
 		{
-			const uint8_t	c = p->map[p->rom[at++ & 0xffff]];
+			const uint8_t	c = map[rom[at++ & 0xffff]];
 
-			for (k = 256 - count; k && n < 256; k--)
+			for (k = 256 - count; k && n < height; k--)
 				w->texture[n++] = c;
 		}
 		else
-			for (k = count; k && n < 256; k--)
-				w->texture[n++] = p->map[p->rom[at++ & 0xffff]];
+			for (k = count; k && n < height; k--)
+				w->texture[n++] = map[rom[at++ & 0xffff]];
 	}
 	w->length = (int32_t) n;
+}
+
+/* The column that is this far from the middle of the strip, in 1/256 of one.
+ * The console has it for the middle, and from a tangent that is not exact. */
+static void fh_find_column (struct fh_walls *w, const struct fh_piece *p, int32_t x)
+{
+	const struct fh_segment	*g;
+	const int32_t	one = FH_MIDDLE * 256;
+	const uint8_t	*table;
+	uint32_t	at, texture, column;
+	int64_t	along, away, far;
+	int32_t	place;
+
+	if (p->segment < 0)
+	{
+		fh_read_column(w, p->rom, p->column, p->map, p->height);
+		return;
+	}
+	g       = &w->segment[p->segment];
+	at      = g->at + p->part;
+
+	x       = one - p->x * 256 - x;
+	away    = (int64_t) one * g->cosine + (int64_t) x * g->sine;
+	/* all but along the line of sight */
+	if (away < one * 64 && away > -one * 64)
+	{
+		fh_read_column(w, p->rom, p->column, p->map, p->height);
+		return;
+	}
+	along   = (int64_t) x * g->cosine - (int64_t) one * g->sine;
+	far     = along * g->far;
+	away   *= 2;
+	if (away < 0)
+	{
+		far  = -far;
+		away = -away;
+	}
+	/* rounded down */
+	far     = (far >= 0) ? far / away : -((away - 1 - far) / away);
+	place   = (int32_t) (g->start - far) & GSU.pvRam[(at + 1) & 0xffff];
+	texture = fh_word(at + 2) + 2 + (uint32_t) place * 3;
+	table   = GSU.apvRomBank[fh.segments[FH_SEGMENT_COLUMN + 1] & 0x7f];
+	column  = table[texture & 0xffff] | ((uint32_t) table[(texture + 1) & 0xffff] << 8);
+	fh_read_column(w, GSU.apvRomBank[table[(texture + 2) & 0xffff] & 0x7f], column, p->map, p->height);
 }
 
 static void fh_draw_piece (struct fh_walls *w, const struct fh_piece *p, int strip)
@@ -1035,9 +1147,6 @@ static void fh_draw_piece (struct fh_walls *w, const struct fh_piece *p, int str
 	const int32_t	sc = fh.scale, half = 128 / sc;
 	int32_t	i;
 
-	fh_read_column(w, p);
-	if (!w->length)
-		return;
 	for (i = 0; i < 2 * sc; i++)
 	{
 		/* from the middle of the strip, in strips, 8.8 */
@@ -1061,6 +1170,9 @@ static void fh_draw_piece (struct fh_walls *w, const struct fh_piece *p, int str
 		y0 = fh_line_from(fh_end_at(w, p, 1, x));
 		y1 = fh_line_from(fh_end_at(w, p, 0, x)) - 1;
 		if (y1 < y0)
+			continue;
+		fh_find_column(w, p, x);
+		if (!w->length)
 			continue;
 
 		v = fh_texture_at(p, (2 * y1 + 1) * half);
@@ -1281,6 +1393,7 @@ static void fh_make_walls (void)
 
 	memset(w->layer, 0xff, (size_t) FH_STRIP_H * sc * FH_STRIP_W * sc * sizeof(w->layer[0]));
 	fh_read_strips(w);
+	w->texture_at = NULL;
 	if (fh.planes)
 	{
 		memset(w->plane, 0, sizeof(w->plane));
@@ -1290,38 +1403,19 @@ static void fh_make_walls (void)
 			fh_draw_planes(w, k);
 	}
 
+	/* The strips of a wall, side by side.  It is the same line of the texture
+	 * at the horizon in all of them, or else the texture begins again there. */
 	for (k = 0; k + 1 < FH_STRIPS; k++)
 		for (i = w->first[k]; i < w->first[k + 1]; i++)
-		{
-			int32_t	d, least = 0;
-
-			for (j = w->first[k + 1]; j < w->first[k + 2]; j++)
-				if (w->piece[j].prev < 0 && (d = fh_wall_moves(&w->piece[i], &w->piece[j])) >= 0
-						&& (w->piece[i].next < 0 || d < least))
+			for (j = w->first[k + 1]; j < w->first[k + 2] && w->piece[i].next < 0; j++)
+				if (w->piece[i].segment >= 0 && w->piece[j].segment == w->piece[i].segment
+						&& w->piece[j].part == w->piece[i].part && w->piece[j].prev < 0
+						&& w->piece[j].middle - w->piece[i].middle < 0x180000
+						&& w->piece[i].middle - w->piece[j].middle < 0x180000)
 				{
 					w->piece[i].next = (int16_t) j;
-					least            = d;
+					w->piece[j].prev = (int16_t) i;
 				}
-			if (w->piece[i].next >= 0)
-				w->piece[w->piece[i].next].prev = (int16_t) i;
-		}
-	/* The ones that move much are only the same wall if the next is, too, and
-	 * where it bends it is two. */
-	for (i = 0; i < w->first[FH_STRIPS]; i++)
-		if ((j = w->piece[i].next) >= 0)
-		{
-			const struct fh_piece	*a = &w->piece[i], *b = &w->piece[j];
-			const int32_t	ds = a->step - b->step;
-			int	two = FALSE;
-
-			if (ds * 24 > a->step + 24 || ds * 24 < -a->step - 24 || fh_wall_moves(a, b) > a->fine)
-				two = (a->prev < 0 || !fh_flat(&w->piece[a->prev], a, b))
-						&& (b->next < 0 || !fh_flat(a, b, &w->piece[b->next]));
-			if (!two && a->prev >= 0 && b->next >= 0)
-				two = fh_bends(&w->piece[a->prev], a, b, &w->piece[b->next]);
-			if (two)
-				w->piece[i].next = w->piece[j].prev = -1;
-		}
 	for (i = 0; i < w->first[FH_STRIPS]; i++)
 		if (w->piece[i].prev < 0)
 		{
@@ -2006,7 +2100,25 @@ static int fh_is_code (const uint8_t *at, const uint8_t *code, size_t n)
 	return TRUE;
 }
 
-/* The strips, by the parts of the code that are the same whatever is where. */
+/* What works out the walls, and below the strips, by the parts of the code
+ * that are the same whatever is where. */
+static const uint8_t *fh_find_segments (void)
+{
+	const uint8_t	*at  = Memory.ROM;
+	const uint8_t	*end = at + Memory.CalculatedSize;
+
+	if (Memory.CalculatedSize < FH_SEGMENT_CODE)
+		return NULL;
+	end -= FH_SEGMENT_CODE;
+	for (; at <= end && (at = (const uint8_t *) memchr(at, fh_segment[0], (size_t) (end - at) + 1)) != NULL; at++)
+		if (fh_is_code(at, fh_segment, sizeof(fh_segment))
+				&& fh_is_code(at + FH_SEGMENT_ANGLE, fh_segment_angle, sizeof(fh_segment_angle))
+				&& fh_is_code(at + FH_SEGMENT_FACE, fh_segment_face, sizeof(fh_segment_face))
+				&& fh_is_code(at + FH_SEGMENT_COLUMN, fh_segment_column, sizeof(fh_segment_column)))
+			return at;
+	return NULL;
+}
+
 static const uint8_t *fh_find_strips (void)
 {
 	const uint8_t	*at  = Memory.ROM;
@@ -2038,6 +2150,7 @@ void S9xFxHiresDetect (void)
 	else if ((fh.strips = fh_find_strips()) != NULL)
 	{
 		fh.supported = TRUE;
+		fh.segments  = fh_find_segments();
 		fh.planes    = fh_is_code(fh.strips + FH_PLANE_LIST, fh_plane_list, sizeof(fh_plane_list))
 				&& fh_is_code(fh.strips + FH_PLANE_COLOR, fh_plane_color, sizeof(fh_plane_color))
 				&& fh_is_code(fh.strips + FH_PLANE_RUN, fh_plane_run, sizeof(fh_plane_run))
