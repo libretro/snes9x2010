@@ -27,6 +27,8 @@ int	S9xFxHiresOn, S9xFxHiresMarks;
 void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile) { }
 void S9xFxHiresPlotAfter (uint32_t y, const uint8_t *tile) { }
 void S9xFxHiresMark (void) { }
+void S9xFxHiresSide (void) { }
+void S9xFxHiresCorner (void) { }
 
 static uint8_t	code[0x10000], code_kept[0x10000], ram[0x20000], ram_kept[0x20000], ram_plain[0x20000];
 static uint8_t	registers[0x300], cache[512];

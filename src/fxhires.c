@@ -85,6 +85,61 @@ struct fh_edges
 	struct fh_edge	edge[FH_ROWS][FH_ROW_EDGES];
 };
 
+/* Dirt Racer's go down each edge first as well, into a table with two bytes
+ * for each line: where it begins and where it ends, the last pixel not
+ * included.  R7 and R1 are the place in x and R9 and R4 the slope, both 16.16.
+ *
+ *	from r7; bmi +7; sub r0; from r7; sub r2; bmi +2; add r2; from r2;
+ *	stb (r3); inc r3; with r1; add r4; with r7; adc r9; loop; inc r3
+ * and the fill:
+ *	ldw (r3); inc r3; inc r3; to r1; lob; hib; to r12; sub r1; dec r12;
+ *	bmi +3; inc r12; loop; plot */
+static const uint8_t fh_side[20] =
+{
+	0xb7, 0x0b, 0x07, 0x60, 0xb7, 0x62, 0x0b, 0x02, 0x52, 0xb2,
+	0x3d, 0x33, 0xd3, 0x21, 0x54, 0x27, 0x3d, 0x59, 0x3c, 0xd3
+};
+#define FH_SIDE_STB    11
+static const uint8_t fh_between[14] =
+{
+	0x43, 0xd3, 0xd3, 0x11, 0x9e, 0xc0, 0x1c, 0x61, 0xec, 0x0b, 0x03, 0xdc, 0x3c, 0x4c
+};
+#define FH_BETWEEN_AT  12      /* of the LOOP */
+#define FH_SIDES       1024    /* bytes that the table is within */
+#define FH_SIDE_WIDTH  0x120   /* where R2 comes from */
+
+
+/* And if there is a texture on it, x and the place in the texture, 8.8 each,
+ * for both sides of a line: 12 bytes.  R0 is the fraction of x here, R1 and R2
+ * are the place, and R3 and R5 how that goes on.
+ *
+ *	move r13,r15; from r7; stw (r11); inc r11; inc r11; add r4; with r7; adc r9;
+ *	from r1; stw (r11); inc r11; inc r11; with r1; add r3; from r2; stw (r11);
+ *	with r11; add #8; with r2; add r5; loop
+ * and the fill, which steps before it plots:
+ *	move r13,r15; with r6; add r11; with r7; adc r9; add r4; with r8; adc r5;
+ *	getc; to r14; merge; loop; plot */
+static const uint8_t fh_corner[24] =
+{
+	0x2f, 0x1d, 0xb7, 0x3b, 0xdb, 0xdb, 0x54, 0x27, 0x3d, 0x59, 0xb1, 0x3b,
+	0xdb, 0xdb, 0x21, 0x53, 0xb2, 0x3b, 0x2b, 0x3e, 0x58, 0x22, 0x55, 0x3c
+};
+static const uint8_t fh_textured[16] =
+{
+	0x2f, 0x1d, 0x26, 0x5b, 0x27, 0x3d, 0x59, 0x54, 0x28, 0x3d, 0x55, 0xdf, 0x1e, 0x70, 0x3c, 0x4c
+};
+#define FH_ROW_BYTES   12
+#define FH_CORNERS     512     /* the same, in halves of a row */
+
+struct fh_side
+{
+	int32_t	x, slope;
+	uint32_t	at;                      /* in GSU RAM, and one more */
+	uint32_t	of;                      /* which polygon */
+	uint16_t	u, v;
+	int16_t	u_slope, v_slope;
+};
+
 /* Doom's walls are strips two pixels wide, each with a texture's column and
  * how far to go down it for a pixel.  A third of the screen is worked out at a
  * time, into lists in GSU RAM that begin at a table with a word for each
@@ -269,7 +324,7 @@ struct fh_record
  * it belongs to no-one and nothing is drawn into it. */
 static struct
 {
-	int	supported, marks, scale;
+	int	supported, marks, scale; /* marks: 1 with SBK, 2 in a table */
 
 	/* the tiles */
 	uint8_t	*pixels;                 /* tile_bytes each */
@@ -297,6 +352,15 @@ static struct
 	const uint8_t	*mark, *fill;    /* and for an edge, and the fill */
 	int	mark_ok, fill_ok;
 	struct fh_edges	*edges, *saved_edges;
+	const uint8_t	*side, *between; /* and for another kind */
+	const uint8_t	*corner, *textured;
+	int	side_ok, between_ok, corner_ok, textured_ok;
+	struct fh_sides
+	{
+		struct fh_side	plain[FH_SIDES], textured[FH_CORNERS];
+		uint32_t	of;
+		int	filled;                  /* that one, so the next is another */
+	}	*sides, *saved_sides;
 	uint8_t	line[4][256 * 4 + 8];    /* being filled */
 
 	/* walls in strips */
@@ -310,6 +374,7 @@ static struct
 	struct fh_rest
 	{
 		uint32_t	left, x, y;
+		uint32_t	row, end;        /* with a texture */
 	}	rest, saved_rest;                /* PLOTs of it still to come */
 	uint32_t	current, current_at;     /* tile of the PLOT under way, and where */
 
@@ -460,6 +525,11 @@ static uint32_t fh_ram_size (void)
 	return (GSU.nRamBanks > 1) ? 0x20000 : 0x10000;
 }
 
+static uint32_t fh_word (uint32_t at)
+{
+	return GSU.pvRam[at & 0xffff] | ((uint32_t) GSU.pvRam[(at + 1) & 0xffff] << 8);
+}
+
 /* Is this the first PLOT of a line of a polygon? */
 static int fh_line_starts (void)
 {
@@ -487,6 +557,42 @@ static int fh_line_starts (void)
 	return fh.loop_ok;
 }
 
+/* Fill the lines from y up to the next one, each from one finer pixel up to
+ * and including another.  All of it is between first and end. */
+static void fh_spans (uint32_t y, uint32_t bytes, uint32_t c, const int32_t *from, const int32_t *to, int32_t first, int32_t end)
+{
+	const int32_t	sc = fh.scale;
+	int32_t	col, j;
+
+	for (col = first / (8 * sc); col * 8 * sc <= end; col++)
+	{
+		const uint8_t	*tile = GSU.apvScreen[y >> 3] + GSU.x[col];
+		const size_t	at    = (size_t) (tile - GSU.pvRam);
+		const int32_t	x0    = col * 8 * sc;
+		uint32_t	id;
+		uint8_t	*out;
+
+		if (at + bytes > fh_ram_size())
+			continue;
+		id  = fh_own((uint32_t) (at >> 5), tile, bytes);
+		out = fh_pixels(id) + (y & 7) * sc * 8 * sc;
+		fh.fine[id] = 1;
+
+		for (j = 0; j < sc; j++, out += 8 * sc)
+		{
+			int32_t	a = from[j] - x0;
+			int32_t	b = to[j] - x0;
+
+			if (a < 0)
+				a = 0;
+			if (b > 8 * sc - 1)
+				b = 8 * sc - 1;
+			if (a <= b)
+				memset(out + a, (int) c, (size_t) (b - a + 1));
+		}
+	}
+}
+
 /* What the loop would do for this line and the ones between it and the next
  * if every coordinate had been multiplied. */
 static void fh_line (uint32_t y, uint32_t bytes, uint32_t c)
@@ -497,7 +603,7 @@ static void fh_line (uint32_t y, uint32_t bytes, uint32_t c)
 	const int32_t	l_slope = (int16_t) GSU.avReg[8];
 	const int32_t	r_slope = (int16_t) GSU.avReg[10];
 	const int32_t	last    = 256 * sc - 1;
-	int32_t	from[4], to[4], first = last, end = 0, j, col;
+	int32_t	from[4], to[4], first = last, end = 0, j;
 
 	for (j = 0; j < sc; j++)
 	{
@@ -533,33 +639,7 @@ static void fh_line (uint32_t y, uint32_t bytes, uint32_t c)
 			end = to[j];
 	}
 
-	for (col = first / (8 * sc); col * 8 * sc <= end; col++)
-	{
-		const uint8_t	*tile = GSU.apvScreen[y >> 3] + GSU.x[col];
-		const size_t	at    = (size_t) (tile - GSU.pvRam);
-		const int32_t	x0    = col * 8 * sc;
-		uint32_t	id;
-		uint8_t	*out;
-
-		if (at + bytes > fh_ram_size())
-			continue;
-		id  = fh_own((uint32_t) (at >> 5), tile, bytes);
-		out = fh_pixels(id) + (y & 7) * sc * 8 * sc;
-		fh.fine[id] = 1;
-
-		for (j = 0; j < sc; j++, out += 8 * sc)
-		{
-			int32_t	a = from[j] - x0;
-			int32_t	b = to[j] - x0;
-
-			if (a < 0)
-				a = 0;
-			if (b > 8 * sc - 1)
-				b = 8 * sc - 1;
-			if (a <= b)
-				memset(out + a, (int) c, (size_t) (b - a + 1));
-		}
-	}
+	fh_spans(y, bytes, c, from, to, first, end);
 }
 
 /* Is this a pixel of a line? */
@@ -701,6 +781,328 @@ void S9xFxHiresMark (void)
 	edge->up    = (GSU.avReg[10] & 0x8000) != 0;
 }
 
+/* An edge comes after the fill of the polygon before. */
+static uint32_t fh_polygon (void)
+{
+	if (fh.sides->filled)
+	{
+		fh.sides->filled = FALSE;
+		fh.sides->of++;
+	}
+	return fh.sides->of;
+}
+
+/* The STB of a line of an edge. */
+void S9xFxHiresSide (void)
+{
+	const uint32_t	pc   = (GSU.avReg[15] - 1) & 0xffff;
+	const uint32_t	at   = GSU.avReg[3] & 0xffff;
+	const uint8_t	*code = GSU.pvPrgBank + pc;
+	struct fh_side	*side;
+
+	if (code != fh.side)
+	{
+		fh.side    = code;
+		fh.side_ok = pc >= FH_SIDE_STB && pc <= 0xffff - sizeof(fh_side)
+			&& !memcmp(code - FH_SIDE_STB, fh_side, sizeof(fh_side));
+	}
+	if (!fh.side_ok)
+		return;
+	side        = &fh.sides->plain[at & (FH_SIDES - 1)];
+	side->x     = (int32_t) ((GSU.avReg[7] << 16) | (GSU.avReg[1] & 0xffff));
+	side->slope = (int32_t) ((GSU.avReg[9] << 16) | (GSU.avReg[4] & 0xffff));
+	side->at    = (uint32_t) (GSU.pvRamBank - GSU.pvRam) + at + 1;
+	side->of    = fh_polygon();
+}
+
+/* The edge of a line, if what is in the table comes from it.  An edge can be
+ * from the polygon before, where that had the same. */
+static const struct fh_side *fh_side_at (uint32_t at, int32_t width)
+{
+	const struct fh_side	*side = &fh.sides->plain[at & (FH_SIDES - 1)];
+	int32_t	x = side->x >> 16;
+
+	if (side->at != at + 1)
+		return NULL;
+	x = (x < 0) ? 0 : (x > width) ? width : x;
+	return (GSU.pvRam[at] == (uint8_t) x) ? side : NULL;
+}
+
+/* From where to where a line goes, in finer pixels. */
+static int fh_side_ends (const struct fh_side *l, const struct fh_side *r, int32_t width, int32_t j, int32_t *from, int32_t *to)
+{
+	const int32_t	sc = fh.scale;
+	const int64_t	a  = ((int64_t) l->x * sc + (int64_t) l->slope * j) >> 16;
+	const int64_t	b  = ((int64_t) r->x * sc + (int64_t) r->slope * j) >> 16;
+
+	*from = (a < 0) ? 0 : (a > width * sc) ? width * sc : (int32_t) a;
+	*to   = ((b < 0) ? 0 : (b > width * sc) ? width * sc : (int32_t) b) - 1;
+	return *from <= *to;
+}
+
+static void fh_side_line (uint32_t y, uint32_t bytes, uint32_t c, const struct fh_side *l, const struct fh_side *r, int32_t width)
+{
+	const int32_t	sc = fh.scale;
+	int32_t	from[4], to[4], first = 256 * 4, end = -1, j;
+
+	for (j = 0; j < sc; j++)
+	{
+		if (!fh_side_ends(l, r, width, j, &from[j], &to[j]))
+			continue;
+		if (first > from[j])
+			first = from[j];
+		if (end < to[j])
+			end = to[j];
+	}
+	if (end >= 0)
+		fh_spans(y, bytes, c, from, to, first, end);
+}
+
+/* The first PLOT of a line between two of them.  Lines that have no whole
+ * pixel are passed over by the loop, and done here with the one next to it. */
+static int fh_between_line (uint32_t x, uint32_t y, uint32_t bytes, uint32_t c)
+{
+	const uint32_t	r13   = GSU.avReg[13] & 0xffff;
+	const uint32_t	pc    = GSU.avReg[15] & 0xffff;
+	const uint32_t	at    = (uint32_t) (GSU.pvRamBank - GSU.pvRam) + ((GSU.avReg[3] - 2) & 0xffff);
+	const int32_t	left  = -(int32_t) (int16_t) GSU.avReg[8];     /* lines, with this one */
+	const uint8_t	*code = GSU.pvPrgBank + r13;
+	const struct fh_side	*l, *r, *a, *b;
+	const uint8_t	*table = GSU.pvRam + at;
+	int32_t	width, k;
+
+	if (pc != r13 && pc != ((r13 + 2) & 0xffff))
+		return FALSE;
+	if (code != fh.between)
+	{
+		fh.between    = code;
+		fh.between_ok = r13 >= FH_BETWEEN_AT && r13 <= 0xffff - 2
+			&& !memcmp(code - FH_BETWEEN_AT, fh_between, sizeof(fh_between));
+	}
+	if (!fh.between_ok || left < 1 || at < 512 || at + 512 > fh_ram_size())
+		return FALSE;
+	if (table[0] != x || (GSU.avReg[12] & 0xffff) + 1 != (uint32_t) table[1] - table[0])
+		return FALSE;
+
+	width = (int32_t) fh_word(FH_SIDE_WIDTH);
+	if (width > 256 || !(l = fh_side_at(at, width)) || !(r = fh_side_at(at + 1, width)))
+		return FALSE;
+	fh.sides->filled = TRUE;
+	fh_side_line(y, bytes, c, l, r, width);
+
+	for (k = 1; k <= (int32_t) y && table[-2 * k] >= table[1 - 2 * k]; k++)
+	{
+		a = fh_side_at(at - 2 * k, width);
+		b = fh_side_at(at + 1 - 2 * k, width);
+		if (!a || !b || a->of != l->of || b->of != r->of)
+			break;
+		fh_side_line(y - k, bytes, c, a, b, width);
+	}
+	for (k = 1; k < left && y + k < GSU.vScreenHeight && table[2 * k] >= table[1 + 2 * k]; k++)
+	{
+		a = fh_side_at(at + 2 * k, width);
+		b = fh_side_at(at + 1 + 2 * k, width);
+		if (!a || !b || a->of != l->of || b->of != r->of)
+			break;
+		fh_side_line(y + k, bytes, c, a, b, width);
+	}
+	return TRUE;
+}
+
+/* The first STW of a line of an edge with a texture. */
+void S9xFxHiresCorner (void)
+{
+	const uint32_t	r13   = GSU.avReg[13] & 0xffff;
+	const uint32_t	at    = GSU.avReg[11] & 0xffff;
+	const uint8_t	*code = GSU.pvPrgBank + r13;
+	struct fh_side	*side;
+
+	if ((GSU.avReg[15] & 0xffff) != r13 + 2)
+		return;
+	if (code != fh.corner)
+	{
+		fh.corner    = code;
+		fh.corner_ok = r13 >= 2 && r13 <= 0xffff - sizeof(fh_corner)
+			&& !memcmp(code - 2, fh_corner, sizeof(fh_corner));
+	}
+	if (!fh.corner_ok)
+		return;
+	side          = &fh.sides->textured[at / (FH_ROW_BYTES / 2) & (FH_CORNERS - 1)];
+	side->x       = (int32_t) ((GSU.avReg[7] << 16) | (GSU.avReg[0] & 0xffff));
+	side->slope   = (int32_t) ((GSU.avReg[9] << 16) | (GSU.avReg[4] & 0xffff));
+	side->u       = (uint16_t) GSU.avReg[1];
+	side->v       = (uint16_t) GSU.avReg[2];
+	side->u_slope = (int16_t) GSU.avReg[3];
+	side->v_slope = (int16_t) GSU.avReg[5];
+	side->at      = (uint32_t) (GSU.pvRamBank - GSU.pvRam) + at + 1;
+	side->of      = fh_polygon();
+}
+
+static const struct fh_side *fh_corner_at (uint32_t at)
+{
+	const struct fh_side	*side = &fh.sides->textured[(at & 0xffff) / (FH_ROW_BYTES / 2) & (FH_CORNERS - 1)];
+
+	return (side->at == at + 1 && fh_word(at) == (uint32_t) (side->x >> 16 & 0xffff)) ? side : NULL;
+}
+
+/* What a GETC there gives, or -1 if a PLOT does not show it. */
+static int32_t fh_texel (uint32_t at, uint32_t bytes)
+{
+	const uint32_t	option = GSU.vPlotOptionReg;
+	uint32_t	c = GSU.pvRomBank[at];
+
+	if (option & 0x04)
+		c = (c & 0xf0) | (c >> 4);
+	if (option & 0x08)
+		c = (GSU.vColorReg & 0xf0) | (c & 0x0f);
+	if (!(option & 0x01) && !((GSU.vMode == 1 || (option & 0x08)) ? c & 0x0f : c))
+		return -1;
+	if (bytes == 32 && !(option & 0x02))
+		c = (c & 0x0f) * 0x11;
+	return (int32_t) c;
+}
+
+/* A line and the ones between it and the next, with the texture taken at each
+ * finer pixel.  The console has the right side's place in it at the last pixel,
+ * not after it, and so has this from that pixel on. */
+static void fh_textured_line (uint32_t y, uint32_t bytes, const struct fh_side *l, const struct fh_side *r, int32_t width)
+{
+	const int32_t	sc   = fh.scale;
+	const int32_t	size = 8 * sc;
+	uint8_t	*row[32];
+	int32_t	j, k, x, from, to;
+
+	memset(row, 0, sizeof(row));
+	for (j = 0; j < sc; j++)
+	{
+		const int64_t	a = (int64_t) l->x * sc + (int64_t) l->slope * j;
+		int64_t	wide = (int64_t) (r->x - (int64_t) l->x) * sc + (int64_t) (r->slope - (int64_t) l->slope) * j - ((int64_t) sc << 16);
+		int32_t	step[2], at[2], low[2], high[2];         /* 8.16, from the left side on */
+		uint32_t	start[2], place = 0x10000;
+		int32_t	c = -1;
+
+		if (!fh_side_ends(l, r, width, j, &from, &to))
+			continue;
+		if (wide < (int64_t) sc << 16)
+			wide = (int64_t) sc << 16;
+		for (k = 0; k < 2; k++)
+		{
+			const int32_t	left  = k ? l->v + l->v_slope * j / sc : l->u + l->u_slope * j / sc;
+			const int32_t	right = k ? r->v + r->v_slope * j / sc : r->u + r->u_slope * j / sc;
+			const int32_t	total = (int32_t) (int16_t) (right - left) * 256;
+
+			start[k] = (uint32_t) left << 8;
+			low[k]   = (total < 0) ? total : 0;
+			high[k]  = (total < 0) ? 0 : total;
+			step[k]  = (int32_t) ((int64_t) total * 65536 / wide);
+			at[k]    = (int32_t) (step[k] * ((int64_t) from * 65536 - a) / 65536);
+		}
+		for (x = from; x <= to; )
+		{
+			const int32_t	col  = x / size;
+			const int32_t	last = ((col + 1) * size <= to) ? (col + 1) * size : to + 1;
+			uint8_t	*out;
+
+			if (!row[col])
+			{
+				const uint8_t	*tile = GSU.apvScreen[y >> 3] + GSU.x[col];
+				const size_t	in    = (size_t) (tile - GSU.pvRam);
+				uint32_t	id;
+
+				if (in + bytes > fh_ram_size())
+					return;
+				id       = fh_own((uint32_t) (in >> 5), tile, bytes);
+				row[col] = fh_pixels(id) + (y & 7) * sc * size;
+				fh.fine[id] = 1;
+			}
+			out = row[col] + j * size + (x - col * size);
+			for (; x < last; x++, out++)
+			{
+				const int32_t	u = (at[0] < low[0]) ? low[0] : (at[0] > high[0]) ? high[0] : at[0];
+				const int32_t	v = (at[1] < low[1]) ? low[1] : (at[1] > high[1]) ? high[1] : at[1];
+				const uint32_t	next = ((start[1] + (uint32_t) v) >> 8 & 0xff00) | ((start[0] + (uint32_t) u) >> 16 & 0xff);
+
+				at[0] += step[0];
+				at[1] += step[1];
+				if (next != place)
+				{
+					place = next;
+					c     = fh_texel(place, bytes);
+				}
+				if (c >= 0)
+					*out = (uint8_t) c;
+			}
+		}
+	}
+}
+
+/* Does the console draw nothing of it? */
+static int fh_row_is_empty (uint32_t at, int32_t width)
+{
+	const int32_t	from = (int16_t) fh_word(at);
+
+	return from >= width || (int16_t) fh_word(at + FH_ROW_BYTES / 2) <= ((from < 0) ? 0 : from);
+}
+
+static int fh_textured_start (uint32_t x, uint32_t y, uint32_t bytes)
+{
+	const uint32_t	r13   = GSU.avReg[13] & 0xffff;
+	const uint32_t	pc    = GSU.avReg[15] & 0xffff;
+	const uint32_t	at    = (uint32_t) (GSU.pvRamBank - GSU.pvRam) + ((GSU.avReg[3] - FH_ROW_BYTES) & 0xffff);
+	const int32_t	left  = (int32_t) (GSU.avReg[10] & 0xffff);     /* lines, with this one */
+	const uint32_t	end   = x + (GSU.avReg[12] & 0xffff);
+	const uint8_t	*code = GSU.pvPrgBank + r13;
+	const struct fh_side	*l, *r, *a, *b;
+	int32_t	width, k;
+
+	if (pc != r13 && pc != ((r13 + 14) & 0xffff))
+		return FALSE;
+	if (code != fh.textured)
+	{
+		fh.textured    = code;
+		fh.textured_ok = r13 >= 2 && r13 <= 0xffff - sizeof(fh_textured)
+			&& !memcmp(code - 2, fh_textured, sizeof(fh_textured));
+	}
+	if (!fh.textured_ok || left > 256 || (at & 0xffff) < 256 * FH_ROW_BYTES / 8 || at + 256 * FH_ROW_BYTES > fh_ram_size())
+		return FALSE;
+	/* Pixels that are not there have no PLOT, so this can be any of them. */
+	if (fh.rest.row == at && fh.rest.end == end + 1 && fh.rest.y == y && x > fh.rest.x)
+	{
+		fh.rest.x = x;
+		return TRUE;
+	}
+
+	width = (int32_t) fh_word(FH_SIDE_WIDTH);
+	l     = fh_corner_at(at);
+	r     = fh_corner_at(at + FH_ROW_BYTES / 2);
+	if (width > 256 || !l || !r)
+		return FALSE;
+	fh.sides->filled = TRUE;
+	fh.rest.row = at;
+	fh.rest.end = end + 1;
+	fh.rest.x   = x;
+	fh.rest.y   = y;
+	fh_textured_line(y, bytes, l, r, width);
+
+	for (k = 1; k <= (int32_t) y && (uint32_t) (k * FH_ROW_BYTES) <= (at & 0xffff) && fh_row_is_empty(at - k * FH_ROW_BYTES, width); k++)
+	{
+		a = fh_corner_at(at - k * FH_ROW_BYTES);
+		b = fh_corner_at(at - k * FH_ROW_BYTES + FH_ROW_BYTES / 2);
+		if (!a || !b || a->of != l->of || b->of != r->of)
+			break;
+		fh_textured_line(y - k, bytes, a, b, width);
+	}
+	for (k = 1; k < left && y + k < GSU.vScreenHeight && fh_row_is_empty(at + k * FH_ROW_BYTES, width); k++)
+	{
+		a = fh_corner_at(at + k * FH_ROW_BYTES);
+		b = fh_corner_at(at + k * FH_ROW_BYTES + FH_ROW_BYTES / 2);
+		if (!a || !b || a->of != l->of || b->of != r->of)
+			break;
+		fh_textured_line(y + k, bytes, a, b, width);
+	}
+	return TRUE;
+}
+
 /* The first PLOT of a line of the fill: do the line, and the ones between it
  * and the next, with the edges as they are there.  Not if what the game has
  * in its buffer does not come from the edges that were seen. */
@@ -812,11 +1214,6 @@ static int fh_fill_line (uint32_t y, uint32_t bytes)
 /* ---------------------------------------------------------------- */
 /* walls in strips                                                  */
 /* ---------------------------------------------------------------- */
-
-static uint32_t fh_word (uint32_t at)
-{
-	return GSU.pvRam[at & 0xffff] | ((uint32_t) GSU.pvRam[(at + 1) & 0xffff] << 8);
-}
 
 /* The sine of an angle that has 0x10000 for all around, 2.14. */
 static int32_t fh_sine (uint32_t angle)
@@ -1764,7 +2161,19 @@ void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
 		fh_line(y, bytes, c);
 		drawn = TRUE;
 	}
-	else if (!x && S9xFxHiresMarks && fh_fill_line(y, bytes))
+	else if (S9xFxHiresMarks == 2 && fh_between_line(x, y, bytes, c))
+	{
+		fh.rest.left = GSU.avReg[12] & 0xffff;
+		fh.rest.x    = x + 1;
+		fh.rest.y    = y;
+		drawn        = TRUE;
+	}
+	else if (S9xFxHiresMarks == 2 && fh_textured_start(x, y, bytes))
+	{
+		fh.rest.left = 0;
+		drawn        = TRUE;
+	}
+	else if (!x && S9xFxHiresMarks == 1 && fh_fill_line(y, bytes))
 	{
 		fh.rest.left = (GSU.avReg[12] & 0xffff) * 4 - 1;
 		fh.rest.x    = 1;
@@ -1912,8 +2321,10 @@ void S9xFxHiresStateSaved (void)
 	fh_hand_over(fh.saved_vram, fh.vram, FH_VRAM_TILES);
 	fh.saved_rest  = fh.rest;
 	fh.saved_third = fh.third;
-	if (S9xFxHiresMarks)
+	if (S9xFxHiresMarks == 1)
 		fh_copy_edges(fh.saved_edges, fh.edges);
+	else if (S9xFxHiresMarks == 2)
+		memcpy(fh.saved_sides, fh.sides, sizeof(*fh.sides));
 	fh.saved      = TRUE;
 }
 
@@ -1930,8 +2341,10 @@ void S9xFxHiresStateLoaded (void)
 	fh.rest     = fh.saved_rest;
 	fh.third    = fh.saved_third;
 	fh.third_ok = FALSE;
-	if (S9xFxHiresMarks)
+	if (S9xFxHiresMarks == 1)
 		fh_copy_edges(fh.edges, fh.saved_edges);
+	else if (S9xFxHiresMarks == 2)
+		memcpy(fh.sides, fh.saved_sides, sizeof(*fh.sides));
 
 	/* A tile that was found empty while there was nothing finer for it is
 	   left out by the renderer, and stays decoded over a load. */
@@ -2388,6 +2801,8 @@ static void fh_free (void)
 	free(fh.frame);
 	free(fh.edges);
 	free(fh.saved_edges);
+	free(fh.sides);
+	free(fh.saved_sides);
 	free(fh.walls);
 	fh.pixels      = NULL;
 	fh.key         = NULL;
@@ -2401,6 +2816,8 @@ static void fh_free (void)
 	fh.frame       = NULL;
 	fh.edges       = NULL;
 	fh.saved_edges = NULL;
+	fh.sides       = NULL;
+	fh.saved_sides = NULL;
 	fh.walls       = NULL;
 }
 
@@ -2496,6 +2913,11 @@ void S9xFxHiresDetect (void)
 		fh.supported = TRUE;
 	else if (fh_find(fh_fill, sizeof(fh_fill)))
 		fh.supported = fh.marks = TRUE;
+	else if (fh_find(fh_between, sizeof(fh_between)) && fh_find(fh_side, sizeof(fh_side)))
+	{
+		fh.supported = TRUE;
+		fh.marks     = 2;
+	}
 	else if ((fh.strips = fh_find_strips()) != NULL)
 	{
 		fh.supported = TRUE;
@@ -2547,16 +2969,22 @@ int S9xFxHiresSetScale (int scale)
 	fh.under       = (uint16_t *) malloc(screen * sizeof(uint16_t));
 	fh.under_depth = (uint8_t *) malloc(screen);
 	fh.frame       = (uint16_t *) malloc((size_t) 256 * FH_LINES * scale * scale * sizeof(uint16_t));
-	if (fh.marks)
+	if (fh.marks == 1)
 	{
 		fh.edges       = (struct fh_edges *) calloc(1, sizeof(*fh.edges));
 		fh.saved_edges = (struct fh_edges *) calloc(1, sizeof(*fh.saved_edges));
+	}
+	if (fh.marks == 2)
+	{
+		fh.sides       = (struct fh_sides *) calloc(1, sizeof(*fh.sides));
+		fh.saved_sides = (struct fh_sides *) calloc(1, sizeof(*fh.saved_sides));
 	}
 	if (fh.strips)
 		fh.walls = (struct fh_walls *) malloc(sizeof(*fh.walls));
 	if (!fh.pixels || !fh.key || !fh.key_bytes || !fh.fine || !fh.refs || !fh.unused || !fh.born
 			|| !fh.under || !fh.under_depth || !fh.frame
-			|| (fh.marks && (!fh.edges || !fh.saved_edges)) || (fh.strips && !fh.walls))
+			|| (fh.marks == 1 && (!fh.edges || !fh.saved_edges))
+			|| (fh.marks == 2 && (!fh.sides || !fh.saved_sides)) || (fh.strips && !fh.walls))
 	{
 		fh_free();
 		return 1;
@@ -2581,6 +3009,11 @@ int S9xFxHiresSetScale (int scale)
 	fh.stroke     = NULL;
 	fh.mark       = NULL;
 	fh.fill       = NULL;
+	fh.side       = NULL;
+	fh.between    = NULL;
+	fh.corner     = NULL;
+	fh.textured   = NULL;
+	fh.rest.end   = 0;
 	fh.third      = 0;
 	fh.third_ok   = FALSE;
 	fh.rest.left  = 0;

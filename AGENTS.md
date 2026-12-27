@@ -122,6 +122,15 @@ the frames and samples must come out exactly as if it had not.
   own. The edges are noted at each SBK that marks one (`S9xFxHiresMark`) and
   the line is done again from them at the fill's first PLOT, if together they
   give what is in the buffer. They go along with a state, as the buffer does.
+- **Dirt Racer goes down each edge into a table first**, two bytes a line, or
+  twelve with the place in the texture if it has one (`fh_side`,
+  `fh_corner`). What is written is rounded, but the registers have the rest
+  at that moment, and it is noted there (`S9xFxHiresSide`,
+  `S9xFxHiresCorner`). A line with no whole pixel has no PLOT, so it is drawn
+  with the line next to it; without those there are gaps between polygons
+  that share an edge. Such a row must be of the same walk down the edge as
+  that line, as there can be older ones in the table; a line with pixels need
+  not be of this polygon's, since it can use an edge of the one before.
 - **Doom's walls are strips two pixels wide**, in lists in GSU RAM that are
   whole when the first wall is drawn, and so is the one of the floors,
   ceilings and sky (`fh_read_planes`). All of a third of the screen is made

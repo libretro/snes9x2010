@@ -25,7 +25,8 @@
 /* Nonzero while the drawing is followed.  All a game without it, or with the
  * option off, costs is testing this where a frame's work is set up. */
 extern int S9xFxHiresOn;
-/* And that the game marks its edges in a buffer first, with SBK. */
+/* And that the game marks its edges first: 1 in a buffer, with SBK, 2 in a
+ * table, with STB (R3) or STW (R11). */
 extern int S9xFxHiresMarks;
 
 /* Whether the game that is loaded has the loop. */
@@ -41,8 +42,10 @@ void S9xFxHiresDeinit (void);
 /* GSU: around each PLOT that writes to the tile at `tile`. */
 void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile);
 void S9xFxHiresPlotAfter (uint32_t y, const uint8_t *tile);
-/* Before an SBK. */
+/* Before an SBK, before an STB (R3) and before an STW (R11). */
 void S9xFxHiresMark (void);
+void S9xFxHiresSide (void);
+void S9xFxHiresCorner (void);
 
 /* DMA of count bytes of GSU RAM to VRAM, in order. */
 void S9xFxHiresDMA (uint8_t bank, uint16_t addr, uint16_t vma, uint32_t count);

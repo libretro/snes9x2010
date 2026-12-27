@@ -7,6 +7,9 @@
  * loop with every coordinate multiplied, which is what each picture has to
  * match, pixel for pixel, through flips, clipping and what is in front.
  *
+ * Triangles are also done by way of a table with the sides of each line, plain
+ * and with a texture, over the screen's sides and down to less than a pixel.
+ *
  * Walls that are drawn in strips are made up as the console has them, a list
  * in GSU RAM with everything rounded, from walls that are known exactly.  What
  * is drawn has to be those within a pixel and a half of the finer ones, but for
@@ -45,6 +48,7 @@ uint8_t	brightness_cap[64];
 
 static uint8_t	ram[0x20000], vram[0x10000], rom[0x10000];
 static uint8_t	truth[ROWS * 8 * 4][COLS * 8 * 4], kept[ROWS * 8 * 4][COLS * 8 * 4];
+static uint8_t	unsure[ROWS * 8 * 4][COLS * 8 * 4];
 static uint8_t	ram_kept[0x20000];
 static uint16_t	screen[WIDE * 240], colors[256 + 128];
 static uint8_t	zbuffer[WIDE * 240];
@@ -96,7 +100,7 @@ static uint8_t value (void)
 {
 	if (depth == 8 || GSU.vPlotOptionReg)
 		return (uint8_t) GSU.vColorReg;
-	return (uint8_t) (GSU.vColorReg * 0x11);
+	return (uint8_t) ((GSU.vColorReg & 15) * 0x11);
 }
 
 static void one_pixel (uint32_t x, uint32_t y)
@@ -334,6 +338,237 @@ static void filled (int broken)
 	}
 }
 
+/* The way of a table with both sides of each line, plain or with a texture.
+ * The truth is each finer pixel's place in the triangle, straight from the
+ * corners; `unsure` are those where the texture is just about to change. */
+#define TABLE  0x2ee
+static uint8_t	sheet[0x10000];
+struct corner { int32_t x, y, u, v; };
+struct chain { int32_t x, u, v, slope, us, vs, y; };
+
+static void put16 (uint32_t at, int32_t v)
+{
+	ram[at]     = (uint8_t) v;
+	ram[at + 1] = (uint8_t) (v >> 8);
+}
+
+static void walk (const struct corner *a, const struct corner *b, int side, int textured, struct chain *by_line)
+{
+	const int32_t	dy = b->y - a->y;
+	const int32_t	slope = dy ? (b->x - a->x) * (16384 / dy) * 4 : 0;
+	int32_t	k, x = a->x * 65536, u = a->u, v = a->v;
+	const int32_t	us = dy ? (b->u - a->u) / dy : 0, vs = dy ? (b->v - a->v) / dy : 0;
+
+	for (k = 0; k < dy; k++, x += slope, u += us, v += vs)
+	{
+		struct chain	*c = &by_line[(a->y + k) * 2 + side];
+
+		c->x = a->x; c->slope = slope; c->y = a->y;
+		c->u = a->u; c->v = a->v; c->us = us; c->vs = vs;
+		GSU.avReg[7] = (x >> 16) & 0xffff;
+		GSU.avReg[9] = (slope >> 16) & 0xffff;
+		GSU.avReg[4] = slope & 0xffff;
+		if (textured)
+		{
+			const uint32_t	at = TABLE + (a->y + k) * 12 + side * 6;
+
+			GSU.avReg[0]  = x & 0xffff;
+			GSU.avReg[1]  = u & 0xffff;
+			GSU.avReg[2]  = v & 0xffff;
+			GSU.avReg[3]  = us & 0xffff;
+			GSU.avReg[5]  = vs & 0xffff;
+			GSU.avReg[11] = at;
+			GSU.avReg[13] = 0xc002;
+			GSU.avReg[15] = 0xc004;
+			S9xFxHiresCorner();
+			put16(at,     x >> 16);
+			put16(at + 2, u);
+			put16(at + 4, v);
+		}
+		else
+		{
+			const uint32_t	at = TABLE + (a->y + k) * 2 + side;
+			int32_t	w = x >> 16;
+
+			GSU.avReg[1]  = x & 0xffff;
+			GSU.avReg[3]  = at;
+			GSU.avReg[15] = 0xc100 + FH_SIDE_STB + 1;
+			S9xFxHiresSide();
+			ram[at] = (uint8_t) ((w < 0) ? 0 : (w > COLS * 8) ? COLS * 8 : w);
+		}
+	}
+}
+
+static int opaque (void)
+{
+	return GSU.vMode == 1 ? (GSU.vColorReg & 15) != 0 : GSU.vColorReg != 0;
+}
+
+static void triangle (int textured)
+{
+	static struct chain	by_line[(ROWS * 8 + 1) * 2];
+	uint8_t	drawn[ROWS * 8 + 1];
+	static struct corner	last[3];
+	static int	last_side, last_textured = -1;
+	struct corner	c[3], t;
+	int	again;
+	int32_t	i, j, y, x, left, first = -1, bottom, side;
+
+	if (textured < 0)
+	{
+		/* the table is not as it was left */
+		last_textured = -1;
+		return;
+	}
+	color();
+	if (textured && GSU.vPlotOptionReg && rnd(2))
+		GSU.vPlotOptionReg = 0;
+	for (i = 0; i < 3; i++)
+	{
+		c[i].x = (int32_t) rnd(320) - 48;
+		c[i].y = rnd(ROWS * 8 + 1);
+		c[i].u = rnd(64 * 256);
+		c[i].v = rnd(64 * 256);
+	}
+	if (!rnd(3))              /* a sliver */
+	{
+		c[1].x = c[0].x + (int32_t) rnd(5) - 2;
+		c[1].y = c[0].y;
+	}
+	for (i = 0; i < 2; i++)
+		for (j = 0; j < 2; j++)
+			if (c[j].y > c[j + 1].y)
+			{
+				t        = c[j];
+				c[j]     = c[j + 1];
+				c[j + 1] = t;
+			}
+	/* or one with the long edge of the last, which is not walked again */
+	again = textured == last_textured && last[2].y > last[0].y && !rnd(4);
+	if (again)
+	{
+		c[0]   = last[0];
+		c[2]   = last[2];
+		c[1].y = c[0].y + rnd(c[2].y - c[0].y + 1);
+	}
+	bottom = c[2].y;
+	side   = (c[1].x - c[0].x) * (c[2].y - c[0].y) > (c[2].x - c[0].x) * (c[1].y - c[0].y);
+	if (again && side != last_side)
+		again = FALSE;
+	last_side     = side;
+	last_textured = textured;
+	memcpy(last, c, sizeof(last));
+	memset(drawn, 0, sizeof(drawn));
+	if (!again)
+		walk(&c[0], &c[2], !side, textured, by_line);
+	walk(&c[0], &c[1], side,  textured, by_line);
+	walk(&c[1], &c[2], side,  textured, by_line);
+
+	if (!rnd(4))
+	{
+		S9xFxHiresStateSaved();
+		memset(fh.sides, 0x55, sizeof(*fh.sides));
+		S9xFxHiresStateLoaded();
+	}
+
+	for (y = c[0].y; y < bottom; y++)
+	{
+		GSU.avReg[2] = y;
+		if (textured)
+		{
+			const uint32_t	at = TABLE + y * 12;
+			const int32_t	from = (int16_t) fh_word(at), to = (int16_t) fh_word(at + 6), n = to - from - 1;
+			const int32_t	u = fh_word(at + 2), v = fh_word(at + 4);
+
+			if (n < 0 || to <= 0 || from >= COLS * 8)
+			{
+				drawn[y] = 2;
+				continue;
+			}
+			GSU.avReg[3]  = at + 12;
+			GSU.avReg[10] = bottom - y;
+			GSU.avReg[13] = 0xc202;
+			for (x = from; x < to && x < COLS * 8; x++)
+			{
+				if (x < 0)
+					continue;
+				GSU.vColorReg = sheet[((v + (n ? ((int32_t) fh_word(at + 10) - v) * (x - from) / n : 0)) & 0xff00)
+					| ((u + (n ? ((int32_t) fh_word(at + 8) - u) * (x - from) / n : 0)) >> 8 & 0xff)];
+				GSU.avReg[1]  = x;
+				GSU.avReg[12] = ((to < COLS * 8) ? to : COLS * 8) - x - 1;
+				GSU.avReg[15] = 0xc202 + (GSU.avReg[12] ? 0 : 14);
+				if (!opaque())
+					continue;
+				drawn[y] = 1;
+				plot(x, y);
+			}
+		}
+		else
+		{
+			const uint32_t	at = TABLE + y * 2;
+
+			if (ram[at] >= ram[at + 1])
+			{
+				drawn[y] = 2;
+				continue;
+			}
+			drawn[y]      = 1;
+			GSU.avReg[3]  = at + 2;
+			GSU.avReg[8]  = (y - bottom) & 0xffff;
+			GSU.avReg[13] = 0xc300 + FH_BETWEEN_AT;
+			for (x = ram[at]; x < ram[at + 1]; x++)
+			{
+				GSU.avReg[1]  = x;
+				GSU.avReg[12] = ram[at + 1] - x - 1;
+				GSU.avReg[15] = GSU.avReg[13] + (GSU.avReg[12] ? 0 : 2);
+				plot(x, y);
+			}
+		}
+	}
+
+	/* a line without a pixel comes with one that has some */
+	for (y = c[0].y + 1; y < bottom; y++)
+		if (drawn[y] == 2 && drawn[y - 1] == 1)
+			drawn[y] = 1;
+	for (y = bottom - 2; y >= c[0].y; y--)
+		if (drawn[y] == 2 && drawn[y + 1] == 1)
+			drawn[y] = 1;
+
+	for (y = c[0].y; y < bottom; y++)
+		for (j = 0; j < sc && drawn[y] == 1; j++)
+		{
+			const struct chain	*l = &by_line[y * 2], *r = &by_line[y * 2 + 1];
+			const double	lx = l->x * (double) sc + l->slope / 65536.0 * ((y - l->y) * sc + j);
+			const double	rx = r->x * (double) sc + r->slope / 65536.0 * ((y - r->y) * sc + j);
+			const double	lu = l->u + l->us * (y - l->y + j / (double) sc), lv = l->v + l->vs * (y - l->y + j / (double) sc);
+			const double	ru = r->u + r->us * (y - r->y + j / (double) sc), rv = r->v + r->vs * (y - r->y + j / (double) sc);
+
+			for (x = (int32_t) floor(lx); x < (int32_t) floor(rx); x++)
+			{
+				double	at = (x - lx) / ((rx - lx - sc < sc) ? sc : rx - lx - sc), u, v, off = 6;
+				uint8_t	was = GSU.vColorReg;
+				int	near;
+
+				if (x < 0 || x >= COLS * 8 * sc)
+					continue;
+				at = (at < 0) ? 0 : (at > 1) ? 1 : at;
+				u  = lu + (ru - lu) * at;
+				v  = lv + (rv - lv) * at;
+				near = textured && (fmod(u, 256) < off || fmod(u, 256) > 256 - off || fmod(v, 256) < off || fmod(v, 256) > 256 - off);
+				if (textured)
+					GSU.vColorReg = sheet[((int) (v / 256) & 255) * 256 + ((int) (u / 256) & 255)];
+				if (!textured || opaque())
+				{
+					truth[y * sc + j][x]  = value();
+					unsure[y * sc + j][x] = near;
+				}
+				else
+					unsure[y * sc + j][x] |= near;
+				GSU.vColorReg = was;
+			}
+		}
+}
+
 static void scene (int n)
 {
 	while (n--)
@@ -493,6 +728,8 @@ static void check (const char *what, int plain)
 				tx = size - 1 - tx;
 			if (fy[col][row])
 				ty = size - 1 - ty;
+			if (unsure[row * size + ty][col * size + tx])
+				continue;
 			if (plain || fh.under_depth[at] >= GFX.Z1)
 				want = screen[at];
 			else
@@ -514,6 +751,38 @@ static void check (const char *what, int plain)
 		printf("FAIL %s, %dx, %d bits: %u pixels differ, %u finer tiles\n", what, sc, depth, bad, finer);
 		failed = 1;
 	}
+}
+
+static void tables (int rounds)
+{
+	uint32_t	i;
+	int	round, n;
+
+	for (i = 0; i < sizeof(sheet); i++)
+		sheet[i] = rnd(6) ? (uint8_t) rnd(256) : 0;
+	memcpy(rom + 0xc000, fh_corner,   sizeof(fh_corner));
+	memcpy(rom + 0xc100, fh_side,     sizeof(fh_side));
+	memcpy(rom + 0xc200, fh_textured, sizeof(fh_textured));
+	memcpy(rom + 0xc300, fh_between,  sizeof(fh_between));
+	GSU.pvRamBank = ram;
+	GSU.pvRomBank = sheet;
+	fh.marks      = 2;
+	S9xFxHiresSetScale(1);
+	S9xFxHiresSetScale(sc);
+	for (round = 0; round < rounds; round++)
+	{
+		clear(rnd(3) ? 0 : 1 + rnd(15));
+		put16(FH_SIDE_WIDTH, COLS * 8);
+		memset(unsure, 0, sizeof(unsure));
+		triangle(-1);
+		for (n = 1 + rnd(8); n; n--)
+			triangle(rnd(2));
+		send();
+		check("sides in a table", 0);
+	}
+	memset(unsure, 0, sizeof(unsure));
+	memset(ram, 0, BASE);
+	fh.marks = 1;
 }
 
 static void run (int rounds)
@@ -541,6 +810,8 @@ static void run (int rounds)
 		failed = 1;
 		return;
 	}
+	if (!rounds)
+		return;
 
 	seen = 0;
 	while (rounds--)
@@ -1304,6 +1575,20 @@ static void reuse (int rounds)
 	S9xFxHiresSetScale(1);
 }
 
+/* What comes after has the same random numbers with this and without. */
+static void run_tables (int rounds)
+{
+	const uint32_t	kept_seed = seed;
+
+	for (depth = 4; depth <= 8; depth += 4)
+		for (sc = 2; sc <= 4; sc += 2)
+		{
+			run(0);
+			tables(rounds);
+		}
+	seed = kept_seed;
+}
+
 int main (int argc, char **argv)
 {
 	const int	rounds = argc > 1 ? atoi(argv[1]) : 40;
@@ -1338,7 +1623,20 @@ int main (int argc, char **argv)
 		printf("FAIL the edges not found\n");
 		return 1;
 	}
+	memset(rom + 0x8000, 0, sizeof(fh_fill));
+	memcpy(rom + 0x8000, fh_between, sizeof(fh_between));
+	memcpy(rom + 0x8100, fh_side, sizeof(fh_side));
+	Memory.CalculatedSize = 0x8100 + sizeof(fh_side);
+	S9xFxHiresDetect();
+	if (!S9xFxHiresSupported() || fh.marks != 2)
+	{
+		printf("FAIL the table not found\n");
+		return 1;
+	}
+	memset(rom + 0x8100, 0, sizeof(fh_side));
+	memset(rom + 0x8000, 0, sizeof(fh_between));
 	memcpy(rom + 0x8000, fh_loop, sizeof(fh_loop));
+	fh.marks = 1;
 
 	for (i = 1; i < 256; i++)
 		colors[i] = (uint16_t) rnd(0x10000);
@@ -1360,6 +1658,7 @@ int main (int argc, char **argv)
 	for (depth = 4; depth <= 8; depth += 4)
 		for (sc = 2; sc <= 4; sc += 2)
 			run(rounds);
+	run_tables(rounds);
 	depth = 8;
 	for (sc = 2; sc <= 4; sc += 2)
 		walls(rounds * 5);
