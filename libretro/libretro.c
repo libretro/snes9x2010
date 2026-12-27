@@ -189,6 +189,7 @@
 #include <vfs/vfs_hybrid.h>
 #include "libretro_core_options.h"
 #include "hdpack.h"
+#include "fxhires.h"
 
 #ifdef _3DS
 void* linearMemAlign(size_t size, size_t alignment);
@@ -288,6 +289,7 @@ static bool audio_hard_disabled;
    raised when MSU1 is actually present. */
 #define MSU1_ENHANCED_RATE 44100
 static bool threaded_ppu_pref = false;
+static int superfx_resolution_pref = 1;
 static bool msu1_enhanced_pref    = true;
 static bool msu1_enhanced_latched = false;
 
@@ -601,6 +603,12 @@ static void check_variables(bool first_run)
 			reset_sfx = true;
 		}
 	}
+
+	var.key = "snes9x_2010_superfx_resolution";
+	var.value = NULL;
+	superfx_resolution_pref = 1;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+		superfx_resolution_pref = (var.value[0] == '4') ? 4 : (var.value[0] == '2') ? 2 : 1;
 
 	var.key = "snes9x_2010_superfx_cycle_accuracy";
 	var.value = NULL;
@@ -1314,6 +1322,28 @@ static float get_aspect_ratio(unsigned width, unsigned height)
 	return (float)num / (float)den;
 }
 
+/* SuperFX polygon resolution.  An HD pack or an NTSC filter has the last
+   word on what is shown, so with either there is nothing to draw it for.
+   Returns true if the scale is not what it was. */
+static bool update_superfx_resolution(void)
+{
+	const int before = S9xFxHiresScale();
+	const int wanted = (snes_ntsc_filter || S9xHdPackRecording()) ? 1 : superfx_resolution_pref;
+
+#if defined(HAVE_THREADS)
+	/* GSU RAM reaches VRAM on this thread, and what is drawn next to it is
+	   not among what a recorded span takes along. */
+	if (wanted > 1 && S9xFxHiresSupported())
+		S9xRenderThreadStop();
+#endif
+	S9xFxHiresSetScale(wanted);
+#if defined(HAVE_THREADS)
+	if (before > 1 && S9xFxHiresScale() == 1 && threaded_ppu_pref && !S9xHdPackRecording())
+		S9xRenderThreadStart();
+#endif
+	return S9xFxHiresScale() != before;
+}
+
 static void update_geometry(void)
 {
 	struct retro_system_av_info av_info;
@@ -1337,6 +1367,13 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
 		info->geometry.base_height *= hd_scale;
 		info->geometry.max_width   *= hd_scale;
 		info->geometry.max_height  *= hd_scale;
+	}
+	else if (S9xFxHiresScale() > 1)
+	{
+		const unsigned scale = (unsigned) S9xFxHiresScale();
+		info->geometry.base_width  *= scale;
+		info->geometry.base_height *= scale;
+		info->geometry.max_height  *= scale;
 	}
 	info->geometry.aspect_ratio = get_aspect_ratio(width, height);
 
@@ -1491,6 +1528,7 @@ void retro_init(void)
 void retro_deinit(void)
 {
 	S9xHdPackDeinit();
+	S9xFxHiresDeinit();
 
 	/* If the user closes content with pause-on-menu disabled, retro_deinit
 	   can fire while a frame is mid-render and GFX.Screen still points at
@@ -1718,7 +1756,7 @@ static void sw_fb_acquire_internal(unsigned width, unsigned height)
 	sw_fb_grew   = false;
 
 	if (!libretro_supports_sw_fb || !IPPU.RenderThisFrame || snes_ntsc_filter
-			|| S9xHdPackActive())
+			|| S9xHdPackActive() || S9xFxHiresOn)
 		return;
 	if (width == 0 || height == 0)
 		return;
@@ -1830,7 +1868,14 @@ void retro_run(void)
 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated)
 	{
 		check_variables(false);
-		update_geometry();
+		if (update_superfx_resolution())
+		{
+			struct retro_system_av_info av_info;
+			retro_get_system_av_info(&av_info);
+			environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &av_info);
+		}
+		else
+			update_geometry();
 	}
 
 	okay = (environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &result));
@@ -1947,6 +1992,7 @@ bool retro_serialize(void *data, size_t size)
 
 	if (S9xFreezeGame() == FALSE)
 		return FALSE;
+	S9xFxHiresStateSaved();
 
 	return TRUE;
 }
@@ -1959,6 +2005,7 @@ bool retro_unserialize(const void * data, size_t size)
 
 	if (S9xUnfreezeGame() == FALSE)
 		return FALSE;
+	S9xFxHiresStateLoaded();
 
 	return TRUE;
 }
@@ -2174,6 +2221,9 @@ bool retro_load_game(const struct retro_game_info *game)
 		libretro_supports_sw_fb = false;
 	}
 
+	S9xFxHiresDetect();
+	update_superfx_resolution();
+
 	msu1_latch_playback_rate();
 
 #if defined(HAVE_THREADS)
@@ -2181,7 +2231,7 @@ bool retro_load_game(const struct retro_game_info *game)
 	   runs before the frontend has answered for any of them.  An HD
 	   pack's hooks read GFX as each tile is drawn, so with one loaded
 	   the drawing stays on this thread. */
-	if (threaded_ppu_pref && !S9xHdPackRecording())
+	if (threaded_ppu_pref && !S9xHdPackRecording() && !S9xFxHiresOn)
 		S9xRenderThreadStart();
 #endif
 
@@ -2344,6 +2394,7 @@ void retro_unload_game (void)
 	S9xRenderThreadStop();
 #endif
 	S9xHdPackDeinit();
+	S9xFxHiresDeinit();
 	/* See retro_deinit: with pause-on-menu disabled the frontend may
 	   tear down while a frame is mid-render. Unwind any active sw_fb
 	   redirect so subsequent code (including a re-load_game without an
@@ -2530,6 +2581,15 @@ void S9xDeinitUpdate(int width, int height)
 		uint16_t *hd_frame = S9xHdPackComposite(width, height, &hd_w, &hd_h, &hd_pitch);
 		if (hd_frame)
 			video_cb(hd_frame, hd_w, hd_h, hd_pitch);
+		else
+			video_cb(GFX.Screen, width, height, GFX.Pitch);
+	}
+	else if (S9xFxHiresOn)
+	{
+		int fx_w, fx_h, fx_pitch;
+		const uint16_t *fx_frame = S9xFxHiresPresent(width, height, &fx_w, &fx_h, &fx_pitch);
+		if (fx_frame)
+			video_cb(fx_frame, fx_w, fx_h, fx_pitch);
 		else
 			video_cb(GFX.Screen, width, height, GFX.Pitch);
 	}

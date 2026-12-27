@@ -253,6 +253,21 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "legacy"
    },
    {
+      "snes9x_2010_superfx_resolution",
+      "SuperFX Polygon Resolution",
+      NULL,
+      "Draw the polygons of Star Fox, Star Fox 2, Stunt Race FX and Vortex at two or four times the resolution. Sprites, backgrounds and other pixels stay as they are, and so do the games' speed and save states. Other games are not affected. Has no effect with an NTSC filter or an HD texture pack, and draws without the PPU thread.",
+      NULL,
+      "video",
+      {
+         { "1x", "1x (Native)" },
+         { "2x", NULL },
+         { "4x", NULL },
+         { NULL, NULL },
+      },
+      "1x"
+   },
+   {
       "snes9x_2010_superfx_cycle_accuracy",
       "SuperFX Cycle Accuracy",
       NULL,

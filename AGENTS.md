@@ -94,6 +94,23 @@ the frames and samples must come out exactly as if it had not.
 - **Time it with `framehash --bench` by the wall figure.** The CPU figure
   adds both threads together.
 
+## SuperFX polygon resolution
+
+- **The game sees nothing of it.** `src/fxhires.c` keeps a finer drawing next
+  to GSU RAM; no register, cycle, byte of memory or state differs with the
+  option on. Off, all it costs is testing `S9xFxHiresOn` a few times a span,
+  a DMA and a GSU run - nothing in an opcode.
+- **A finer tile is only as good as the native one it carries** (`fh.key`).
+  It is used when that is byte for byte what memory holds, at each step: PLOT,
+  DMA, drawing. Nothing has to be told of writes that go around it.
+- **Tiles are lent, not copied**: RAM, VRAM and the last state hold numbers of
+  counted tiles, and only one drawn into while someone else has it is copied.
+- **The span loop is recognised by its code**, which Star Fox, Star Fox 2,
+  Stunt Race FX and Vortex share; no game is named and no address. Another
+  engine is another pattern with another `fh_line`.
+- What is behind the polygons comes from drawing the span again without their
+  layer, so sprites, windows and colour math need no second implementation.
+
 ## Undefined behaviour
 
 A sanitizer report is a bug, not noise. A read one past the end of the
@@ -189,6 +206,9 @@ check bounds before the access rather than after it.
   and nothing past the end of the buffer the frontend lent.
   Takes core options too: run it over the Mode 7 hires ones and the pseudo
   hires blend after a change to rendering, and once with `no-read`.
+- `tools/fxhires_test.c` - the SuperFX polygons at 2x and 4x against the same
+  scene filled at that size, through flips, clipping, clears, writes from
+  elsewhere and run-ahead. It includes the source and needs no ROM.
 - `sh tools/no-libm-check.sh` - no source of the core calls a libm
   function. The core is linked without libm; such a call links where the
   compiler expands it inline and leaves an undefined symbol where it

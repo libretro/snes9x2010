@@ -30,7 +30,7 @@ INC="-Ilibretro -Isrc -Ilibretro/libretro-common/include"
 DEF="-D__LIBRETRO__ -DHAVE_RPNG -DHAVE_RWEBP -DHAVE_RDDS -DINLINE=inline -DHAVE_THREADS"
 
 SOURCES="src/apu.c src/hdpack.c src/bsx.c src/bsflash.c src/c4emu.c
-src/cheats.c src/controls.c src/cpu.c src/cpuexec.c src/dsp.c src/fxemu.c
+src/cheats.c src/controls.c src/cpu.c src/cpuexec.c src/dsp.c src/fxemu.c src/fxhires.c
 src/globals.c src/memmap.c src/obc1.c src/msu1.c src/msu1_pack.c src/ppu.c
 src/sa1.c src/sdd1.c src/seta.c src/snapshot.c src/spc7110.c src/srtc.c
 src/tile.c src/hwregisters.c filter/snes_ntsc.c libretro/libretro.c"

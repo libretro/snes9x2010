@@ -1,0 +1,836 @@
+/* fxhires.c: SuperFX polygons at a multiple of the console's resolution.
+ * See fxhires.h for how it works. */
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "snes9x.h"
+#include "memmap.h"
+#include "ppu.h"
+#include "tile.h"
+#include "fxemu.h"
+#include "fxinst.h"
+#include "fxhires.h"
+
+#define FH_RAM_TILES   4096   /* 128K, in 32-byte tiles */
+#define FH_VRAM_TILES  2048
+/* Every table entry may hold a tile of its own, and a saved state's too. */
+#define FH_POOL        ((FH_RAM_TILES + FH_VRAM_TILES) * 2 + 1)
+#define FH_LINES       240
+#define FH_RECORDS     1024
+#define FH_LOOP_AT     10     /* of the LOOP in the pattern below */
+
+/*	from r7; to r1; hib; from r9; hib; to r12; sub r1; bmi +3;
+ *	inc r12; loop; plot */
+static const uint8_t fh_loop[12] =
+{
+	0xb7, 0x11, 0xc0, 0xb9, 0xc0, 0x1c, 0x61, 0x0b, 0x03, 0xdc, 0x3c, 0x4c
+};
+
+struct fh_record
+{
+	const uint16_t	*colors;
+	int32_t	x;
+	uint16_t	tile, y;
+	uint8_t	z, start, width, line, lines, hflip, vflip, math, clip;
+};
+
+/* Tiles are handed around by number, and counted.  Number 0 is the empty one:
+ * it belongs to no-one and nothing is drawn into it. */
+static struct
+{
+	int	supported, scale;
+
+	/* the tiles */
+	uint8_t	*pixels;                 /* tile_bytes each */
+	size_t	tile_bytes;
+	uint8_t	(*key)[64];              /* the native tile it belongs to */
+	uint8_t	*key_bytes;              /* how long that is: 32 or 64 */
+	uint8_t	*fine;                   /* has more in it than the native one */
+	uint16_t	*refs;
+	uint16_t	*unused;
+	uint32_t	n_unused;
+
+	/* who has them */
+	uint16_t	ram[FH_RAM_TILES], vram[FH_VRAM_TILES];
+	uint16_t	saved_ram[FH_RAM_TILES], saved_vram[FH_VRAM_TILES];
+	int	saved;
+
+	/* the line being plotted */
+	const uint8_t	*loop;           /* last place looked at */
+	int	loop_ok;
+	struct fh_rest
+	{
+		uint32_t	left, x, y;
+	}	rest, saved_rest;                /* PLOTs of it still to come */
+	uint32_t	current;                 /* tile of the PLOT under way */
+
+	/* the span being rendered */
+	int	paused, math, layer;
+	uint32_t	n_records;
+	struct fh_record	records[FH_RECORDS];
+	void	(*tile_nomath) (uint32_t, uint32_t, uint32_t, uint32_t);
+	void	(*tile_math)   (uint32_t, uint32_t, uint32_t, uint32_t);
+	void	(*clip_nomath) (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+	void	(*clip_math)   (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
+	/* the frame */
+	uint16_t	*under;
+	uint8_t	*under_depth;
+	uint16_t	*frame;
+	uint8_t	done[FH_LINES];
+} fh;
+
+int	S9xFxHiresOn = 0;
+
+/* ---------------------------------------------------------------- */
+/* tiles                                                            */
+/* ---------------------------------------------------------------- */
+
+static uint8_t *fh_pixels (uint32_t id)
+{
+	return fh.pixels + id * fh.tile_bytes;
+}
+
+static void fh_drop (uint32_t id)
+{
+	if (id && !--fh.refs[id])
+		fh.unused[fh.n_unused++] = (uint16_t) id;
+}
+
+static uint32_t fh_new (uint32_t bytes)
+{
+	uint32_t	id = fh.unused[--fh.n_unused];
+
+	fh.refs[id]      = 1;
+	fh.key_bytes[id] = (uint8_t) bytes;
+	fh.fine[id]      = 0;
+	return id;
+}
+
+static int fh_is (uint32_t id, const uint8_t *tile, uint32_t bytes)
+{
+	return (!id || fh.key_bytes[id] == bytes) && !memcmp(fh.key[id], tile, bytes);
+}
+
+/* The tile as it is on the console: every pixel a square. */
+static void fh_from_native (uint32_t id, const uint8_t *tile, uint32_t bytes)
+{
+	const uint32_t	sc  = (uint32_t) fh.scale;
+	uint8_t	*out = fh_pixels(id);
+	uint32_t	x, y, j;
+
+	for (y = 0; y < 8; y++, out += 8 * sc * sc)
+	{
+		const uint8_t	*row = tile + y * 2;
+
+		for (x = 0; x < 8; x++)
+		{
+			const uint32_t	b = 7 - x;
+			uint32_t	c = ((row[0x00] >> b) & 1) | (((row[0x01] >> b) & 1) << 1)
+				| (((row[0x10] >> b) & 1) << 2) | (((row[0x11] >> b) & 1) << 3);
+
+			if (bytes == 64)
+				c |= (((row[0x20] >> b) & 1) << 4) | (((row[0x21] >> b) & 1) << 5)
+					| (((row[0x30] >> b) & 1) << 6) | (((row[0x31] >> b) & 1) << 7);
+			else
+				c *= 0x11;
+			memset(out + x * sc, (int) c, sc);
+		}
+		for (j = 1; j < sc; j++)
+			memcpy(out + j * 8 * sc, out, 8 * sc);
+	}
+	memcpy(fh.key[id], tile, bytes);
+}
+
+/* The finer tile for this one of GSU RAM, to be drawn into. */
+static uint32_t fh_own (uint32_t at, const uint8_t *tile, uint32_t bytes)
+{
+	uint32_t	id = fh.ram[at], other;
+
+	if (!fh_is(id, tile, bytes))
+	{
+		fh_drop(id);
+		id = 0;
+		if (memcmp(fh.key[0], tile, bytes))
+		{
+			id = fh_new(bytes);
+			fh_from_native(id, tile, bytes);
+		}
+	}
+
+	if (!id)
+	{
+		id = fh_new(bytes);
+		memset(fh_pixels(id), 0, fh.tile_bytes);
+		memset(fh.key[id], 0, 64);
+	}
+	else if (fh.refs[id] > 1)
+	{
+		other = fh_new(bytes);
+		memcpy(fh_pixels(other), fh_pixels(id), fh.tile_bytes);
+		memcpy(fh.key[other], fh.key[id], bytes);
+		fh.fine[other] = fh.fine[id];
+		fh_drop(id);
+		id = other;
+	}
+	fh.ram[at] = (uint16_t) id;
+	return id;
+}
+
+/* ---------------------------------------------------------------- */
+/* PLOT                                                             */
+/* ---------------------------------------------------------------- */
+
+static uint32_t fh_ram_size (void)
+{
+	return (GSU.nRamBanks > 1) ? 0x20000 : 0x10000;
+}
+
+/* Is this the first PLOT of a line of a polygon? */
+static int fh_line_starts (void)
+{
+	const uint32_t	at   = GSU.avReg[13] & 0xffff;
+	const uint32_t	pc   = GSU.avReg[15] & 0xffff;
+	const uint32_t	from = (GSU.avReg[7] >> 8) & 0xff;
+	const uint32_t	to   = (GSU.avReg[9] >> 8) & 0xff;
+	const uint8_t	*loop;
+
+	if ((GSU.avReg[1] & 0xffff) != from || (GSU.avReg[12] & 0xffff) != ((to - from) & 0xffff))
+		return FALSE;
+	/* The PLOT is behind the LOOP, which has been taken or, for a line of
+	   one pixel, has not. */
+	if (pc != at && pc != ((at + 2) & 0xffff))
+		return FALSE;
+	if (at < FH_LOOP_AT || at > 0xffff - 2)
+		return FALSE;
+
+	loop = GSU.pvPrgBank + at - FH_LOOP_AT;
+	if (loop != fh.loop)
+	{
+		fh.loop    = loop;
+		fh.loop_ok = !memcmp(loop, fh_loop, sizeof(fh_loop));
+	}
+	return fh.loop_ok;
+}
+
+/* What the loop would do for this line and the ones between it and the next
+ * if every coordinate had been multiplied. */
+static void fh_line (uint32_t y, uint32_t bytes, uint32_t c)
+{
+	const int32_t	sc      = fh.scale;
+	const int32_t	l       = (int32_t) (GSU.avReg[7] & 0xffff) * sc;
+	const int32_t	r       = (int32_t) (GSU.avReg[9] & 0xffff) * sc;
+	const int32_t	l_slope = (int16_t) GSU.avReg[8];
+	const int32_t	r_slope = (int16_t) GSU.avReg[10];
+	const int32_t	last    = 256 * sc - 1;
+	int32_t	from[4], to[4], first = last, end = 0, j, col;
+
+	for (j = 0; j < sc; j++)
+	{
+		from[j] = (l + l_slope * j) >> 8;
+		to[j]   = (r + r_slope * j) >> 8;
+	}
+	/* A polygon cut off at the window's right edge goes up to it, not only
+	   to where the window's last pixel begins.  The window ends with a
+	   tile. */
+	if (!r_slope && (r / sc >> 8 & 7) == 7)
+		for (j = 0; j < sc; j++)
+			to[j] |= sc - 1;
+	for (j = 0; j < sc; j++)
+	{
+		/* Edges a fraction of a pixel past each other: the console draws the
+		   pixel they share, so what lies between them is drawn here. */
+		if (from[j] > to[j] && from[j] - to[j] < sc)
+		{
+			const int32_t	swap = from[j];
+
+			from[j] = to[j];
+			to[j]   = swap;
+		}
+		if (from[j] < 0)
+			from[j] = 0;
+		if (to[j] > last)
+			to[j] = last;
+		if (from[j] > to[j])
+			continue;
+		if (first > from[j])
+			first = from[j];
+		if (end < to[j])
+			end = to[j];
+	}
+
+	for (col = first / (8 * sc); col * 8 * sc <= end; col++)
+	{
+		const uint8_t	*tile = GSU.apvScreen[y >> 3] + GSU.x[col];
+		const size_t	at    = (size_t) (tile - GSU.pvRam);
+		const int32_t	x0    = col * 8 * sc;
+		uint32_t	id;
+		uint8_t	*out;
+
+		if (at + bytes > fh_ram_size())
+			continue;
+		id  = fh_own((uint32_t) (at >> 5), tile, bytes);
+		out = fh_pixels(id) + (y & 7) * sc * 8 * sc;
+		fh.fine[id] = 1;
+
+		for (j = 0; j < sc; j++, out += 8 * sc)
+		{
+			int32_t	a = from[j] - x0;
+			int32_t	b = to[j] - x0;
+
+			if (a < 0)
+				a = 0;
+			if (b > 8 * sc - 1)
+				b = 8 * sc - 1;
+			if (a <= b)
+				memset(out + a, (int) c, (size_t) (b - a + 1));
+		}
+	}
+}
+
+void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
+{
+	const uint32_t	sc    = (uint32_t) fh.scale;
+	const uint32_t	bytes = (GSU.vMode == 3) ? 64 : 32;
+	const size_t	at    = (size_t) (tile - GSU.pvRam);
+	uint32_t	c     = GSU.vColorReg & 0xff;
+	uint32_t	id, j;
+	uint8_t	*out;
+	int	drawn = FALSE;
+
+	fh.current = 0;
+	if (at + bytes > fh_ram_size())
+		return;
+
+	if (bytes == 32 && !(GSU.vPlotOptionReg & 0x02))
+		c = (c & 0x0f) * 0x11;
+
+	if (fh.rest.left && x == fh.rest.x && y == fh.rest.y)
+	{
+		fh.rest.left--;
+		fh.rest.x++;
+		drawn = TRUE;
+	}
+	else if (fh_line_starts())
+	{
+		fh.rest.left = GSU.avReg[12] & 0xffff;
+		fh.rest.x    = x + 1;
+		fh.rest.y    = y;
+		fh_line(y, bytes, c);
+		drawn = TRUE;
+	}
+	else
+		fh.rest.left = 0;
+
+	id = fh_own((uint32_t) (at >> 5), tile, bytes);
+	fh.current = id;
+	if (drawn && fh.fine[id])
+		return;
+	if (bytes == 32)
+		c = ((((x ^ y) & 1) ? (c >> 4) : c) & 0x0f) * 0x11;
+	out = fh_pixels(id) + ((y & 7) * 8 * sc + (x & 7)) * sc;
+	for (j = 0; j < sc; j++, out += 8 * sc)
+		memset(out, (int) c, sc);
+}
+
+void S9xFxHiresPlotAfter (const uint8_t *tile)
+{
+	if (fh.current)
+		memcpy(fh.key[fh.current], tile, fh.key_bytes[fh.current]);
+}
+
+/* ---------------------------------------------------------------- */
+/* DMA and states                                                   */
+/* ---------------------------------------------------------------- */
+
+static int fh_plain (const uint8_t *key, uint32_t bytes)
+{
+	uint32_t	i;
+
+	for (i = 0; i < bytes; i++)
+		if ((key[i] && key[i] != 0xff) || key[i] != key[i & 0x31])
+			return FALSE;
+	return TRUE;
+}
+
+/* A transfer can begin or end in the middle of a tile.  The finer one goes
+ * along with either part, and is not used before both are there. */
+void S9xFxHiresDMA (uint8_t bank, uint16_t addr, uint16_t vma, uint32_t count)
+{
+	const uint32_t	first = ((((uint32_t) bank & 1) << 16) | addr) & (fh_ram_size() - 1);
+	const uint32_t	to    = ((uint32_t) vma << 1) & 0xffff;
+	uint32_t	end   = first + count;
+	uint32_t	from, at;
+
+	if ((first ^ to) & 31)
+		return;
+	if (end > fh_ram_size())
+		end = fh_ram_size();
+
+	for (from = first >> 5, at = to >> 5; from << 5 < end; from++, at++)
+	{
+		uint32_t	id = fh.ram[from];
+
+		at &= FH_VRAM_TILES - 1;
+		if (id && ((fh.key_bytes[id] == 64 && (from & 1))
+				|| !fh_is(id, GSU.pvRam + (from << 5), fh.key_bytes[id])))
+		{
+			fh_drop(id);
+			fh.ram[from] = 0;
+			id = 0;
+		}
+
+		if (id)
+			fh.refs[id]++;
+		fh_drop(fh.vram[at]);
+		fh.vram[at] = (uint16_t) id;
+	}
+
+	/* All one colour, with no more than the ends of what is next to it:
+	   cleared to that colour it would still seem to be the same.  Sent to
+	   its end, which may be the second half of a 64-byte one, it is let go. */
+	for (from = (first >> 5) & ~1u; from << 5 < end; from++)
+	{
+		const uint32_t	id = fh.ram[from];
+
+		if (id && (from << 5) + fh.key_bytes[id] > first && (from << 5) + fh.key_bytes[id] <= end
+				&& fh_plain(fh.key[id], fh.key_bytes[id]))
+		{
+			fh_drop(id);
+			fh.ram[from] = 0;
+		}
+	}
+}
+
+static void fh_hand_over (uint16_t *to, const uint16_t *from, uint32_t n)
+{
+	uint32_t	i;
+
+	for (i = 0; i < n; i++)
+	{
+		if (to[i] == from[i])
+			continue;
+		if (from[i])
+			fh.refs[from[i]]++;
+		fh_drop(to[i]);
+		to[i] = from[i];
+	}
+}
+
+void S9xFxHiresStateSaved (void)
+{
+	if (!S9xFxHiresOn)
+		return;
+	fh_hand_over(fh.saved_ram,  fh.ram,  FH_RAM_TILES);
+	fh_hand_over(fh.saved_vram, fh.vram, FH_VRAM_TILES);
+	fh.saved_rest = fh.rest;
+	fh.saved      = TRUE;
+}
+
+/* It need not be the state that was saved last: tiles that do not belong to
+ * it are not the same as the native ones, and go unused. */
+void S9xFxHiresStateLoaded (void)
+{
+	if (!S9xFxHiresOn || !fh.saved)
+		return;
+	fh_hand_over(fh.ram,  fh.saved_ram,  FH_RAM_TILES);
+	fh_hand_over(fh.vram, fh.saved_vram, FH_VRAM_TILES);
+	fh.rest = fh.saved_rest;
+}
+
+/* ---------------------------------------------------------------- */
+/* renderer                                                         */
+/* ---------------------------------------------------------------- */
+
+/* Which layer is being drawn, from the depths RenderScreen gives them. */
+static int fh_layer (void)
+{
+	const int	z = GFX.Z1 - 32;
+
+	if (BG.StartPalette)
+		return -1;
+	switch (S9xCurRenderRegs->BGMode)
+	{
+		case 1:
+			return (z == 15 || z == 11) ? 0 : (z == 14 || z == 10) ? 1 : -1;
+		case 2:
+		case 3:
+		case 4:
+			return (z == 15 || z == 7) ? 0 : (z == 11 || z == 3) ? 1 : -1;
+	}
+	return -1;
+}
+
+static void fh_note (uint32_t Tile, uint32_t Offset, uint32_t start, uint32_t width,
+		uint32_t line, uint32_t lines, int math)
+{
+	const uint32_t	bytes = (uint32_t) 1 << BG.TileShift;
+	const uint32_t	addr  = (BG.TileAddress + ((Tile & 0x3ff) << BG.TileShift)) & 0xffff;
+	const uint32_t	id    = fh.vram[addr >> 5];
+	const uint32_t	from  = Offset + 8;     /* a clipped tile can begin left of its line */
+	struct fh_record	*rec;
+	int	layer;
+
+	if (!id || !fh.fine[id] || GFX.DB != GFX.ZBuffer)
+		return;
+	if (!fh_is(id, Memory.VRAM + addr, bytes))
+		return;
+	layer = fh_layer();
+	if (layer < 0 || (fh.n_records && layer != fh.layer) || fh.n_records == FH_RECORDS)
+		return;
+
+	/* A native tile with nothing in it is not drawn a second time, and this
+	   one has something. */
+	if (BG.Buffered[addr >> BG.TileShift] == BLANK_TILE)
+		BG.Buffered[addr >> BG.TileShift] = TRUE;
+	if (BG.BufferedFlip[addr >> BG.TileShift] == BLANK_TILE)
+		BG.BufferedFlip[addr >> BG.TileShift] = TRUE;
+
+	fh.layer    = layer;
+	rec         = &fh.records[fh.n_records++];
+	rec->tile   = (uint16_t) id;
+	rec->y      = (uint16_t) (from / GFX.PPL);
+	rec->x      = (int32_t) (from % GFX.PPL) - 8;
+	rec->z      = GFX.Z1;
+	rec->start  = (uint8_t) start;
+	rec->width  = (uint8_t) width;
+	rec->line   = (uint8_t) (line >> 3);
+	rec->lines  = (uint8_t) lines;
+	rec->hflip  = (Tile & H_FLIP) != 0;
+	rec->vflip  = (Tile & V_FLIP) != 0;
+	rec->math   = (uint8_t) (math ? fh.math : 0);
+	rec->clip   = GFX.ClipColors;
+	rec->colors = &S9xCurRenderRegs->ScreenColors[((Tile >> BG.PaletteShift) & BG.PaletteMask) + BG.StartPalette];
+}
+
+static void fh_tile_nomath (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
+{
+	fh.tile_nomath(Tile, Offset, StartLine, LineCount);
+	fh_note(Tile, Offset, 0, 8, StartLine, LineCount, FALSE);
+}
+
+static void fh_tile_math (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
+{
+	fh.tile_math(Tile, Offset, StartLine, LineCount);
+	fh_note(Tile, Offset, 0, 8, StartLine, LineCount, TRUE);
+}
+
+static void fh_clip_nomath (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width,
+		uint32_t StartLine, uint32_t LineCount)
+{
+	fh.clip_nomath(Tile, Offset, StartPixel, Width, StartLine, LineCount);
+	fh_note(Tile, Offset, StartPixel, Width, StartLine, LineCount, FALSE);
+}
+
+static void fh_clip_math (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width,
+		uint32_t StartLine, uint32_t LineCount)
+{
+	fh.clip_math(Tile, Offset, StartPixel, Width, StartLine, LineCount);
+	fh_note(Tile, Offset, StartPixel, Width, StartLine, LineCount, TRUE);
+}
+
+void S9xFxHiresWrapRenderers (int normal1x1, int math)
+{
+	if (fh.paused || !normal1x1 || S9xCurRenderRegs->DoInterlace)
+		return;
+	fh.math        = math;
+	fh.tile_nomath = GFX.DrawTileNomath;
+	fh.tile_math   = GFX.DrawTileMath;
+	fh.clip_nomath = GFX.DrawClippedTileNomath;
+	fh.clip_math   = GFX.DrawClippedTileMath;
+	GFX.DrawTileNomath        = fh_tile_nomath;
+	GFX.DrawTileMath          = fh_tile_math;
+	GFX.DrawClippedTileNomath = fh_clip_nomath;
+	GFX.DrawClippedTileMath   = fh_clip_math;
+}
+
+int S9xFxHiresSpanLayer (void)
+{
+	if (!fh.n_records)
+		return -1;
+	fh.paused = TRUE;
+	return fh.layer;
+}
+
+uint16_t *S9xFxHiresUnder (void)
+{
+	return fh.under;
+}
+
+uint8_t *S9xFxHiresUnderDepth (void)
+{
+	return fh.under_depth;
+}
+
+static uint16_t fh_average (uint32_t a, uint32_t b)
+{
+	return (uint16_t) (((a & 0xF7DE) >> 1) + ((b & 0xF7DE) >> 1) + (a & b & 0x0821));
+}
+
+/* The colour math of tile.c, by the number S9xSelectTileRenderers gives it. */
+#define FH_REG(Op) \
+	((uint16_t) (COLOR_##Op((c), (sd & 0x20) ? (s) : GFX.FixedColour)))
+#define FH_F1_2(Op) \
+	((uint16_t) (clip ? COLOR_##Op((c), GFX.FixedColour) : COLOR_##Op##1_2((c), GFX.FixedColour)))
+#define FH_S1_2(Op) \
+	((uint16_t) (clip ? FH_REG(Op) : ((sd & 0x20) ? COLOR_##Op##1_2((c), (s)) : COLOR_##Op((c), GFX.FixedColour))))
+
+static uint16_t fh_math (int op, uint16_t c, uint16_t s, uint8_t sd, int clip)
+{
+	switch (op)
+	{
+		case 1: return FH_REG(ADD);
+		case 2: return FH_F1_2(ADD);
+		case 3: return FH_S1_2(ADD);
+		case 4: return FH_REG(SUB);
+		case 5: return FH_F1_2(SUB);
+		case 6: return FH_S1_2(SUB);
+		case 7: return FH_REG(ADD_BRIGHTNESS);
+		case 8: return FH_S1_2(ADD_BRIGHTNESS);
+	}
+	return c;
+}
+
+static uint16_t fh_color (const struct fh_record *rec, uint32_t v, uint16_t behind, uint32_t at)
+{
+	uint16_t	c;
+	int	through = FALSE;
+
+	/* Two colours in a chequered pattern are the one between them, and a
+	   colour in turns with none is half of it. */
+	if (fh.key_bytes[rec->tile] == 32)
+	{
+		const uint32_t	a = v & 0x0f, b = v >> 4;
+
+		if (rec->clip)
+			c = 0;
+		else if (!a || !b)
+			c = rec->colors[a | b];
+		else
+			c = (a == b) ? rec->colors[a] : fh_average(rec->colors[a], rec->colors[b]);
+		through = !a || !b;
+	}
+	else
+		c = rec->clip ? 0 : rec->colors[v];
+
+	if (rec->math)
+		c = fh_math(rec->math, c, GFX.SubScreen[at], GFX.SubZBuffer[at], rec->clip);
+	return through ? fh_average(c, behind) : c;
+}
+
+static void fh_widen (uint16_t *out, const uint16_t *in, int width, int sc)
+{
+	const size_t	row = (size_t) width * sc;
+	int	x, j;
+
+	if (sc == 4)
+		for (x = 0; x < width; x++)
+			out[x * 4] = out[x * 4 + 1] = out[x * 4 + 2] = out[x * 4 + 3] = in[x];
+	else
+		for (x = 0; x < width; x++)
+			out[x * 2] = out[x * 2 + 1] = in[x];
+	for (j = 1; j < sc; j++)
+		memcpy(out + j * row, out, row * sizeof(uint16_t));
+}
+
+void S9xFxHiresCompose (void)
+{
+	const int	sc  = fh.scale;
+	const int	row = 256 * sc;
+	uint32_t	y, i;
+
+	for (y = S9xCurRenderRegs->StartY; y <= S9xCurRenderRegs->EndY && y < FH_LINES; y++)
+	{
+		fh_widen(fh.frame + (size_t) y * sc * row, S9xCurRenderRegs->Screen + y * S9xCurRenderRegs->PPL, 256, sc);
+		fh.done[y] = TRUE;
+	}
+
+	for (i = 0; i < fh.n_records; i++)
+	{
+		const struct fh_record	*rec = &fh.records[i];
+		const uint8_t	*pixels = fh_pixels(rec->tile);
+		uint32_t	r, n;
+
+		for (r = 0; r < rec->lines && rec->y + r < FH_LINES; r++)
+		{
+			const uint32_t	line = rec->vflip ? 7 - (rec->line + r) : rec->line + r;
+
+			for (n = rec->start; n < (uint32_t) rec->start + rec->width; n++)
+			{
+				const int32_t	x  = rec->x + (int32_t) n;
+				const uint32_t	at = (rec->y + r) * S9xCurRenderRegs->PPL + x;
+				const uint8_t	*in;
+				uint16_t	*out;
+				uint16_t	behind, c = 0;
+				uint32_t	last = 0;
+				int	a, b;
+
+				/* In front of this layer nothing changes. */
+				if (rec->z <= fh.under_depth[at])
+					continue;
+
+				behind = c = fh.under[at];
+				in     = pixels + (line * 8 * sc + (rec->hflip ? 7 - n : n)) * sc;
+				out    = fh.frame + ((size_t) (rec->y + r) * row + x) * sc;
+				for (b = 0; b < sc; b++, out += row)
+				{
+					const uint8_t	*src = in + (rec->vflip ? sc - 1 - b : b) * 8 * sc;
+
+					for (a = 0; a < sc; a++)
+					{
+						const uint32_t	v = src[rec->hflip ? sc - 1 - a : a];
+
+						if (v != last)
+						{
+							last = v;
+							c    = v ? fh_color(rec, v, behind, at) : behind;
+						}
+						out[a] = c;
+					}
+				}
+			}
+		}
+	}
+
+	fh.n_records = 0;
+	fh.paused    = FALSE;
+}
+
+const uint16_t *S9xFxHiresPresent (int width, int height,
+		int *out_width, int *out_height, int *out_pitch)
+{
+	const int	sc = fh.scale;
+	int	y;
+
+	if (width == 256 && height <= FH_LINES)
+	{
+		for (y = 0; y < height; y++)
+			if (!fh.done[y])
+				fh_widen(fh.frame + (size_t) y * sc * 256 * sc, GFX.Screen + (size_t) y * (GFX.Pitch >> 1), 256, sc);
+		*out_width  = width * sc;
+		*out_height = height * sc;
+		*out_pitch  = 256 * sc * (int) sizeof(uint16_t);
+	}
+	memset(fh.done, 0, sizeof(fh.done));
+	return (width == 256 && height <= FH_LINES) ? fh.frame : NULL;
+}
+
+/* ---------------------------------------------------------------- */
+/* set up                                                           */
+/* ---------------------------------------------------------------- */
+
+static void fh_free (void)
+{
+	free(fh.pixels);
+	free(fh.key);
+	free(fh.key_bytes);
+	free(fh.fine);
+	free(fh.refs);
+	free(fh.unused);
+	free(fh.under);
+	free(fh.under_depth);
+	free(fh.frame);
+	fh.pixels      = NULL;
+	fh.key         = NULL;
+	fh.key_bytes   = NULL;
+	fh.fine        = NULL;
+	fh.refs        = NULL;
+	fh.unused      = NULL;
+	fh.under       = NULL;
+	fh.under_depth = NULL;
+	fh.frame       = NULL;
+}
+
+void S9xFxHiresDetect (void)
+{
+	const uint8_t	*at, *end;
+
+	fh.supported = FALSE;
+	if (!Settings.SuperFX || Memory.CalculatedSize < sizeof(fh_loop))
+		return;
+	at  = Memory.ROM;
+	end = at + Memory.CalculatedSize - sizeof(fh_loop) + 1;
+	while (at < end && (at = (const uint8_t *) memchr(at, fh_loop[0], (size_t) (end - at))) != NULL)
+	{
+		if (!memcmp(at, fh_loop, sizeof(fh_loop)))
+		{
+			fh.supported = TRUE;
+			return;
+		}
+		at++;
+	}
+}
+
+int S9xFxHiresSupported (void)
+{
+	return fh.supported;
+}
+
+int S9xFxHiresScale (void)
+{
+	return S9xFxHiresOn ? fh.scale : 1;
+}
+
+int S9xFxHiresSetScale (int scale)
+{
+	const size_t	screen = (size_t) (GFX.Pitch >> 1) * FH_LINES;
+	uint32_t	i;
+
+	if (!fh.supported || (scale != 2 && scale != 4))
+		scale = 1;
+	if (scale == S9xFxHiresScale())
+		return scale;
+
+	S9xFxHiresOn = 0;
+	fh_free();
+	if (scale == 1)
+		return 1;
+
+	fh.scale       = scale;
+	fh.tile_bytes  = (size_t) 64 * scale * scale;
+	fh.pixels      = (uint8_t *) malloc(fh.tile_bytes * FH_POOL);
+	fh.key         = (uint8_t (*)[64]) malloc((size_t) 64 * FH_POOL);
+	fh.key_bytes   = (uint8_t *) malloc(FH_POOL);
+	fh.fine        = (uint8_t *) malloc(FH_POOL);
+	fh.refs        = (uint16_t *) malloc(FH_POOL * sizeof(uint16_t));
+	fh.unused      = (uint16_t *) malloc(FH_POOL * sizeof(uint16_t));
+	fh.under       = (uint16_t *) malloc(screen * sizeof(uint16_t));
+	fh.under_depth = (uint8_t *) malloc(screen);
+	fh.frame       = (uint16_t *) malloc((size_t) 256 * FH_LINES * scale * scale * sizeof(uint16_t));
+	if (!fh.pixels || !fh.key || !fh.key_bytes || !fh.fine || !fh.refs || !fh.unused
+			|| !fh.under || !fh.under_depth || !fh.frame)
+	{
+		fh_free();
+		return 1;
+	}
+
+	memset(fh.ram,        0, sizeof(fh.ram));
+	memset(fh.vram,       0, sizeof(fh.vram));
+	memset(fh.saved_ram,  0, sizeof(fh.saved_ram));
+	memset(fh.saved_vram, 0, sizeof(fh.saved_vram));
+	memset(fh.done,       0, sizeof(fh.done));
+	memset(fh.key[0],     0, sizeof(fh.key[0]));
+	memset(fh.pixels,     0, fh.tile_bytes);
+	memset(fh.refs,       0, FH_POOL * sizeof(uint16_t));
+	fh.key_bytes[0] = 32;
+	fh.fine[0]      = 0;
+	fh.n_unused     = 0;
+	for (i = FH_POOL - 1; i; i--)
+		fh.unused[fh.n_unused++] = (uint16_t) i;
+	fh.saved      = FALSE;
+	fh.loop       = NULL;
+	fh.rest.left  = 0;
+	fh.current    = 0;
+	fh.n_records  = 0;
+	fh.paused     = FALSE;
+	S9xFxHiresOn  = 1;
+	return scale;
+}
+
+void S9xFxHiresDeinit (void)
+{
+	S9xFxHiresOn = 0;
+	fh.supported = FALSE;
+	fh_free();
+}

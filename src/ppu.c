@@ -205,6 +205,7 @@
 #include "msu1.h"
 #include "tile.h"
 #include "cpuexec.h"
+#include "fxhires.h"
 
 extern uint8_t	*HDMAMemPointers[8];
 
@@ -2758,6 +2759,33 @@ static void S9xClearDepth (void)
 	}
 }
 
+/* The span once more without one of its layers, for the finer tiles of that
+ * layer to be drawn over.  What it needs of the subscreen is still there. */
+static void S9xFxHiresSpan (int layer)
+{
+	struct SRenderRegs	*regs = (struct SRenderRegs *) S9xCurRenderRegs;
+	uint16_t	*screen = regs->Screen;
+	uint8_t	*depth  = GFX.ZBuffer;
+	uint8_t	*tm     = (uint8_t *) &S9xRenderFillRAM(0x212c);
+	uint8_t	old_tm  = *tm;
+	int	clip;
+	uint32_t	Offset, y;
+
+	regs->Screen = S9xFxHiresUnder();
+	GFX.ZBuffer  = S9xFxHiresUnderDepth();
+	*tm         &= ~(1 << layer);
+
+	for (y = regs->StartY; y <= regs->EndY; y++)
+		memset(GFX.ZBuffer + y * regs->PPL, 0, regs->RenderedScreenWidth);
+	RenderScreen(FALSE);
+	DrawBackdrop();
+
+	regs->Screen = screen;
+	GFX.ZBuffer  = depth;
+	*tm          = old_tm;
+	S9xFxHiresCompose();
+}
+
 static void S9xRenderSpan (void)
 {
 	/* clip and Offset are referenced from inside the
@@ -2808,6 +2836,14 @@ static void S9xRenderSpan (void)
 		else
 			RenderScreen_SFXSpeedupHack();
 		DrawBackdrop();
+
+		if (S9xFxHiresOn)
+		{
+			const int	layer = S9xFxHiresSpanLayer();
+
+			if (layer >= 0)
+				S9xFxHiresSpan(layer);
+		}
 	}
 	else
 	{
@@ -4902,6 +4938,11 @@ static void S9xDoDMA (void)
 		/* Writing $0000 to $43x5 actually results in a transfer of $10000 bytes, not 0. */
 		if (count == 0)
 			count = 0x10000;
+
+		if (S9xFxHiresOn && (d->ABank & 0xfe) == 0x70 && d->BAddress == 0x18
+				&& d->TransferMode == 1 && inc == 1 && !d->ReverseTransfer
+				&& PPU.VMA.High && PPU.VMA.Increment == 1 && !PPU.VMA.FullGraphicCount)
+			S9xFxHiresDMA(d->ABank, d->AAddress, PPU.VMA.Address, count);
 
 		/* Prepare for custom chip DMA */
 		in_sdd1_dma = NULL;

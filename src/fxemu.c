@@ -149,6 +149,7 @@
 #include "memmap.h"
 #include "getset.h"
 #include "fxinst.h"
+#include "fxhires.h"
 #include "fxemu.h"
 
 /* Sign extend from 8 bit to 32 bit */
@@ -877,7 +878,7 @@ static void fx_ldb_r11 (void)
  *   mode 2 / 3   : colour & 0xff, or & 0x0f when the freeze-high bit (POR bit
  *                  3) is set
  * POR bit 0 (transparency disabled) always forces the pixel opaque. */
-static int fx_plot_opaque (void)
+static INLINE int fx_plot_opaque (void)
 {
 	uint8_t c = (uint8_t) GSU.vColorReg;
 
@@ -4196,6 +4197,23 @@ static void (*fx_PlotTable[]) (void) =
 
 /* Opcode table*/
 
+/* 4c - plot, with the finer drawing next to it; see fxhires.h */
+static void fx_plot_hires (void)
+{
+	const uint32_t	x = USEX8(R1);
+	const uint32_t	y = USEX8(R2);
+	const uint8_t	*tile = GSU.apvScreen[y >> 3] + GSU.x[x >> 3];
+
+	if (!fx_plot_opaque())
+	{
+		(*fx_PlotTable[GSU.vMode])();
+		return;
+	}
+	S9xFxHiresPlotBefore(x, y, tile);
+	(*fx_PlotTable[GSU.vMode])();
+	S9xFxHiresPlotAfter(tile);
+}
+
 static void (*fx_OpcodeTable[]) (void) =
 {
 	/* ALT0 Table*/
@@ -4459,6 +4477,8 @@ static void fx_readRegisterSpace (void)
 	fx_OpcodeTable[0x14c] = fx_PlotTable[GSU.vMode + 5];
 	fx_OpcodeTable[0x24c] = fx_PlotTable[GSU.vMode];
 	fx_OpcodeTable[0x34c] = fx_PlotTable[GSU.vMode + 5];
+	if (S9xFxHiresOn && GSU.vMode >= 1 && GSU.vMode <= 3)
+		fx_OpcodeTable[0x04c] = fx_OpcodeTable[0x24c] = fx_plot_hires;
 
 	if (GSU.vMode != GSU.vPrevMode || GSU.vPrevScreenHeight != GSU.vScreenHeight || GSU.vSCBRDirty)
       fx_computeScreenPointers();
