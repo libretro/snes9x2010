@@ -10,7 +10,7 @@
  * Walls that are drawn in strips are made up as the console has them, a list
  * in GSU RAM with everything rounded, from walls that are known exactly.  What
  * is drawn has to be those within a pixel and a half of the finer ones, but for
- * a few in ten thousand.
+ * a few in ten thousand.  Behind them are floors, a ceiling and a sky.
  *
  * And what must not show does not: a buffer that was cleared, one something
  * else has written to, and tiles of a state that is not the loaded one.
@@ -688,13 +688,32 @@ static void put_word (uint32_t at, uint32_t v)
 	ram[at + 1] = (uint8_t) (v >> 8);
 }
 
-static uint8_t	texture[0x10000], maps[0x10000];
+static uint8_t	texture[0x10000], maps[0x10000], sky[0x10000];
+
+/* What is behind the walls: a ceiling or the sky down to the horizon, and two
+ * floors that meet on a line. */
+struct planes { double at, slope; int open, turn, left, sheet; };
+
+static int plane_at (const struct planes *p, double x, double y)
+{
+	return (y < FH_HORIZON) ? (p->open ? 0 : 1) : (y < p->at + p->slope * x) ? 2 : 3;
+}
+
+/* Its colour, which for all but the sky is a little darker for every other
+ * pixel. */
+static uint8_t plane_color (const struct planes *p, int plane, int strip, int light, int x, int y)
+{
+	if (!plane)
+		return (uint8_t) (240 + p->sheet * 8 + ((((((-p->turn * 4) >> 8) + p->left * 2 + strip * 2) & 0xff) >> 1) & 7));
+	return (uint8_t) (200 + plane * 2 + ((light + ((x + y + 1) & 1)) & 1));
+}
 
 static void walls (int rounds)
 {
 	const uint32_t	table = 0x9d08;
 	struct wall	w[2];
-	double	total = 0, edge = 0, off = 0;
+	struct planes	p;
+	double	total = 0, edge = 0, meet = 0, shade = 0, off = 0;
 	int	i, j, k, x, y, n, half, state;
 
 	memset(rom + 0x8000, 0, FH_FLOORS_TO);
@@ -704,17 +723,31 @@ static void walls (int rounds)
 	rom[0x8004] = (uint8_t) ((table - 2) >> 8);
 	memcpy(rom + 0x8000 + FH_WALL_PLOT, fh_wall_plot, sizeof(fh_wall_plot));
 	memcpy(rom + 0x8000 + FH_FLOOR_PLOT, fh_floor_plot, sizeof(fh_floor_plot));
+	memcpy(rom + 0x8000 + FH_PLANE_LIST, fh_plane_list, sizeof(fh_plane_list));
+	memcpy(rom + 0x8000 + FH_PLANE_COLOR, fh_plane_color, sizeof(fh_plane_color));
+	memcpy(rom + 0x8000 + FH_PLANE_RUN, fh_plane_run, sizeof(fh_plane_run));
+	memcpy(rom + 0x8000 + FH_PLANE_SKY, fh_plane_sky, sizeof(fh_plane_sky));
+	rom[0x8000 + FH_PLANE_LIST + 3] = 0x10;
+	rom[0x8000 + FH_PLANE_SKY + 2]  = 0x11;
+	rom[0x8000 + FH_PLANE_SKY + 10] = 0x12;
+	rom[0x8000 + FH_SKY_SHEET]      = 0x13;
+	rom[0x8000 + FH_SKY_BANK]       = 4;
 	Memory.CalculatedSize = 0x8000 + FH_FLOORS_TO;
 	S9xFxHiresSetScale(1);
 	S9xFxHiresDetect();
-	if (!S9xFxHiresSupported() || !fh.strips || S9xFxHiresSetScale(sc) != sc)
+	if (!S9xFxHiresSupported() || !fh.strips || !fh.planes || S9xFxHiresSetScale(sc) != sc)
 	{
 		printf("FAIL the walls not found\n");
 		failed = 1;
 		return;
 	}
 	for (i = 0; i < 0x10000; i++)
+	{
 		maps[i] = (uint8_t) i;
+		if (maps[i] >= 200)
+			maps[i] += (i >> 8) & 1;
+		sky[i]  = (uint8_t) (240 + ((i >> 7) & 7) + (((i >> 14) & 1) << 3));
+	}
 	/* 64 and 128 texels, a colour for every four */
 	for (i = 0, j = 0; i < 2; i++)
 	{
@@ -736,6 +769,7 @@ static void walls (int rounds)
 	for (i = 0; i < 0x80; i++)
 		GSU.apvRomBank[i] = maps;
 	GSU.apvRomBank[2]  = texture;
+	GSU.apvRomBank[4]  = sky;
 	GSU.vPrgBankReg    = 1;
 	GSU.vPlotOptionReg = 1;
 
@@ -802,6 +836,44 @@ static void walls (int rounds)
 			}
 		}
 
+		/* the list of the planes, as long as each run is */
+		p.at    = FH_HORIZON + rnd(90);
+		p.slope = ((int) rnd(200) - 100) / 100.0;
+		p.open  = rnd(2);
+		p.turn  = rnd(0x10000);
+		p.left  = rnd(3) * 0x24;
+		put_word(0x20, 0xc000);
+		put_word(0x22, p.turn);
+		put_word(0x24, p.left);
+		p.sheet = rnd(2);
+		put_word(0x26, rnd(2) | (p.sheet << 1));
+		for (i = 1; i < 4; i++)
+			ram[0x30 + i] = 200 + i * 2;
+		at = 0xc000;
+		for (y = 0; y < FH_STRIP_H; y++)
+			for (k = 0; k < FH_STRIPS; k += n)
+			{
+				int	plane[FH_STRIPS];
+
+				for (i = k; i < FH_STRIPS; i++)
+				{
+					const struct wall	*u = &w[i >= half];
+
+					plane[i] = plane_at(&p, i * 2 + 1, y + 0.5);
+					if (y >= (int) floor(wall_top(u, i * 2 + 1) + 0.5) && y < (int) floor(wall_line(u, i * 2 + 1, u->bottom) + 0.5))
+						plane[i] = -1;
+				}
+				for (n = 1; k + n < FH_STRIPS && plane[k + n] == plane[k]; n++)
+					;
+				if (plane[k] < 0)
+					continue;
+				put_word(at, n | (plane[k] ? (y / 9 + 1) << 8 : 0));
+				put_word(at + 2, k | (y << 8));
+				put_word(at + 4, 0x30 + plane[k]);
+				at += 6;
+			}
+		put_word(at, 0);
+
 		/* and what draws them, with a state loaded somewhere */
 		state = rnd(FH_STRIPS * 2);
 		for (n = 0; n < 2; n++)
@@ -822,7 +894,7 @@ static void walls (int rounds)
 					if (in == n)
 						continue;
 					GSU.avReg[15]   = 0x8000 + (n ? FH_FLOOR_PLOT : FH_WALL_PLOT) + 1;
-					GSU.vColorReg   = 200 + (y > FH_HORIZON);
+					GSU.vColorReg   = 199;
 					if (in)
 					{
 						double	v = u->eye - (y + 0.5 - FH_HORIZON) / (u->size + u->grows * (k * 2 + 1));
@@ -855,13 +927,27 @@ static void walls (int rounds)
 
 						yy = (y + 0.5 + i * d) / sc;
 						v  = u->eye - (yy - FH_HORIZON) / size;
-						if (is == ((v >= u->bottom && yy >= wall_top(u, xx)) ? wall_color(u, v) : 200 + (yy > FH_HORIZON + 0.5)))
-							best = d;
+						if (v >= u->bottom && yy >= wall_top(u, xx))
+						{
+							if (is == wall_color(u, v))
+								best = d;
+						}
+						/* a light goes on past the end of its plane */
+						else
+							for (k = -2; k <= 2; k++)
+								if (is == plane_color(&p, plane_at(&p, xx, yy), x / (2 * sc), y / sc / 9 + 1 + k / 2, x, y))
+									best = d;
 					}
 				off  += best > 1.5;
 				/* and what is wall and what is not, to the pixel */
 				yy    = (y + 0.5) / sc;
-				edge += (is >= 200) != !(yy >= wall_top(u, xx) && yy < wall_line(u, xx, u->bottom));
+				edge += (is >= 199) != !(yy >= wall_top(u, xx) && yy < wall_line(u, xx, u->bottom));
+				if (is >= 200 && !(yy >= wall_top(u, xx) && yy < wall_line(u, xx, u->bottom)))
+				{
+					k      = plane_at(&p, xx, yy);
+					meet  += k ? (is - 200) / 2 != k : is < 240;
+					shade += is != plane_color(&p, k, x / (2 * sc), y / sc / 9 + 1, x, y);
+				}
 			}
 		}
 		send();
@@ -871,7 +957,7 @@ static void walls (int rounds)
 	for (n = 0; n < 2000 && !failed; n++)
 	{
 		for (i = 1 + rnd(200); i; i--)
-			ram[(rnd(3) ? 0xa000 : table) + rnd(rnd(2) ? 1200 : 80)] = rnd(4) ? rnd(256) : rnd(2) * 0xff;
+			ram[(rnd(3) ? 0xa000 : table) + rnd(rnd(2) ? 1200 : 80) + (rnd(4) ? 0 : 0x2000)] = rnd(4) ? rnd(256) : rnd(2) * 0xff;
 		S9xFxHiresStateLoaded();
 		for (i = 0; i < 2; i++)
 		{
@@ -881,9 +967,11 @@ static void walls (int rounds)
 		}
 	}
 	/* The console's own rounding of the steps is some of each. */
-	if (!failed && (off * 100 / total > 0.15 || edge * 100 / total > 0.055))
+	if (!failed && (off * 100 / total > 0.15 || edge * 100 / total > 0.055
+				|| meet * 100 / total > 0.05 || shade * 100 / total > 0.065))
 	{
-		printf("FAIL walls, %dx: %.4f%% off, %.4f%% at the ends\n", sc, off * 100 / total, edge * 100 / total);
+		printf("FAIL walls, %dx: %.4f%% off, %.4f%% at the ends, %.4f%% where planes meet, %.4f%% shades\n", sc,
+				off * 100 / total, edge * 100 / total, meet * 100 / total, shade * 100 / total);
 		failed = 1;
 	}
 }

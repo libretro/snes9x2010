@@ -114,11 +114,13 @@ the frames and samples must come out exactly as if it had not.
   the line is done again from them at the fill's first PLOT, if together they
   give what is in the buffer. They go along with a state, as the buffer does.
 - **Doom's walls are strips two pixels wide**, in lists in GSU RAM that are
-  whole when the first wall is drawn. All of a third of the screen is made
+  whole when the first wall is drawn, and so is the one of the floors,
+  ceilings and sky (`fh_read_planes`). All of a third of the screen is made
   from them at that point, and its PLOTs only fetch it (`fh_strip_plot`), so
   what the game draws in front stays in front. Strips beside each other are
   one wall if the texture lines up. An end is where a line of the texture is
-  if one stays within the native pixels, or else a straight line that does.
+  if one stays within the native pixels, or else a straight line that does,
+  and so is where two floors meet. Their dither is by the finer pixel.
   The lists are the game's: a loaded state makes the walls again from them.
 - **A line takes nothing but registers.** Its error term says how far the
   pixel being plotted is from the true line, up to a pixel and a half with
@@ -221,7 +223,7 @@ check bounds before the access rather than after it.
   and nothing past the end of the buffer the frontend lent.
   Takes core options too: run it over the Mode 7 hires ones and the pseudo
   hires blend after a change to rendering, and once with `no-read`.
-- `tools/fxhires_test.c` - the SuperFX polygons and walls at 2x and 4x against the same
+- `tools/fxhires_test.c` - the SuperFX polygons, walls and floors at 2x and 4x against the same
   scene filled at that size, through flips, clipping, clears, writes from
   elsewhere and run-ahead. It includes the source and needs no ROM.
 - `sh tools/no-libm-check.sh` - no source of the core calls a libm
