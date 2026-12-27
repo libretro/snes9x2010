@@ -1,0 +1,208 @@
+/* The SuperFX goes round a loop that waits for the CPU only once or twice, and
+ * takes the time for the others off.  Here are loops of any instructions, most
+ * of which only look at RAM, and some that write to it or count: each is run
+ * with and without that, for any length of time, and has to end the same.
+ *
+ *	cc -std=gnu89 -O2 -g -w -fsanitize=address,undefined tools/fxwait_test.c \
+ *		-Isrc -Ilibretro -Ilibretro/libretro-common/include -o fxwait_test
+ *	./fxwait_test [programs]
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <retro_inline.h>
+#include "../src/fxemu.c"
+
+struct FxRegs_s	GSU;
+struct FxInfo_s	SuperFX;
+CMemory	Memory;
+struct SSettings	Settings;
+struct SCPUState	CPU;
+struct STimings	Timings;
+struct SRegisters	Registers;
+int	S9xFxHiresOn, S9xFxHiresMarks;
+
+void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile) { }
+void S9xFxHiresPlotAfter (const uint8_t *tile) { }
+void S9xFxHiresMark (void) { }
+
+static uint8_t	code[0x10000], code_kept[0x10000], ram[0x20000], ram_kept[0x20000], ram_plain[0x20000];
+static uint8_t	registers[0x300], cache[512];
+static uint32_t	seed = 1;
+
+static uint32_t rnd (uint32_t n)
+{
+	seed = seed * 1664525u + 1013904223u;
+	return (seed >> 12) % n;
+}
+
+/* An instruction, and how many bytes it is. */
+static int put (uint8_t *at)
+{
+	static const uint8_t	any[] =
+	{
+		0x03, 0x04, 0x4d, 0x4f, 0x51, 0x62, 0x71, 0x82, 0x95, 0x96, 0x97, 0x9e, 0x9f, 0xc0, 0xc3, 0xd4, 0xe5, 0xef,
+		0x3d, 0x3e, 0x3f, 0x24, 0x15, 0xb6
+	};
+	static const uint8_t	writes[] = { 0x31, 0x90, 0x4c, 0x4e, 0xdf, 0x02 };
+
+	switch (rnd(12))
+	{
+		case 0: case 1: case 2:
+			/* lm r, (xx) */
+			at[0] = 0x3d;
+			at[1] = 0xf0 | rnd(12);
+			at[2] = (uint8_t) (rnd(8) * 2);
+			at[3] = 0x10;
+			return 4;
+		case 3:
+			/* lms, and now and then sms */
+			at[0] = rnd(6) ? 0x3d : 0x3e;
+			at[1] = 0xa0 | rnd(12);
+			at[2] = (uint8_t) rnd(8);
+			return 3;
+		case 4:
+			at[0] = 0xa0 | rnd(12);
+			at[1] = (uint8_t) rnd(256);
+			return 2;
+		case 5:
+			at[0] = 0x40 | rnd(12);
+			return 1;
+		case 6:
+			at[0] = rnd(2) ? 0xb0 | rnd(12) : 0x10 | rnd(12);
+			return 1;
+		case 7:
+			if (!rnd(4))
+			{
+				at[0] = writes[rnd(sizeof(writes))];
+				return 1;
+			}
+		case 8:
+			at[0] = 0x01;
+			return 1;
+	}
+	at[0] = any[rnd(sizeof(any))];
+	return 1;
+}
+
+/* Counts in RAM, and leaves the registers as if it had not. */
+static int put_count (uint8_t *at)
+{
+	static const uint8_t	head[] = { 0x3d, 0xf1, 0x00, 0x10, 0xd1 };            /* lm r1,(1000); inc r1 */
+	static const uint8_t	store[4][5] =
+	{
+		{ 0x3e, 0xf1, 0x00, 0x10, 0x01 },                                     /* sm (1000),r1 */
+		{ 0xb1, 0x90, 0x01, 0x01, 0x01 },                                     /* from r1; sbk */
+		{ 0xf2, 0x00, 0x10, 0xb1, 0x32 },                                     /* iwt r2,#1000; from r1; stw (r2) */
+		{ 0x3e, 0xa1, 0x00, 0x01, 0x01 }                                      /* sms (0),r1 */
+	};
+	static const uint8_t	tail[] = { 0xa1, 0x05, 0xd1 };                        /* ibt r1,#5; inc r1 */
+
+	memcpy(at,      head,          5);
+	memcpy(at + 5,  store[rnd(4)], 5);
+	memcpy(at + 10, tail,          3);
+	return 13;
+}
+
+static void plain (int32_t left, const uint8_t *cycles)
+{
+	uint32_t	idx, status;
+
+	while (left > 0 && ((status = GSU.vStatusReg) & FLG_G))
+		FX_STEP(status);
+}
+
+int main (int argc, char **argv)
+{
+	const int	programs = argc > 1 ? atoi(argv[1]) : 200000;
+	static struct FxRegs_s	start, end;
+	uint32_t	skipped = 0;
+	int	i, k, n, from;
+
+	fx_initCycleTable();
+	GSU.pvRegisters = registers;
+	GSU.nRamBanks   = 2;
+	GSU.pvRam       = GSU.pvRamBank = ram;
+	GSU.nRomBanks   = 1;
+	GSU.pvRom       = GSU.pvRomBank = GSU.pvPrgBank = code;
+	GSU.pvCache     = cache;
+	for (i = 0; i < 256; i++)
+		GSU.apvRomBank[i] = code;
+	for (i = 0; i < FX_RAM_BANKS; i++)
+		GSU.apvRamBank[i] = ram + (i & 1) * 0x10000;
+	for (i = 0; i < 32; i++)
+	{
+		GSU.apvScreen[i] = ram + 0x10000 + i * 0x20;
+		GSU.x[i]         = i * 0x400;
+	}
+	GSU.vMode = GSU.vPrevMode = 1;
+	GSU.pvScreenBase  = ram + 0x10000;
+	GSU.vScreenHeight = GSU.vPrevScreenHeight = 128;
+	for (i = 0; i < 0x20000; i++)
+		ram[i] = (uint8_t) rnd(256);
+	start = GSU;
+
+	for (i = 0; i < programs; i++)
+	{
+		const uint8_t	*cycles = fx_OpcodeCycles[rnd(3)];
+		int32_t	time = 1 + rnd(rnd(2) ? 40 : 3000), left;
+		uint32_t	idx, status;
+
+		/* a few instructions and a branch back to the first, or to one
+		   further on, with one more behind it */
+		memset(code, 0x01, 256);
+		n = rnd(8) ? 0 : put_count(code);
+		for (k = n ? 0 : 1 + rnd(7); k; k--)
+			n += put(code + n);
+		from     = rnd(4) ? 0 : rnd(n);
+		code[n]  = 0x05 + rnd(11);
+		code[n + 1] = (uint8_t) (from - (n + 2));
+		put(code + n + 2);
+
+		GSU = start;
+		GSU.pvSreg = GSU.pvDreg = &R0;
+		for (k = 0; k < 15; k++)
+			GSU.avReg[k] = rnd(3) ? rnd(0x10000) : 0x1000 + rnd(16);
+		R15            = rnd(n);
+		GSU.vPipe      = code[R15];
+		GSU.vStatusReg = FLG_G;
+		GSU.vZero      = rnd(2);
+		GSU.vSign      = rnd(2) << 15;
+		GSU.vCarry     = rnd(2);
+		R15++;
+		memcpy(ram_kept, ram, sizeof(ram));
+		memcpy(code_kept, code, 256);
+		end = GSU;
+
+		plain(time, cycles);
+		{
+			static struct FxRegs_s	was;
+
+			was = GSU;
+			memcpy(ram_plain, ram, sizeof(ram));
+			GSU = end;
+			memcpy(ram,  ram_kept,  sizeof(ram));
+			memcpy(code, code_kept, 256);
+
+			left     = fx_skipWait(time, cycles);
+			skipped += time - left > 200;
+			while (left > 0 && ((status = GSU.vStatusReg) & FLG_G))
+				FX_STEP(status);
+
+			if (memcmp(&was, &GSU, sizeof(GSU)) || memcmp(ram_plain, ram, sizeof(ram)))
+			{
+				printf("FAIL program %d, for %d:", i, (int) time);
+				for (k = 0; k < n + 3; k++)
+					printf(" %02x", code[k]);
+				printf("\n");
+				return 1;
+			}
+		}
+	}
+	if (skipped < (uint32_t) programs / 100)
+	{
+		printf("FAIL only %u of them waited\n", (unsigned) skipped);
+		return 1;
+	}
+	printf("ok: %d programs, %u waited\n", programs, (unsigned) skipped);
+	return 0;
+}

@@ -144,6 +144,7 @@
   Nintendo Co., Limited and its subsidiary companies.
  ***********************************************************************************/
 
+#include <stddef.h>
 #include <string.h>
 #include "snes9x.h"
 #include "memmap.h"
@@ -870,6 +871,20 @@ static void fx_ldb_r11 (void)
 	FX_LDB(11);
 }
 
+/* Two bits of c go into the two planes that are side by side, the pixel being
+ * the bit that is set in both halves of v. */
+static const uint8_t fx_planePairs[4][2] = { { 0x00, 0x00 }, { 0xff, 0x00 }, { 0x00, 0xff }, { 0xff, 0xff } };
+
+static INLINE void fx_putPlanes (uint8_t *at, uint32_t bits, uint32_t v)
+{
+	uint16_t	old, set;
+
+	memcpy(&old, at,                      2);
+	memcpy(&set, fx_planePairs[bits & 3], 2);
+	old = (uint16_t) ((old & ~v) | (set & v));
+	memcpy(at,   &old,                    2);
+}
+
 /* 4c - plot - plot pixel with R1, R2 as x, y and the color register as the color*/
 /* SuperFX plot transparency (the hardware PLOT_EXEC test): in each colour
  * depth only the bits that actually exist are compared against zero.
@@ -904,7 +919,8 @@ static void fx_plot_2bit (void)
 {
    uint32_t x = USEX8(R1);
 	uint32_t y = USEX8(R2);
-	uint8_t	*a, v, c;
+	uint8_t *a, c;
+	uint32_t v;
 
 	R15++;
 	CLRFLAGS;
@@ -919,17 +935,9 @@ static void fx_plot_2bit (void)
 		c = (uint8_t) GSU.vColorReg;
 
 	a = GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1);
-	v = 128 >> (x & 7);
+	v = 0x8080u >> (x & 7);
 
-	if (c & 0x01)
-		a[0] |=  v;
-	else
-		a[0] &= ~v;
-
-	if (c & 0x02)
-		a[1] |=  v;
-	else
-		a[1] &= ~v;
+	fx_putPlanes(a, c, v);
 }
 
 /* 4c (ALT1) - rpix - read color of the pixel with R1, R2 as x, y*/
@@ -963,7 +971,8 @@ static void fx_plot_4bit (void)
 {
    uint32_t x = USEX8(R1);
 	uint32_t y = USEX8(R2);
-	uint8_t *a, v, c;
+	uint8_t *a, c;
+	uint32_t v;
 
 	R15++;
 	CLRFLAGS;
@@ -978,27 +987,10 @@ static void fx_plot_4bit (void)
 		c = (uint8_t) GSU.vColorReg;
 
 	a = GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1);
-	v = 128 >> (x & 7);
+	v = 0x8080u >> (x & 7);
 
-	if (c & 0x01)
-		a[0x00] |=  v;
-	else
-		a[0x00] &= ~v;
-
-	if (c & 0x02)
-		a[0x01] |=  v;
-	else
-		a[0x01] &= ~v;
-
-	if (c & 0x04)
-		a[0x10] |=  v;
-	else
-		a[0x10] &= ~v;
-
-	if (c & 0x08)
-		a[0x11] |=  v;
-	else
-		a[0x11] &= ~v;
+	fx_putPlanes(a, c, v);
+	fx_putPlanes(a + 0x10, c >> 2, v);
 }
 
 /* 4c (ALT1) - rpix - read color of the pixel with R1, R2 as x, y*/
@@ -1031,7 +1023,8 @@ static void fx_plot_8bit (void)
 	uint32_t	x = USEX8(R1);
 	uint32_t	y = USEX8(R2);
 	uint8_t	*a;
-	uint8_t	v, c;
+	uint8_t	c;
+	uint32_t	v;
 
 	R15++;
 	CLRFLAGS;
@@ -1042,47 +1035,12 @@ static void fx_plot_8bit (void)
 		return;
 
 	a = GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1);
-	v = 128 >> (x & 7);
+	v = 0x8080u >> (x & 7);
 
-	if (c & 0x01)
-		a[0x00] |=  v;
-	else
-		a[0x00] &= ~v;
-
-	if (c & 0x02)
-		a[0x01] |=  v;
-	else
-		a[0x01] &= ~v;
-
-	if (c & 0x04)
-		a[0x10] |=  v;
-	else
-		a[0x10] &= ~v;
-
-	if (c & 0x08)
-		a[0x11] |=  v;
-	else
-		a[0x11] &= ~v;
-
-	if (c & 0x10)
-		a[0x20] |=  v;
-	else
-		a[0x20] &= ~v;
-
-	if (c & 0x20)
-		a[0x21] |=  v;
-	else
-		a[0x21] &= ~v;
-
-	if (c & 0x40)
-		a[0x30] |=  v;
-	else
-		a[0x30] &= ~v;
-
-	if (c & 0x80)
-		a[0x31] |=  v;
-	else
-		a[0x31] &= ~v;
+	fx_putPlanes(a, c, v);
+	fx_putPlanes(a + 0x10, c >> 2, v);
+	fx_putPlanes(a + 0x20, c >> 4, v);
+	fx_putPlanes(a + 0x30, c >> 6, v);
 }
 
 /* 4c (ALT1) - rpix - read color of the pixel with R1, R2 as x, y*/
@@ -4782,8 +4740,9 @@ static void fx_writeRegisterSpace (void)
 #define FX_CYC_AVG_DEN	5	/* budget scale denominator */
 
 int		fx_cycle_accuracy = 1;	/* set from the core option (default on) */
-static uint8_t	fx_OpcodeCycles[1024];	/* indexed by (vStatusReg & 0x300) | opcode, i.e. 0..0x3ff */
-static uint32_t	fx_multWait;
+/* indexed by (vStatusReg & 0x300) | opcode, i.e. 0..0x3ff: with the fast
+ * multiply (MS0), with the slow one, and one for each when not accurate */
+static uint8_t	fx_OpcodeCycles[3][1024];
 static int	fx_cycleTableReady = 0;
 
 /* --- Hardware-derived GSU timing (backported from snes9xgit mainline) ---------
@@ -4867,22 +4826,100 @@ static void fx_initHwTables (void)
 static void fx_initCycleTable (void)
 {
 	int alt, op;
-	for (op = 0; op < 1024; op++) fx_OpcodeCycles[op] = FX_CYC_BASE;
+	for (op = 0; op < 1024; op++) fx_OpcodeCycles[0][op] = FX_CYC_BASE;
 	for (alt = 0; alt < 4; alt++)
 	{
 		int b = alt << 8;
-		for (op = 0x30; op <= 0x3b; op++) fx_OpcodeCycles[b | op] = FX_CYC_MEM;	/* stw/stb  */
-		for (op = 0x40; op <= 0x4b; op++) fx_OpcodeCycles[b | op] = FX_CYC_MEM;	/* ldw/ldb  */
-		fx_OpcodeCycles[b | 0x4c] = FX_CYC_PLOT;				/* plot/rpix*/
-		for (op = 0x80; op <= 0x8f; op++) fx_OpcodeCycles[b | op] = FX_CYC_MULT;	/* mult/umult */
-		fx_OpcodeCycles[b | 0x9f] = FX_CYC_FMULT;				/* fmult/lmult */
-		fx_OpcodeCycles[b | 0xef] = FX_CYC_MEM;					/* getb*    */
+		for (op = 0x30; op <= 0x3b; op++) fx_OpcodeCycles[0][b | op] = FX_CYC_MEM;	/* stw/stb  */
+		for (op = 0x40; op <= 0x4b; op++) fx_OpcodeCycles[0][b | op] = FX_CYC_MEM;	/* ldw/ldb  */
+		fx_OpcodeCycles[0][b | 0x4c] = FX_CYC_PLOT;				/* plot/rpix*/
+		for (op = 0x80; op <= 0x8f; op++) fx_OpcodeCycles[0][b | op] = FX_CYC_MULT;	/* mult/umult */
+		fx_OpcodeCycles[0][b | 0x9f] = FX_CYC_FMULT;				/* fmult/lmult */
+		fx_OpcodeCycles[0][b | 0xef] = FX_CYC_MEM;					/* getb*    */
 	}
-	fx_OpcodeCycles[0x90] = FX_CYC_MEM;	/* sbk  */
-	fx_OpcodeCycles[0xdf] = FX_CYC_MEM;	/* getc */
-	for (op = 0xa0; op <= 0xaf; op++) { fx_OpcodeCycles[(1<<8)|op] = FX_CYC_MEM; fx_OpcodeCycles[(2<<8)|op] = FX_CYC_MEM; } /* lms/sms */
-	for (op = 0xf0; op <= 0xff; op++) { fx_OpcodeCycles[(1<<8)|op] = FX_CYC_MEM; fx_OpcodeCycles[(2<<8)|op] = FX_CYC_MEM; } /* lm/sm   */
+	fx_OpcodeCycles[0][0x90] = FX_CYC_MEM;	/* sbk  */
+	fx_OpcodeCycles[0][0xdf] = FX_CYC_MEM;	/* getc */
+	for (op = 0xa0; op <= 0xaf; op++) { fx_OpcodeCycles[0][(1<<8)|op] = FX_CYC_MEM; fx_OpcodeCycles[0][(2<<8)|op] = FX_CYC_MEM; } /* lms/sms */
+	for (op = 0xf0; op <= 0xff; op++) { fx_OpcodeCycles[0][(1<<8)|op] = FX_CYC_MEM; fx_OpcodeCycles[0][(2<<8)|op] = FX_CYC_MEM; } /* lm/sm   */
+	memcpy(fx_OpcodeCycles[1], fx_OpcodeCycles[0], sizeof(fx_OpcodeCycles[0]));
+	for (alt = 0; alt < 4; alt++)
+		for (op = 0x80; op <= 0x8f; op++)
+			fx_OpcodeCycles[1][(alt << 8) | op]++;
+	memset(fx_OpcodeCycles[2], 1, sizeof(fx_OpcodeCycles[2]));
 	fx_cycleTableReady = 1;
+}
+
+/* The instruction in the pipe, and the next byte to the pipe.  A handler
+ * leaves the budget alone, so that is taken off first. */
+#define FX_STEP(status) \
+	do \
+	{ \
+		idx   = ((status) & 0x300) | (uint32_t) PIPE; \
+		FETCHPIPE; \
+		left -= cycles[idx]; \
+		(*fx_OpcodeTable[idx])(); \
+	} while (0)
+
+/* Does this do no more than read and work on registers? */
+static int fx_onlyReads (uint32_t idx)
+{
+	const uint32_t	op = idx & 0xff, alt = idx >> 8;
+
+	if (op == 0x00 || op == 0x02)                   /* stop, cache */
+		return FALSE;
+	if (op >= 0x30 && op <= 0x3b)                   /* stw, stb */
+		return FALSE;
+	if (op == 0x4c || op == 0x4e || op == 0x90)     /* plot, color, sbk */
+		return FALSE;
+	if (op >= 0x98 && op <= 0x9d)                   /* jmp, ljmp */
+		return FALSE;
+	if (op == 0xdf)                                 /* getc, ramb, romb */
+		return FALSE;
+	if ((op & 0xf0) == 0xa0 || (op & 0xf0) == 0xf0) /* sms, sm */
+		return alt < 2;
+	return TRUE;
+}
+
+#define FX_WAIT_STEPS 16
+
+/* A program that waits for the CPU goes round a few instructions that look at
+ * RAM, and until the CPU has its turn nothing in there changes.  If one round
+ * leaves everything as it was, so do the others that there is time for, and
+ * they only take time. */
+static int32_t fx_skipWait (int32_t left, const uint8_t *cycles)
+{
+	const size_t	bytes = offsetof(struct FxRegs_s, vErrorCode);
+	uint8_t	before[offsetof(struct FxRegs_s, vErrorCode)];
+	const uint32_t	pc = R15;
+	uint32_t	idx;
+	int32_t	round;
+	int	i;
+
+	for (i = 0; i < FX_WAIT_STEPS && left > 0 && TF(G); i++)
+	{
+		FX_STEP(GSU.vStatusReg);
+		if (R15 == pc)
+			break;
+	}
+	if (R15 != pc || left <= 0 || !TF(G))
+		return left;
+
+	memcpy(before, &GSU, bytes);
+	round = left;
+	for (i = 0; i < FX_WAIT_STEPS && left > 0 && TF(G); i++)
+	{
+		const int	reads = fx_onlyReads((GSU.vStatusReg & 0x300) | (uint32_t) PIPE);
+
+		FX_STEP(GSU.vStatusReg);
+		if (!reads)
+			return left;
+		if (R15 == pc)
+			break;
+	}
+	round -= left;
+	if (R15 == pc && left > 0 && !memcmp(before, &GSU, bytes))
+		left -= (left - 1) / round * round;
+	return left;
 }
 
 void S9xSuperFXExec (void)
@@ -4896,9 +4933,8 @@ void S9xSuperFXExec (void)
 	/* Read registers and initialize GSU session*/
 	fx_readRegisterSpace();
 
-	if (fx_cycle_accuracy && !fx_cycleTableReady) fx_initCycleTable();
+	if (!fx_cycleTableReady) fx_initCycleTable();
 	if (fx_hw_timing && !fx_hwTablesReady) fx_initHwTables();
-	fx_multWait = (GSU.pvRegisters[GSU_CFGR] & 0x20) ? 0 : 1;
    
 	/* Check if we start inside the cache*/
 	if (GSU.bCacheActive && R15 >= GSU.vCacheBaseReg && R15 < (GSU.vCacheBaseReg + 512))
@@ -4983,32 +5019,21 @@ void S9xSuperFXExec (void)
 				GSU.vCounter = (GSU.vCounter > cost) ? (GSU.vCounter - cost) : 0;
 			}
 		}
-		else if (!fx_cycle_accuracy)
-		{
-			GSU.vCounter = nInstructions;
-			while (TF(G) && GSU.vCounter-- > 0)
-			{
-				/* Execute instruction from the pipe, and fetch next byte to the pipe*/
-				uint32_t	vOpcode = (uint32_t) PIPE;
-				FETCHPIPE;
-				(*fx_OpcodeTable[(GSU.vStatusReg & 0x300) | vOpcode])();
-			}
-		}
 		else
 		{
-			/* Per-opcode cycle budget (see fx_initCycleTable above). */
-			GSU.vCounter = (uint32_t)((uint64_t)nInstructions * FX_CYC_AVG_NUM / FX_CYC_AVG_DEN);
-			while (TF(G) && GSU.vCounter > 0)
-			{
-				uint32_t	vOpcode = (uint32_t) PIPE;
-				uint32_t	idx, cost;
-				FETCHPIPE;
-				idx = (GSU.vStatusReg & 0x300) | vOpcode;
-				(*fx_OpcodeTable[idx])();
-				cost = fx_OpcodeCycles[idx];
-				if ((vOpcode & 0xf0) == 0x80) cost += fx_multWait;	/* MS0=0 slow multiply */
-				GSU.vCounter = (GSU.vCounter > cost) ? (GSU.vCounter - cost) : 0;
-			}
+			/* Per-opcode cycle budget (see fx_initCycleTable above), or a
+			   number of instructions. */
+			const uint8_t	*cycles = fx_OpcodeCycles[!fx_cycle_accuracy ? 2 : (GSU.pvRegisters[GSU_CFGR] & 0x20) ? 0 : 1];
+			int32_t	left = (int32_t) (fx_cycle_accuracy
+					? (uint32_t) ((uint64_t) nInstructions * FX_CYC_AVG_NUM / FX_CYC_AVG_DEN) : nInstructions);
+			uint32_t	idx, status;
+
+			left = fx_skipWait(left, cycles);
+			while (left > 0 && ((status = GSU.vStatusReg) & FLG_G))
+				FX_STEP(status);
+			/* only for the save states, which have it: counting instructions
+			   goes one past the last */
+			GSU.vCounter = (!fx_cycle_accuracy && TF(G)) ? ~(uint32_t) 0 : 0;
 		}
 	}
 	else
