@@ -25,6 +25,8 @@
 /* Nonzero while the drawing is followed.  All a game without it, or with the
  * option off, costs is testing this where a frame's work is set up. */
 extern int S9xFxHiresOn;
+/* And that the game marks its edges in a buffer first, with SBK. */
+extern int S9xFxHiresMarks;
 
 /* Whether the game that is loaded has the loop. */
 int  S9xFxHiresSupported (void);
@@ -39,6 +41,8 @@ void S9xFxHiresDeinit (void);
 /* GSU: around each PLOT that writes to the tile at `tile`. */
 void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile);
 void S9xFxHiresPlotAfter (const uint8_t *tile);
+/* Before an SBK. */
+void S9xFxHiresMark (void);
 
 /* DMA of count bytes of GSU RAM to VRAM, in order. */
 void S9xFxHiresDMA (uint8_t bank, uint16_t addr, uint16_t vma, uint32_t count);
@@ -49,7 +53,7 @@ void S9xFxHiresStateSaved (void);
 void S9xFxHiresStateLoaded (void);
 
 /* Renderer: take note of the main screen's tiles, with the colour math that
- * was selected for them. */
+ * was selected for them.  Either screen can be the first to draw one. */
 void S9xFxHiresWrapRenderers (int normal1x1, int math);
 /* The layer to leave out of what is behind, or -1 if this span has no finer
  * tiles.  Notes no more tiles until the span is composed. */

@@ -22,6 +22,7 @@
 
 struct FxRegs_s	GSU;
 struct SGFX	GFX;
+struct InternalPPU	IPPU;
 struct SBG	BG;
 CMemory	Memory;
 struct SSettings	Settings;
@@ -32,14 +33,14 @@ uint8_t	brightness_cap[64];
 #define COLS   28
 #define ROWS   24
 #define WIDE    300
-#define BASE   0x2c00           /* of the bitmap in GSU RAM */
+#define BASE   0x12c00          /* of the bitmap in GSU RAM */
 
 static uint8_t	ram[0x20000], vram[0x10000], rom[0x10000];
 static uint8_t	truth[ROWS * 8 * 4][COLS * 8 * 4], kept[ROWS * 8 * 4][COLS * 8 * 4];
 static uint8_t	ram_kept[0x20000];
 static uint16_t	screen[WIDE * 240], colors[256];
 static uint8_t	zbuffer[WIDE * 240];
-static uint8_t	buffered[2048], flipped[2048];
+static uint8_t	buffered[2048], unused[2048], vram_kept[0x10000];
 static uint32_t	seed = 1;
 static int	sc, depth, failed;
 static uint32_t	seen;            /* finer tiles, over a run */
@@ -243,6 +244,88 @@ static void line (void)
 	}
 }
 
+/* The way Winter Gold does it: edges into a buffer that has a nibble for
+ * each pixel, down or up, and then every line from left to right.  The truth
+ * is each finer line's own edges, looked at for every pixel. */
+static struct { int32_t x, slope, from, n, up, color; } made[24];
+static void filled (int broken)
+{
+	const int	n = 1 + rnd(24);
+	int32_t	i, j, k, x, y;
+
+	for (i = 0; i < n; i++)
+	{
+		made[i].from  = rnd(ROWS * 8 - 1);
+		made[i].n     = 1 + rnd(ROWS * 8 - made[i].from);
+		made[i].x     = rnd(COLS * 8 * 256);
+		made[i].slope = (int32_t) rnd(2000) - 1000;
+		made[i].color = 1 + rnd(15);
+		made[i].up    = rnd(2);
+		/* what is left of it once it goes over the side */
+		for (k = 0, x = made[i].x; k < made[i].n && x >= 0 && x < COLS * 8 * 256; k++)
+			x += made[i].slope;
+		made[i].n = k;
+		for (k = 0, x = made[i].x; k < made[i].n; k++, x += made[i].slope)
+		{
+			const uint32_t	at = (made[i].up ? made[i].from + made[i].n - 1 - k : made[i].from + k) * 128 + (x >> 9);
+			const int	odd = (x >> 8) & 1;
+
+			memcpy(rom + 0xa000, fh_mark, sizeof(fh_mark));
+			rom[0xa001]    |= odd ? 9 : 1;
+			fh.mark         = NULL;
+			GSU.avReg[15]   = 0xa000 + FH_MARK_SBK + 1;
+			GSU.avReg[6]    = made[i].slope & 0xffff;
+			GSU.avReg[8]    = x;
+			GSU.avReg[9]    = made[i].color;
+			GSU.avReg[10]   = made[i].up ? 0xff00 : 0x0100;
+			GSU.vLastRamAdr = at;
+			S9xFxHiresMark();
+			ram[at]        ^= made[i].color << (odd ? 0 : 4);
+		}
+	}
+	if (broken)
+		for (y = 0; y < ROWS * 8; y++)
+			ram[y * 128 + rnd(COLS * 4)] ^= 0x5a;
+
+	memcpy(rom + 0xb000, fh_fill, sizeof(fh_fill));
+	memcpy(rom + 0xb000 + FH_FILL_EDGE, fh_fill_edge, sizeof(fh_fill_edge));
+	GSU.vPlotOptionReg = 1;
+	GSU.avReg[13]      = 0xb000;
+	for (y = 0; y < ROWS * 8; y++)
+	{
+		const uint32_t	begin = rnd(2) ? 0 : rnd(16);
+		uint32_t	c = begin;
+
+		for (x = 0; x < COLS * 8; x++)
+		{
+			GSU.avReg[1]   = x;
+			GSU.avReg[2]   = y;
+			GSU.avReg[4]   = y * 128 + (x >> 1) + 1;
+			GSU.avReg[12]  = COLS * 2 - (x >> 2);
+			GSU.avReg[15]  = 0xb000 + ((x & 3) ? 20 : (ram[y * 128] | ram[y * 128 + 1]) ? FH_FILL_EDGE + 9 : 9);
+			GSU.vColorReg  = 0x10 | c;
+			plot(x, y);
+			c ^= (ram[y * 128 + (x >> 1)] >> ((x & 1) ? 0 : 4)) & 15;
+		}
+		memset(ram + y * 128, 0, 128);
+
+		for (j = 0; j < sc; j++)
+			for (x = 0; x < COLS * 8 * sc; x++)
+			{
+				for (i = 0, c = begin; i < n; i++)
+				{
+					k = y - made[i].from;
+					if (k < 0 || k >= made[i].n)
+						continue;
+					k = made[i].up ? (made[i].n - k) * sc - 1 - j : k * sc + j;
+					if (x * 256 > ((made[i].x * sc + made[i].slope * k) | 255))
+						c ^= made[i].color;
+				}
+				truth[y * sc + j][x] = c * 0x11;
+			}
+	}
+}
+
 static void scene (int n)
 {
 	while (n--)
@@ -281,12 +364,11 @@ static void send (void)
 
 		if (n > total - at)
 			n = total - at;
-		S9xFxHiresDMA(0x70, (uint16_t) (BASE + at), (uint16_t) (at >> 1), n);
+		S9xFxHiresDMA(0x71, (uint16_t) (BASE + at), (uint16_t) (at >> 1), n);
 		memcpy(vram + at, ram + BASE + at, n);
 		at += n;
 	}
 	memset(buffered, 0, sizeof(buffered));
-	memset(flipped, 0, sizeof(flipped));
 }
 
 static uint32_t native (uint32_t x, uint32_t y)
@@ -354,6 +436,16 @@ static void check (const char *what, int plain)
 					if (c && fh.under_depth[at] < GFX.Z1)
 						screen[at] = colors[c];
 				}
+			/* A tile is decoded when it is first drawn, and left out from
+			   then on if there is nothing in it. */
+			if (buffered[tile] == BLANK_TILE)
+				continue;
+			if (!buffered[tile])
+			{
+				for (i = 0; i < (uint32_t) depth * 8 && !vram[tile * depth * 8 + i]; i++)
+					;
+				buffered[tile] = (i < (uint32_t) depth * 8) ? TRUE : BLANK_TILE;
+			}
 			i = tile | (fx[col][row] ? H_FLIP : 0) | (fy[col][row] ? V_FLIP : 0);
 			j = row * 8 * WIDE + col * 8;
 			if (rnd(2))
@@ -430,6 +522,8 @@ static void run (int rounds)
 	regs.BGMode     = depth == 8 ? 3 : 1;
 	BG.TileShift    = depth == 8 ? 6 : 5;
 	BG.PaletteShift = 6;
+	IPPU.TileCached[TILE_4BIT] = depth == 4 ? buffered : unused;
+	IPPU.TileCached[TILE_8BIT] = depth == 8 ? buffered : unused;
 	BG.PaletteMask  = 0;
 
 	S9xFxHiresSetScale(1);
@@ -444,9 +538,19 @@ static void run (int rounds)
 	while (rounds--)
 	{
 		clear(rnd(3) ? 0 : 1 + rnd(15));
+		if (depth == 4 && rnd(2))
+			filled(FALSE);
 		scene(1 + rnd(30));
 		send();
 		check("a scene", 0);
+
+		if (depth == 4)
+		{
+			clear(0);
+			filled(TRUE);
+			send();
+			check("edges changed behind its back", 1);
+		}
 
 		/* cleared to what most of it was, and nothing drawn */
 		clear(rnd(2) ? 0 : 1 + rnd(15));
@@ -507,6 +611,28 @@ static void run (int rounds)
 		send();
 		check("after going back", 0);
 
+		/* a state after the picture, and a picture ahead that is empty; what
+		   is the same in VRAM stays decoded */
+		clear(0);
+		scene(6);
+		send();
+		check("before a state", 0);
+		S9xFxHiresStateSaved();
+		memcpy(ram_kept, ram, sizeof(ram));
+		memcpy(vram_kept, vram, sizeof(vram));
+		memcpy(kept, truth, sizeof(truth));
+		clear(0);
+		send();
+		check("nothing", 0);
+		for (i = 0; i < (uint32_t) COLS * ROWS; i++)
+			if (memcmp(vram + i * depth * 8, vram_kept + i * depth * 8, depth * 8))
+				buffered[i] = FALSE;
+		memcpy(ram, ram_kept, sizeof(ram));
+		memcpy(vram, vram_kept, sizeof(vram));
+		memcpy(truth, kept, sizeof(truth));
+		S9xFxHiresStateLoaded();
+		check("after a state", 0);
+
 		/* nothing lost */
 		{
 			uint32_t	held = 0;
@@ -553,6 +679,18 @@ int main (int argc, char **argv)
 		return 1;
 	}
 
+	/* the other engine, by its fill */
+	memset(rom + 0x8000, 0, sizeof(fh_loop));
+	memcpy(rom + 0x8000, fh_fill, sizeof(fh_fill));
+	Memory.CalculatedSize = 0x8000 + sizeof(fh_fill);
+	S9xFxHiresDetect();
+	if (!S9xFxHiresSupported() || !fh.marks)
+	{
+		printf("FAIL the edges not found\n");
+		return 1;
+	}
+	memcpy(rom + 0x8000, fh_loop, sizeof(fh_loop));
+
 	for (i = 1; i < 256; i++)
 		colors[i] = (uint16_t) rnd(0x10000);
 	GSU.pvRam         = ram;
@@ -568,7 +706,7 @@ int main (int argc, char **argv)
 	regs.EndY         = ROWS * 8 - 1;
 	regs.ScreenColors = colors;
 	BG.Buffered       = buffered;
-	BG.BufferedFlip   = flipped;
+	BG.BufferedFlip   = buffered;
 
 	for (depth = 4; depth <= 8; depth += 4)
 		for (sc = 2; sc <= 4; sc += 2)

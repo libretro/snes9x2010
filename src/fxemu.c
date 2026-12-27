@@ -4214,6 +4214,12 @@ static void fx_plot_hires (void)
 	S9xFxHiresPlotAfter(tile);
 }
 
+static void fx_sbk_hires (void)
+{
+	S9xFxHiresMark();
+	fx_sbk();
+}
+
 static void (*fx_OpcodeTable[]) (void) =
 {
 	/* ALT0 Table*/
@@ -4479,6 +4485,7 @@ static void fx_readRegisterSpace (void)
 	fx_OpcodeTable[0x34c] = fx_PlotTable[GSU.vMode + 5];
 	if (S9xFxHiresOn && GSU.vMode >= 1 && GSU.vMode <= 3)
 		fx_OpcodeTable[0x04c] = fx_OpcodeTable[0x24c] = fx_plot_hires;
+	fx_OpcodeTable[0x090] = S9xFxHiresMarks ? fx_sbk_hires : fx_sbk;
 
 	if (GSU.vMode != GSU.vPrevMode || GSU.vPrevScreenHeight != GSU.vScreenHeight || GSU.vSCBRDirty)
       fx_computeScreenPointers();

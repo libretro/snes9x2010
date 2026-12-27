@@ -37794,7 +37794,7 @@ void S9xSelectTileRenderers_SFXSpeedup (void)
 	GFX.DrawBackdropMath    = Renderers_DrawBackdrop16Normal1x1[i];
 
 	S9xHdPackWrapRenderers(1);
-	if (S9xFxHiresOn && GFX.DB == GFX.ZBuffer)
+	if (S9xFxHiresOn)
 		S9xFxHiresWrapRenderers(1, i);
 }
 
@@ -38002,7 +38002,7 @@ void S9xSelectTileRenderers (int BGMode, uint8_t sub, uint8_t obj)
 	GFX.DrawMode7BG2Math    = DM7BG2[i];
 
 	S9xHdPackWrapRenderers(DT == Renderers_DrawTile16Normal1x1);
-	if (S9xFxHiresOn && !sub)
+	if (S9xFxHiresOn)
 		S9xFxHiresWrapRenderers(DT == Renderers_DrawTile16Normal1x1, i);
 }
 

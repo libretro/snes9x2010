@@ -109,6 +109,10 @@ the frames and samples must come out exactly as if it had not.
   lines, which Star Fox, Star Fox 2, Stunt Race FX and Vortex share; no game
   is named and no address. Another engine is another pattern with another
   `fh_line`.
+- **Winter Gold marks edges first and fills afterwards**, in a buffer of its
+  own. The edges are noted at each SBK that marks one (`S9xFxHiresMark`) and
+  the line is done again from them at the fill's first PLOT, if together they
+  give what is in the buffer. They go along with a state, as the buffer does.
 - **A line takes nothing but registers.** Its error term says how far the
   pixel being plotted is from the true line, up to a pixel and a half with
   the way the loop rounds, so there is nothing to keep between PLOTs.
