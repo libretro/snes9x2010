@@ -4659,27 +4659,6 @@ void S9xSuperFXCelDelayLoad (const uint8_t *from)
 		GSU.vCelHoldLines = (uint32_t) fx_cel_delay;
 }
 
-static uint8_t fx_checkStartAddress (void)
-{
-	/* Execution bank rules ported from mainline snes9x (65ef81ca,
-	 * 986dd2a0): with RON granted, code may run from any ROM bank
-	 * (<= 0x5f or the mirrors at >= 0x80, so higher banks execute);
-	 * with RAN granted, from any bank <= 0x7f (RAM region included).
-	 * The old rules required RON unconditionally and blocked banks
-	 * >= 0x74 outright. The caller already allows a cache-resident
-	 * start before consulting this. */
-	if (SCMR & 16)
-	{
-		if (GSU.vPrgBankReg <= 0x5f || GSU.vPrgBankReg >= 0x80)
-			return (TRUE);
-	}
-
-	if ((SCMR & 8) && GSU.vPrgBankReg <= 0x7f)
-		return (TRUE);
-
-	return (FALSE);
-}
-
 static void fx_writeRegisterSpace (void)
 {
 	int i;
@@ -4922,10 +4901,44 @@ static int32_t fx_skipWait (int32_t left, const uint8_t *cycles)
 	return left;
 }
 
+#define FX_HAS_BUS (0x10 | 0x08)	/* SCMR: RON and RAN */
+
+/* The SNES can take the ROM or the RAM of the game pak from the SuperFX while
+ * that runs.  The SuperFX then goes on until an instruction needs what it does
+ * not have, and waits there: games count on that to put something in the RAM
+ * in more than one write.  The program itself comes from the cache, or from the
+ * ROM or the RAM like the rest. */
+static int fx_waitsForBus (uint32_t idx)
+{
+	const uint32_t	op = idx & 0xff, alt = idx >> 8;
+	int	ram = FALSE, rom = FALSE;
+
+	if (!GSU.bCacheActive || (uint32_t) (uint16_t) (R15 - GSU.vCacheBaseReg) >= 512)
+	{
+		ram = GSU.vPrgBankReg >= 0x60;
+		rom = !ram;
+	}
+
+	if (op >= 0x30 && op <= 0x3b)                   /* stw, stb */
+		ram = TRUE;
+	else if (op >= 0x40 && op <= 0x4c)              /* ldw, ldb, plot, rpix */
+		ram = TRUE;
+	else if (op == 0x90)                            /* sbk */
+		ram = TRUE;
+	else if ((op & 0xf0) == 0xa0 || (op & 0xf0) == 0xf0) /* lms, sms, lm, sm */
+		ram |= alt != 0;
+	else if (op == 0xef)                            /* getb */
+		rom = TRUE;
+	else if (op == 0xdf)                            /* getc */
+		rom |= alt < 2;
+
+	return (ram && !(SCMR & 0x08)) || (rom && !(SCMR & 0x10));
+}
+
 void S9xSuperFXExec (void)
 {
-	uint8_t address_valid;
 	uint16_t GSUStatus;
+	const int all_bus = (Memory.FillRAM[0x3000 + GSU_SCMR] & FX_HAS_BUS) == FX_HAS_BUS;
 	/* EMULATE FX CHIP*/
 	/* Execute until the next stop instruction*/
 	uint32_t nInstructions = (Memory.FillRAM[0x3000 + GSU_CLSR] & 1) ? SuperFX.speedPerLine * 2 : SuperFX.speedPerLine;
@@ -4936,109 +4949,109 @@ void S9xSuperFXExec (void)
 	if (!fx_cycleTableReady) fx_initCycleTable();
 	if (fx_hw_timing && !fx_hwTablesReady) fx_initHwTables();
    
-	/* Check if we start inside the cache*/
-	if (GSU.bCacheActive && R15 >= GSU.vCacheBaseReg && R15 < (GSU.vCacheBaseReg + 512))
-      address_valid = TRUE;
-   else
-	/* Check if the start address is valid*/
-      address_valid = fx_checkStartAddress();
+	/* Execute GSU session*/
+	CF(IRQ);
 
-	if (address_valid)
+	/* GSU executions functions*/
+	if (fx_hw_timing)
 	{
-		/* Execute GSU session*/
-		CF(IRQ);
-      
-		/* GSU executions functions*/
-		if (fx_hw_timing)
+		/* Hardware-derived costs (see fx_initHwTables above): flat
+		   1364 master-cycle line budget, CLSR carried by the costs,
+		   cache-aware fetch charged per pipe byte. */
+		uint32_t cs        = (Memory.FillRAM[0x3000 + GSU_CLSR] & 1);
+		uint32_t costMem   = cs ? 5 : 6;
+		uint32_t costCache = cs ? 1 : 2;
+		uint32_t ms0       = GSU.pvRegisters[GSU_CFGR] & 0x20;
+		uint32_t costMult  = ms0 ? 1 : 2;
+		uint32_t costFmult = (ms0 ? 3 : 7) << (cs ? 0 : 1);
+		uint32_t costPlot, costRpix;
+
+		switch (GSU.vMode)
 		{
-			/* Hardware-derived costs (see fx_initHwTables above): flat
-			   1364 master-cycle line budget, CLSR carried by the costs,
-			   cache-aware fetch charged per pipe byte. */
-			uint32_t cs        = (Memory.FillRAM[0x3000 + GSU_CLSR] & 1);
-			uint32_t costMem   = cs ? 5 : 6;
-			uint32_t costCache = cs ? 1 : 2;
-			uint32_t ms0       = GSU.pvRegisters[GSU_CFGR] & 0x20;
-			uint32_t costMult  = ms0 ? 1 : 2;
-			uint32_t costFmult = (ms0 ? 3 : 7) << (cs ? 0 : 1);
-			uint32_t costPlot, costRpix;
-
-			switch (GSU.vMode)
-			{
-				case 0:		/* 2bpp */
-					costPlot = ((costMem << 1) >> 3) + 1;
-					costRpix = costMem << 1;
-					break;
-				case 3:		/* 8bpp */
-					costPlot = costMem + 1;
-					costRpix = costMem << 3;
-					break;
-				default:	/* 4bpp and OBJ (4bpp char format) */
-					costPlot = ((costMem << 2) >> 3) + 1;
-					costRpix = costMem << 2;
-					break;
-			}
-
-			GSU.vCounter = (uint32_t) ((uint64_t) SNES_CYCLES_PER_SCANLINE
-			                           * SuperFXHwTimingPct / 100);
-			while (TF(G) && GSU.vCounter > 0)
-			{
-				uint32_t vOpcode, idx, cost, fetch, fca;
-				uint32_t r15pre = (uint32_t) R15;
-
-				vOpcode = (uint32_t) PIPE;
-				FETCHPIPE;
-				idx = (GSU.vStatusReg & 0x300) | vOpcode;
-				(*fx_OpcodeTable[idx])();
-
-				/* Cache-aware fetch charge (per pipe byte). */
-				fca = (uint32_t) (uint16_t) (r15pre - GSU.vCacheBaseReg);
-				if (GSU.bCacheActive && fca < 512)
-				{
-					uint32_t bit = 1U << (fca >> 4);
-
-					fetch = costCache;
-					if (!(GSU.vHwFillMask & bit))
-					{
-						GSU.vHwFillMask |= bit;
-						fetch += costMem << 4;	/* 16-byte line fill */
-					}
-				}
-				else
-					fetch = costMem;
-
-				cost = fetch * fx_HwLen[idx];
-				if (vOpcode == 0x4c)
-					cost += ((idx >> 8) & 1) ? costRpix : costPlot;
-				else if ((vOpcode & 0xf0) == 0x80)
-					cost += costMult;	/* mult/umult, reg and imm */
-				else if (vOpcode == 0x9f)
-					cost += costFmult;	/* fmult/lmult */
-				else
-					cost += fx_HwExec[cs][idx];
-
-				GSU.vCounter = (GSU.vCounter > cost) ? (GSU.vCounter - cost) : 0;
-			}
+			case 0:		/* 2bpp */
+				costPlot = ((costMem << 1) >> 3) + 1;
+				costRpix = costMem << 1;
+				break;
+			case 3:		/* 8bpp */
+				costPlot = costMem + 1;
+				costRpix = costMem << 3;
+				break;
+			default:	/* 4bpp and OBJ (4bpp char format) */
+				costPlot = ((costMem << 2) >> 3) + 1;
+				costRpix = costMem << 2;
+				break;
 		}
-		else
-		{
-			/* Per-opcode cycle budget (see fx_initCycleTable above), or a
-			   number of instructions. */
-			const uint8_t	*cycles = fx_OpcodeCycles[!fx_cycle_accuracy ? 2 : (GSU.pvRegisters[GSU_CFGR] & 0x20) ? 0 : 1];
-			int32_t	left = (int32_t) (fx_cycle_accuracy
-					? (uint32_t) ((uint64_t) nInstructions * FX_CYC_AVG_NUM / FX_CYC_AVG_DEN) : nInstructions);
-			uint32_t	idx, status;
 
-			left = fx_skipWait(left, cycles);
-			while (left > 0 && ((status = GSU.vStatusReg) & FLG_G))
-				FX_STEP(status);
-			/* only for the save states, which have it: counting instructions
-			   goes one past the last */
-			GSU.vCounter = (!fx_cycle_accuracy && TF(G)) ? ~(uint32_t) 0 : 0;
+		GSU.vCounter = (uint32_t) ((uint64_t) SNES_CYCLES_PER_SCANLINE
+		                           * SuperFXHwTimingPct / 100);
+		while (TF(G) && GSU.vCounter > 0)
+		{
+			uint32_t vOpcode, idx, cost, fetch, fca;
+			uint32_t r15pre = (uint32_t) R15;
+
+			vOpcode = (uint32_t) PIPE;
+			idx = (GSU.vStatusReg & 0x300) | vOpcode;
+			if (!all_bus && fx_waitsForBus(idx))
+			{
+				GSU.vCounter = 0;
+				break;
+			}
+			FETCHPIPE;
+			(*fx_OpcodeTable[idx])();
+
+			/* Cache-aware fetch charge (per pipe byte). */
+			fca = (uint32_t) (uint16_t) (r15pre - GSU.vCacheBaseReg);
+			if (GSU.bCacheActive && fca < 512)
+			{
+				uint32_t bit = 1U << (fca >> 4);
+
+				fetch = costCache;
+				if (!(GSU.vHwFillMask & bit))
+				{
+					GSU.vHwFillMask |= bit;
+					fetch += costMem << 4;	/* 16-byte line fill */
+				}
+			}
+			else
+				fetch = costMem;
+
+			cost = fetch * fx_HwLen[idx];
+			if (vOpcode == 0x4c)
+				cost += ((idx >> 8) & 1) ? costRpix : costPlot;
+			else if ((vOpcode & 0xf0) == 0x80)
+				cost += costMult;	/* mult/umult, reg and imm */
+			else if (vOpcode == 0x9f)
+				cost += costFmult;	/* fmult/lmult */
+			else
+				cost += fx_HwExec[cs][idx];
+
+			GSU.vCounter = (GSU.vCounter > cost) ? (GSU.vCounter - cost) : 0;
 		}
 	}
 	else
 	{
-		CF(G);
+		/* Per-opcode cycle budget (see fx_initCycleTable above), or a
+		   number of instructions. */
+		const uint8_t	*cycles = fx_OpcodeCycles[!fx_cycle_accuracy ? 2 : (GSU.pvRegisters[GSU_CFGR] & 0x20) ? 0 : 1];
+		int32_t	left = (int32_t) (fx_cycle_accuracy
+				? (uint32_t) ((uint64_t) nInstructions * FX_CYC_AVG_NUM / FX_CYC_AVG_DEN) : nInstructions);
+		uint32_t	idx, status;
+
+		if (all_bus)
+		{
+			left = fx_skipWait(left, cycles);
+			while (left > 0 && ((status = GSU.vStatusReg) & FLG_G))
+				FX_STEP(status);
+		}
+		else
+		{
+			while (left > 0 && ((status = GSU.vStatusReg) & FLG_G)
+					&& !fx_waitsForBus((status & 0x300) | (uint32_t) PIPE))
+				FX_STEP(status);
+		}
+		/* only for the save states, which have it: counting instructions
+		   goes one past the last */
+		GSU.vCounter = (!fx_cycle_accuracy && TF(G)) ? ~(uint32_t) 0 : 0;
 	}
 
 	/* Store GSU registers*/

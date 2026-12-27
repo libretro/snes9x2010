@@ -94,6 +94,15 @@ the frames and samples must come out exactly as if it had not.
 - **Time it with `framehash --bench` by the wall figure.** The CPU figure
   adds both threads together.
 
+## SuperFX and the bus
+
+- **RON and RAN stop an access, not the SuperFX.** While the SNES has the ROM
+  or the RAM, `S9xSuperFXExec` goes on up to the first instruction that needs
+  it and tries again next line. Dirt Racer queues commands for a SuperFX that
+  runs all the time, a byte at a time with RAN off, and reads past the end of
+  its queue without this.
+- What is in the 512 bytes of the cache counts as loaded.
+
 ## SuperFX polygon resolution
 
 - **The game sees nothing of it.** `src/fxhires.c` keeps a finer drawing next
@@ -233,8 +242,9 @@ check bounds before the access rather than after it.
   Takes core options too: run it over the Mode 7 hires ones and the pseudo
   hires blend after a change to rendering, and once with `no-read`.
 - `tools/fxwait_test.c` - random SuperFX loops, run with and without
-  `fx_skipWait`, have to leave the same registers and RAM. For a change to
-  what an instruction does or to `fx_onlyReads`.
+  `fx_skipWait`, have to leave the same registers and RAM, and which opcodes
+  wait for the ROM or the RAM is compared with what each does. For a change to
+  what an instruction does, to `fx_onlyReads` or to `fx_waitsForBus`.
 - `tools/fxhires_test.c` - the SuperFX polygons, walls, floors and objects at 2x and 4x against the same
   scene filled at that size, through flips, clipping, clears, writes from
   elsewhere and run-ahead. It includes the source and needs no ROM.

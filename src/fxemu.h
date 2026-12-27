@@ -162,14 +162,12 @@ struct FxInfo_s
 	uint8_t	oneLineDone;
 };
 
-/* Run when GO is set and at least one of RAN/RON is granted, not only
- * when both are: the GSU itself runs on GO alone (ares gates only the
- * S-CPU bus view on RAN/RON), and several titles start it with a
- * single grant bit. Ported from mainline snes9x (af4ec50b). */
+/* Run when GO is set.  Without the ROM or the RAM (RON, RAN) the SuperFX still
+ * runs, and waits when it needs them: S9xSuperFXExec. */
 extern int      fx_hw_timing;           /* 0 = legacy/cycle-accuracy budgets, 1 = hardware costs */
 extern uint32_t SuperFXHwTimingPct;     /* overclock percentage for the hardware budget */
 
-#define CHECK_EXEC_SUPERFX() ((Memory.FillRAM[0x3000 + GSU_SFR] & FLG_G) && (Memory.FillRAM[0x3000 + GSU_SCMR] & 0x18) != 0)
+#define CHECK_EXEC_SUPERFX() (Memory.FillRAM[0x3000 + GSU_SFR] & FLG_G)
 
 extern struct FxInfo_s	SuperFX;
 

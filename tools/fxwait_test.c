@@ -3,6 +3,9 @@
  * of which only look at RAM, and some that write to it or count: each is run
  * with and without that, for any length of time, and has to end the same.
  *
+ * It also waits when an instruction needs the ROM or the RAM while the SNES has
+ * it.  Which do is found out here by running each with something else in there.
+ *
  *	cc -std=gnu89 -O2 -g -w -fsanitize=address,undefined tools/fxwait_test.c \
  *		-Isrc -Ilibretro -Ilibretro/libretro-common/include -o fxwait_test
  *	./fxwait_test [programs]
@@ -111,6 +114,83 @@ static void plain (int32_t left, const uint8_t *cycles)
 		FX_STEP(status);
 }
 
+static int step (const struct FxRegs_s *at, uint32_t idx, struct FxRegs_s *after)
+{
+	const uint8_t	*cycles = fx_OpcodeCycles[0];
+	int32_t	left = 100;
+	int	changed;
+
+	GSU = *at;
+	memcpy(ram_kept, ram, sizeof(ram));
+	FX_STEP(GSU.vStatusReg);
+	*after = GSU;
+	after->vRomBuffer = 0;
+	changed = memcmp(ram_kept, ram, sizeof(ram)) != 0;
+	memcpy(ram, ram_kept, sizeof(ram));
+	return changed;
+}
+
+/* Does it wait for the RAM and for the ROM if, and only if, what is in there or
+ * what it writes makes a difference? */
+static int bus (const struct FxRegs_s *start)
+{
+	static struct FxRegs_s	at, one, other;
+	uint32_t	idx, k, t;
+
+	for (idx = 0; idx < 0x400; idx++)
+	{
+		int	uses_ram = FALSE, uses_rom = FALSE, waits_ram, waits_rom;
+
+		for (t = 0; t < 40; t++)
+		{
+			at = *start;
+			for (k = 0; k < 16; k++)
+				at.avReg[k] = rnd(0x10000);
+			at.pvSreg     = &GSU.avReg[rnd(14)];
+			at.pvDreg     = &GSU.avReg[rnd(14)];
+			at.vPipe      = (uint8_t) idx;
+			at.vStatusReg = FLG_G | (idx & 0x300);
+			at.vColorReg  = rnd(256);
+
+			uses_ram |= step(&at, idx, &one);
+			for (k = 0; k < sizeof(ram); k++)
+				ram[k] ^= 0xa5;
+			uses_ram |= step(&at, idx, &other);
+			uses_ram |= memcmp(&one, &other, sizeof(one)) != 0;
+			at.vRomBuffer ^= 0xa5;
+			step(&at, idx, &one);
+			uses_rom |= memcmp(&one, &other, sizeof(one)) != 0;
+		}
+
+		/* the program in the cache, and then not */
+		GSU = *start;
+		GSU.bCacheActive = TRUE;
+		GSU.vCacheBaseReg = 0x8000;
+		R15 = 0x81ff;
+		registers[GSU_SCMR] = 0x10;
+		waits_ram = fx_waitsForBus(idx);
+		registers[GSU_SCMR] = 0x08;
+		waits_rom = fx_waitsForBus(idx);
+		if (waits_ram != uses_ram || waits_rom != uses_rom)
+		{
+			printf("FAIL opcode %03x: RAM %d, waits %d; ROM %d, waits %d\n", (unsigned) idx, uses_ram, waits_ram, uses_rom, waits_rom);
+			return FALSE;
+		}
+		R15 = 0x8200;
+		waits_rom = fx_waitsForBus(idx);
+		GSU.vPrgBankReg = 0x70;
+		registers[GSU_SCMR] = 0x10;
+		waits_ram = fx_waitsForBus(idx);
+		registers[GSU_SCMR] = 0x18;
+		if (!waits_ram || !waits_rom || fx_waitsForBus(idx))
+		{
+			printf("FAIL opcode %03x, not in the cache\n", (unsigned) idx);
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
 int main (int argc, char **argv)
 {
 	const int	programs = argc > 1 ? atoi(argv[1]) : 200000;
@@ -140,6 +220,8 @@ int main (int argc, char **argv)
 	for (i = 0; i < 0x20000; i++)
 		ram[i] = (uint8_t) rnd(256);
 	start = GSU;
+	if (!bus(&start))
+		return 1;
 
 	for (i = 0; i < programs; i++)
 	{
