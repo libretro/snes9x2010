@@ -137,6 +137,11 @@ check bounds before the access rather than after it.
   `S9xPPUPostLoadState` and `S9xDSPPostLoadState`. A new field that indexes
   something goes there too. What the cartridge decides, as the timing of a
   scanline, is not taken from the state at all.
+- Whatever outlives a frame and is not in the state still has the value of the
+  frames that were run ahead. What can be worked out again is dropped after
+  loading (`HDMAMemPointers`), and the rest is saved: a flag or two fit in
+  `FillRAM` in the place of a register that can only be read, which keeps
+  states good in both directions (`IPPU.FirstVRAMRead`).
 - The makefile does not track headers: `make clean` after changing one.
 
 ## Tests
@@ -178,6 +183,8 @@ check bounds before the access rather than after it.
   With a number after the ROM it also loads that many states with random
   bytes changed and runs on from each. Do that with the sanitizer build, and
   on a ROM of each chip, after a change to what a state holds.
+  Run it on the ROM `tools/gen_framehash_rom.c` writes with `--states` too,
+  whose frames end where the most is under way.
 - `tools/frame_test.c` - every `retro_run` shows one frame, writes all of it,
   and nothing past the end of the buffer the frontend lent.
   Takes core options too: run it over the Mode 7 hires ones and the pseudo

@@ -192,6 +192,8 @@
 #include "controls.h"
 #include "display.h"
 
+extern uint8_t	*HDMAMemPointers[8];
+
 #ifndef min
 #define min(a,b)	(((a) < (b)) ? (a) : (b))
 #endif
@@ -1413,6 +1415,9 @@ uint8_t S9xFreezeGame (void)
 
 	FreezeBlock(&s, "SRA", Memory.SRAM, Memory.SRAMReach);
 
+	/* Whether the next read of VRAM is the first since its address was set,
+	   in the place of a register that can only be read. */
+	Memory.FillRAM[0x2139] = IPPU.FirstVRAMRead;
 	FreezeBlock(&s, "FIL", Memory.FillRAM, 0x8000);
 
 	ptr = FreezeOpen(&s, "SND", SPC_SAVE_STATE_BLOCK_SIZE);
@@ -1854,7 +1859,12 @@ uint8_t S9xUnfreezeGame (void)
 	/* After S9xReset, which clears it */
 	UNFREEZE(B_DMA, DMA, SnapDMA);
 	for (i = 0; i < 8; i++)
+	{
 		DMA[i].TransferMode &= 7;
+		/* Of the tables as they were being read before; worked out again
+		   from the addresses by the next line that needs it. */
+		HDMAMemPointers[i] = NULL;
+	}
 
 	CPU.InDMA = CPU.InHDMA = FALSE;
 	CPU.InDMAorHDMA = CPU.InWRAMDMAorHDMA = FALSE;
@@ -1863,6 +1873,7 @@ uint8_t S9xUnfreezeGame (void)
 	S9xFixColourBrightness();
 	IPPU.RenderThisFrame = TRUE;
 	IPPU.OBJChanged = TRUE;
+	IPPU.FirstVRAMRead = Memory.FillRAM[0x2139] & 1;
 
 	hdma_byte = Memory.FillRAM[0x420c];
 	S9xSetCPU(hdma_byte, 0x420c);

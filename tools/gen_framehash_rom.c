@@ -24,6 +24,11 @@
  * from a core that collapses no loops, which one is with the line that
  * sets IDLE_PROBE_FLAG in S9xIdleLoopLook taken out.
  *
+ * With --states it writes a third, for tools/state_test.c.  Every frame ends
+ * in a DMA that goes on into the next one, so where a state is taken HDMA is
+ * in the middle of a table, which is another one the frame after, and the
+ * address of VRAM has been set and nothing read from it yet.
+ *
  * 128 KB because memmap.c rejects anything reporting less than 2^7 KB.
  *
  *   cc -O2 -o gen_framehash_rom tools/gen_framehash_rom.c
@@ -150,6 +155,92 @@ static unsigned hdma_wait(void)
    return L;
 }
 
+/* DMA from $00:8000 to $7F:0000, about 165 bytes a line */
+static void long_dma(int bytes)
+{
+   e(0x9C); w(0x2181);
+   e(0x9C); w(0x2182);
+   lda_sta(0x01, 0x2183);
+   e(0x9C); w(0x4312);
+   lda_sta(0x80, 0x4313);
+   e(0x9C); w(0x4314);
+   lda_sta(bytes & 0xFF, 0x4315);
+   lda_sta(bytes >> 8, 0x4316);
+   lda_sta(0x02, 0x420B);
+}
+
+/* The --states program.  Returns the NMI handler. */
+static unsigned states(void)
+{
+   unsigned L, top, nmi, i;
+
+   e(0x78); e(0x18); e(0xFB);        /* SEI ; CLC ; XCE            */
+   e(0xE2); e(0x20);                 /* SEP #$20   8-bit A         */
+   e(0xC2); e(0x10);                 /* REP #$10   16-bit X,Y      */
+   e(0x9C); w(0x4200);
+   lda_sta(0x8F, 0x2100);
+   lda_sta(0x80, 0x2115);            /* step after the high byte   */
+   e(0xA2); w(0x0000); stx(0x2116);
+   e(0xA0); w(0x1000);               /* LDY #$1000                 */
+   L = n;
+   e(0x98);                          /* TYA                        */
+   sta(0x2118);
+   e(0x49); e(0x5A);                 /* EOR #$5A                   */
+   sta(0x2119);
+   e(0x88);                          /* DEY                        */
+   bne(L);
+   e(0x9C); w(0x212C);               /* backdrop only              */
+   e(0x9C); w(0x212D);
+   e(0x9C); w(0x2131);
+   e(0x9C); w(0x4300);               /* one register: brightness   */
+   e(0x9C); w(0x4301);
+   e(0x9C); w(0x4302);
+   lda_sta(0xF0, 0x4303);
+   e(0x9C); w(0x4304);
+   lda_sta(0x01, 0x420C);
+   e(0x9C); w(0x4310);
+   lda_sta(0x80, 0x4311);
+   e(0xA2); w(0x0000);
+   e(0x86); e(0x10);                 /* STX $10                    */
+   e(0x64); e(0x12);                 /* STZ $12                    */
+   lda_sta(0x0F, 0x2100);
+   lda_sta(0x80, 0x4200);
+
+   top = n;
+   e(0xCB);                          /* WAI                        */
+   long_dma(0x7800);
+   e(0xA6); e(0x10);                 /* LDX $10                    */
+   stx(0x2116);
+   long_dma(0x6000);                 /* the frame ends in this one */
+   e(0x9C); w(0x2121);
+   e(0xAD); w(0x2139);
+   sta(0x2122);
+   e(0xAD); w(0x213A);
+   e(0x29); e(0x7F);
+   sta(0x2122);
+   e(0xE8);                          /* INX                        */
+   e(0x86); e(0x10);
+   bra(top);
+
+   nmi = n;
+   e(0x48);                          /* PHA                        */
+   e(0xA5); e(0x12);                 /* LDA $12                    */
+   e(0x49); e(0x02);
+   e(0x85); e(0x12);
+   e(0x09); e(0xF0);                 /* $F000 or $F200             */
+   sta(0x4303);
+   e(0x68); e(0x40);                 /* PLA ; RTI                  */
+
+   /* A byte for each of 254 lines.  Dark down to where the state is taken:
+    * what has been drawn of a picture by then is not in it. */
+   for (i = 0; i < 0x100; i++)
+   {
+      rom[0x7000 + i] = (unsigned char) ((i & 0x7F) ? ((i < 64) ? 0 : i & 15) : 0xFF);
+      rom[0x7200 + i] = (unsigned char) ((i & 0x7F) ? ((i < 64) ? 0 : ~i & 15) : 0xFF);
+   }
+   return nmi;
+}
+
 int main(int argc, char **argv)
 {
    const char *out = (argc > 1) ? argv[1] : "framehash_test.sfc";
@@ -168,6 +259,12 @@ int main(int argc, char **argv)
    {
       M   = 0;
       nmi = hdma_wait();
+      goto header;
+   }
+   if (argc > 2 && !strcmp(argv[2], "--states"))
+   {
+      M   = 0;
+      nmi = states();
       goto header;
    }
 

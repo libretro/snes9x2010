@@ -11,14 +11,17 @@
  *
  * Then the same frames twice from one state: once plainly, and once the way
  * run-ahead does it, saving after every frame, running on, and loading.
+ * And that with states that are taken as run-ahead's and as any others.
  * It runs up to five frames on: a tile the next frame writes again anyway
  * would not show that it was left stale.  The core keeps what it can over
  * such a load, decoded tiles above all, and both have to show and play the
- * same.
+ * same, and be in the same state.
  *
  *   cc -O2 -Ilibretro/libretro-common/include -o state_test \
  *      tools/state_test.c -ldl
- *   ./state_test ./snes9x2010_libretro.so framehash_test.sfc */
+ *   ./state_test ./snes9x2010_libretro.so framehash_test.sfc
+ *
+ * and once with the ROM that gen_framehash_rom writes with --states. */
 
 #include <dlfcn.h>
 #include <stdio.h>
@@ -179,7 +182,7 @@ int main(int argc, char **argv)
 	long len;
 	size_t pos;
 	int i, pass, blocks = 0, cuts = 0;
-	uint32_t shown[2];
+	uint32_t shown[3];
 
 	if (argc < 3)
 	{
@@ -298,13 +301,13 @@ int main(int argc, char **argv)
 
 	printf("%d blocks, %d cuts: ok\n", blocks, cuts);
 
-	for (pass = 0; pass < 2; pass++)
+	for (pass = 0; pass < 3; pass++)
 	{
 		frame   = 0;
 		context = RETRO_SAVESTATE_CONTEXT_NORMAL;
 		p_retro_unserialize(before, size);
 		p_retro_run(); /* a state has no picture; begin with a new one */
-		context = RETRO_SAVESTATE_CONTEXT_RUNAHEAD_SAME_INSTANCE;
+		context = (pass == 2) ? RETRO_SAVESTATE_CONTEXT_NORMAL : RETRO_SAVESTATE_CONTEXT_RUNAHEAD_SAME_INSTANCE;
 		heard   = 2166136261u;
 		for (i = 0; i < 1200; i++)
 		{
@@ -313,10 +316,11 @@ int main(int argc, char **argv)
 			listening = 1;
 			p_retro_run();
 			listening = 0;
+			if (!p_retro_serialize(after, size))
+				return 1;
+			digest(after, size);
 			if (pass)
 			{
-				if (!p_retro_serialize(after, size))
-					return 1;
 				for (ahead = i % 5; ahead >= 0; ahead--, frame++)
 					p_retro_run();
 				if (!p_retro_unserialize(after, size))
@@ -325,9 +329,9 @@ int main(int argc, char **argv)
 		}
 		shown[pass] = heard;
 	}
-	if (shown[0] != shown[1])
+	if (shown[0] != shown[1] || shown[0] != shown[2])
 	{
-		printf("run-ahead shows something else than running does\n");
+		printf("run-ahead is somewhere else than running is\n");
 		return 1;
 	}
 	printf("run-ahead: ok\n");
