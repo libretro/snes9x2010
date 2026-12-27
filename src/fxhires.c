@@ -276,6 +276,8 @@ static struct
 	uint8_t	*fine;                   /* has more in it than the native one */
 	uint16_t	*refs;
 	uint16_t	*unused;
+	uint32_t	*born;                   /* which one it is, of all there were */
+	uint32_t	births;
 	uint32_t	n_unused;
 
 	/* who has them */
@@ -322,6 +324,7 @@ static struct
 	uint8_t	*under_depth;
 	uint16_t	*frame;
 	uint8_t	done[FH_LINES];
+	uint64_t	made_of[FH_LINES];       /* what is in it, or 0 */
 } fh;
 
 int	S9xFxHiresOn = 0;
@@ -349,6 +352,7 @@ static uint32_t fh_new (uint32_t bytes)
 	fh.refs[id]      = 1;
 	fh.key_bytes[id] = (uint8_t) bytes;
 	fh.fine[id]      = 0;
+	fh.born[id]      = ++fh.births;
 	return id;
 }
 
@@ -2117,16 +2121,93 @@ static int fh_is_pixel (const uint8_t *in, uint32_t c, int sc)
 	return in[0] == c && in[1] == c && in[16] == c && in[17] == c;
 }
 
+/* One number for all that a line is made of.  A game draws a third or less of
+ * the pictures that are shown, and a line that is made of the same is still
+ * there from the last one. */
+#define FH_MIX(sum, v) \
+	do \
+	{ \
+		(sum)  = ((sum) ^ (uint64_t) (v)) * (((uint64_t) 0x9e3779b9 << 32) | 0x7f4a7c15); \
+		(sum) ^= (sum) >> 32; \
+	} while (0)
+
+static uint64_t fh_sum (uint64_t sum, const void *data, size_t bytes)
+{
+	const uint8_t	*at = (const uint8_t *) data;
+	uint64_t	v;
+
+	for (; bytes; bytes -= 8, at += 8)
+	{
+		memcpy(&v, at, 8);
+		FH_MIX(sum, v);
+	}
+	return sum;
+}
+
+/* Whether it has to be made again. */
+static int fh_line_is_new (uint32_t y, uint64_t sum)
+{
+	sum |= 1;
+	if (fh.made_of[y] == sum)
+		return FALSE;
+	fh.made_of[y] = sum;
+	return TRUE;
+}
+
+static void fh_sum_lines (uint64_t *sum, uint32_t from, uint32_t to)
+{
+	const struct SRenderRegs	*regs = S9xCurRenderRegs;
+	const uint64_t	all = fh_sum(GFX.FixedColour | ((uint32_t) PPU.Brightness << 16),
+			regs->ScreenColors, 256 * sizeof(regs->ScreenColors[0]));
+	uint32_t	y, i, r;
+	int	math = FALSE;
+
+	for (y = from; y < to; y++)
+		sum[y] = all;
+	for (i = 0; i < fh.n_records; i++)
+	{
+		const struct fh_record	*rec = &fh.records[i];
+		uint64_t	one = fh.born[rec->tile];
+
+		FH_MIX(one, (uint32_t) rec->x | ((uint64_t) rec->z << 32) | ((uint64_t) rec->math << 40)
+				| ((uint64_t) rec->start << 48) | ((uint64_t) rec->width << 56));
+		FH_MIX(one, (size_t) rec->colors);
+		FH_MIX(one, rec->hflip | ((uint32_t) rec->vflip << 8) | ((uint32_t) (rec->clip != 0) << 16));
+		math |= rec->math;
+		for (r = 0; r < rec->lines && rec->y + r < to; r++)
+			FH_MIX(sum[rec->y + r], one + rec->line + r);
+	}
+	for (y = from; y < to; y++)
+	{
+		const size_t	at = (size_t) y * regs->PPL;
+
+		sum[y] = fh_sum(sum[y], regs->Screen + at,   256 * sizeof(uint16_t));
+		sum[y] = fh_sum(sum[y], fh.under + at,       256 * sizeof(uint16_t));
+		sum[y] = fh_sum(sum[y], fh.under_depth + at, 256);
+		if (math)
+		{
+			sum[y] = fh_sum(sum[y], GFX.SubScreen + at,  256 * sizeof(uint16_t));
+			sum[y] = fh_sum(sum[y], GFX.SubZBuffer + at, 256);
+		}
+	}
+}
+
 void S9xFxHiresCompose (void)
 {
 	const int	sc  = fh.scale;
 	const int	row = 256 * sc;
+	uint64_t	sum[FH_LINES];
+	uint8_t	again[FH_LINES];
 	uint32_t	y, i;
+	const uint32_t	end = (S9xCurRenderRegs->EndY < FH_LINES) ? S9xCurRenderRegs->EndY + 1 : FH_LINES;
 
-	for (y = S9xCurRenderRegs->StartY; y <= S9xCurRenderRegs->EndY && y < FH_LINES; y++)
+	fh_sum_lines(sum, S9xCurRenderRegs->StartY, end);
+	for (y = S9xCurRenderRegs->StartY; y < end; y++)
 	{
-		fh_widen(fh.frame + (size_t) y * sc * row, S9xCurRenderRegs->Screen + y * S9xCurRenderRegs->PPL, 256, sc);
+		again[y]   = (uint8_t) fh_line_is_new(y, sum[y]);
 		fh.done[y] = TRUE;
+		if (again[y])
+			fh_widen(fh.frame + (size_t) y * sc * row, S9xCurRenderRegs->Screen + y * S9xCurRenderRegs->PPL, 256, sc);
 	}
 
 	for (i = 0; i < fh.n_records; i++)
@@ -2136,11 +2217,13 @@ void S9xFxHiresCompose (void)
 		const int	plain = fh.key_bytes[rec->tile] == 64 && !rec->math && !rec->clip;
 		uint32_t	r, n;
 
-		for (r = 0; r < rec->lines && rec->y + r < FH_LINES; r++)
+		for (r = 0; r < rec->lines && rec->y + r < end; r++)
 		{
 			const uint32_t	line = rec->vflip ? 7 - (rec->line + r) : rec->line + r;
 			uint8_t	native[8];
 
+			if (!again[rec->y + r])
+				continue;
 			fh_native_row(native, rec->tile, line);
 
 			for (n = rec->start; n < (uint32_t) rec->start + rec->width; n++)
@@ -2213,8 +2296,12 @@ const uint16_t *S9xFxHiresPresent (int width, int height,
 	if (width == 256 && height <= FH_LINES)
 	{
 		for (y = 0; y < height; y++)
-			if (!fh.done[y])
-				fh_widen(fh.frame + (size_t) y * sc * 256 * sc, GFX.Screen + (size_t) y * (GFX.Pitch >> 1), 256, sc);
+		{
+			const uint16_t	*in = GFX.Screen + (size_t) y * (GFX.Pitch >> 1);
+
+			if (!fh.done[y] && fh_line_is_new(y, fh_sum(0, in, 256 * sizeof(uint16_t))))
+				fh_widen(fh.frame + (size_t) y * sc * 256 * sc, in, 256, sc);
+		}
 		*out_width  = width * sc;
 		*out_height = height * sc;
 		*out_pitch  = 256 * sc * (int) sizeof(uint16_t);
@@ -2235,6 +2322,7 @@ static void fh_free (void)
 	free(fh.fine);
 	free(fh.refs);
 	free(fh.unused);
+	free(fh.born);
 	free(fh.under);
 	free(fh.under_depth);
 	free(fh.frame);
@@ -2247,6 +2335,7 @@ static void fh_free (void)
 	fh.fine        = NULL;
 	fh.refs        = NULL;
 	fh.unused      = NULL;
+	fh.born        = NULL;
 	fh.under       = NULL;
 	fh.under_depth = NULL;
 	fh.frame       = NULL;
@@ -2394,6 +2483,7 @@ int S9xFxHiresSetScale (int scale)
 	fh.fine        = (uint8_t *) malloc(FH_POOL);
 	fh.refs        = (uint16_t *) malloc(FH_POOL * sizeof(uint16_t));
 	fh.unused      = (uint16_t *) malloc(FH_POOL * sizeof(uint16_t));
+	fh.born        = (uint32_t *) malloc(FH_POOL * sizeof(uint32_t));
 	fh.under       = (uint16_t *) malloc(screen * sizeof(uint16_t));
 	fh.under_depth = (uint8_t *) malloc(screen);
 	fh.frame       = (uint16_t *) malloc((size_t) 256 * FH_LINES * scale * scale * sizeof(uint16_t));
@@ -2404,7 +2494,7 @@ int S9xFxHiresSetScale (int scale)
 	}
 	if (fh.strips)
 		fh.walls = (struct fh_walls *) malloc(sizeof(*fh.walls));
-	if (!fh.pixels || !fh.key || !fh.key_bytes || !fh.fine || !fh.refs || !fh.unused
+	if (!fh.pixels || !fh.key || !fh.key_bytes || !fh.fine || !fh.refs || !fh.unused || !fh.born
 			|| !fh.under || !fh.under_depth || !fh.frame
 			|| (fh.marks && (!fh.edges || !fh.saved_edges)) || (fh.strips && !fh.walls))
 	{
@@ -2417,6 +2507,7 @@ int S9xFxHiresSetScale (int scale)
 	memset(fh.saved_ram,  0, sizeof(fh.saved_ram));
 	memset(fh.saved_vram, 0, sizeof(fh.saved_vram));
 	memset(fh.done,       0, sizeof(fh.done));
+	memset(fh.made_of,    0, sizeof(fh.made_of));
 	memset(fh.key[0],     0, sizeof(fh.key[0]));
 	memset(fh.pixels,     0, fh.tile_bytes);
 	memset(fh.refs,       0, FH_POOL * sizeof(uint16_t));

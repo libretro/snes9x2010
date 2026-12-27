@@ -30,6 +30,7 @@
 struct FxRegs_s	GSU;
 struct SGFX	GFX;
 struct InternalPPU	IPPU;
+struct SPPU	PPU;
 struct SBG	BG;
 CMemory	Memory;
 struct SSettings	Settings;
@@ -45,7 +46,7 @@ uint8_t	brightness_cap[64];
 static uint8_t	ram[0x20000], vram[0x10000], rom[0x10000];
 static uint8_t	truth[ROWS * 8 * 4][COLS * 8 * 4], kept[ROWS * 8 * 4][COLS * 8 * 4];
 static uint8_t	ram_kept[0x20000];
-static uint16_t	screen[WIDE * 240], colors[256];
+static uint16_t	screen[WIDE * 240], colors[256 + 128];
 static uint8_t	zbuffer[WIDE * 240];
 static uint8_t	buffered[2048], unused[2048], vram_kept[0x10000];
 static uint32_t	seed = 1;
@@ -1175,6 +1176,134 @@ static void walls (int rounds)
 	}
 }
 
+/* A line that is made of the same as in the last picture is left as it is.  One
+ * thing at a time changes here, and that has to give what making all of it
+ * again does. */
+#define REUSE_TILES 6
+static struct fh_record	again_records[REUSE_TILES * 4];
+static uint16_t	again_picture[256 * 64 * 16], sub[WIDE * 240];
+static uint8_t	sub_depth[WIDE * 240];
+static uint16_t	halves[0x10000];         /* what the colour math looks up */
+
+static void again_tile (uint32_t *id)
+{
+	uint32_t	i;
+
+	*id = fh_new(rnd(2) ? 64 : 32);
+	fh.fine[*id] = 1;
+	for (i = 0; i < 64; i++)
+		fh.key[*id][i] = (uint8_t) rnd(256);
+	for (i = 0; i < fh.tile_bytes; i++)
+		fh_pixels(*id)[i] = (uint8_t) (rnd(3) ? rnd(256) : 0);
+}
+
+static void again_compose (void)
+{
+	memcpy(fh.records, again_records, sizeof(again_records));
+	fh.n_records = REUSE_TILES * 4;
+	S9xFxHiresCompose();
+}
+
+static void reuse (int rounds)
+{
+	const uint32_t	lines = REUSE_TILES * 8;
+	const size_t	bytes = (size_t) 256 * lines * sc * sc * sizeof(uint16_t);
+	uint32_t	id[REUSE_TILES], i, at, what;
+	uint16_t	mark;
+
+	S9xFxHiresSetScale(1);
+	S9xFxHiresSetScale(sc);
+	regs.EndY       = lines - 1;
+	GFX.SubScreen   = sub;
+	GFX.SubZBuffer  = sub_depth;
+	GFX.FixedColour = 0x1234;
+	GFX.X2          = halves;
+	GFX.ZERO        = halves;
+	for (i = 0; i < 0x10000; i++)
+		halves[i] = (uint16_t) rnd(0x10000);
+	for (i = 0; i < REUSE_TILES; i++)
+		again_tile(&id[i]);
+	for (i = 0; i < lines * WIDE; i++)
+	{
+		screen[i]         = (uint16_t) rnd(0x10000);
+		sub[i]            = (uint16_t) rnd(0x10000);
+		fh.under[i]       = (uint16_t) rnd(0x10000);
+		fh.under_depth[i] = (uint8_t) (rnd(4) ? 1 : 60);
+		sub_depth[i]      = (uint8_t) rnd(64);
+	}
+	for (i = 0; i < REUSE_TILES * 4; i++)
+	{
+		struct fh_record	*rec = &again_records[i];
+
+		memset(rec, 0, sizeof(*rec));
+		rec->tile   = (uint16_t) id[i / 4];
+		rec->colors = colors;
+		rec->x      = 16 + (i & 3) * 8;
+		rec->y      = (uint16_t) (i / 4 * 8);
+		rec->z      = 47;
+		rec->width  = rec->lines = 8;
+		rec->math   = (uint8_t) ((i & 1) ? 1 + rnd(6) : 0);
+	}
+	again_compose();
+
+	/* what is not made again stays, whatever it is */
+	mark         = (uint16_t) ~fh.frame[0];
+	fh.frame[0]  = mark;
+	again_compose();
+	if (fh.frame[0] != mark)
+	{
+		printf("FAIL the same line made again\n");
+		failed = 1;
+	}
+	memset(fh.made_of, 0, sizeof(fh.made_of));
+
+	while (rounds-- && !failed)
+	{
+		struct fh_record	*rec = &again_records[rnd(REUSE_TILES * 4)];
+
+		at   = (rec->y + rnd(8)) * WIDE + rec->x + rnd(8);
+		again_compose();
+		what = rnd(14);
+		switch (what)
+		{
+			case 0: screen[at]         ^= 1 << rnd(16); break;
+			case 1: fh.under[at]       ^= 1 << rnd(16); break;
+			case 2: fh.under_depth[at] ^= 61; break;
+			case 3: sub[at]            ^= 1 << rnd(16); break;
+			case 4: sub_depth[at]      ^= 0x20; break;
+			case 5: colors[rnd(256)]   ^= 1 << rnd(16); break;
+			case 6: GFX.FixedColour    ^= 1 << rnd(16); break;
+			case 7: rec->hflip         ^= 1; break;
+			case 8: rec->vflip         ^= 1; break;
+			case 9: rec->z             ^= 47 ^ 61; break;
+			case 10: rec->math          = (uint8_t) rnd(7); break;
+			case 11: rec->colors        = colors + rnd(16) * 16 % 128; break;
+			case 12: rec->x            ^= 32; break;
+			default:
+				/* another one in the same place, as when one is let go */
+				i  = rnd(REUSE_TILES);
+				at = id[i];
+				fh_drop(at);
+				again_tile(&id[i]);
+				if (at != id[i])
+				{
+					printf("FAIL a tile was not used again\n");
+					failed = 1;
+				}
+		}
+		again_compose();
+		memcpy(again_picture, fh.frame, bytes);
+		memset(fh.made_of, 0, sizeof(fh.made_of));
+		again_compose();
+		if (memcmp(again_picture, fh.frame, bytes))
+		{
+			printf("FAIL a line was not made again, %dx, change %u\n", sc, (unsigned) what);
+			failed = 1;
+		}
+	}
+	S9xFxHiresSetScale(1);
+}
+
 int main (int argc, char **argv)
 {
 	const int	rounds = argc > 1 ? atoi(argv[1]) : 40;
@@ -1234,6 +1363,8 @@ int main (int argc, char **argv)
 	depth = 8;
 	for (sc = 2; sc <= 4; sc += 2)
 		walls(rounds * 5);
+	for (sc = 2; sc <= 4; sc += 2)
+		reuse(rounds * 20);
 	S9xFxHiresDeinit();
 	if (!failed)
 		printf("ok: 2x and 4x, 4 and 8 bits and walls, %d rounds each\n", rounds);

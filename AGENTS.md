@@ -130,6 +130,10 @@ the frames and samples must come out exactly as if it had not.
 - **A line takes nothing but registers.** Its error term says how far the
   pixel being plotted is from the true line, up to a pixel and a half with
   the way the loop rounds, so there is nothing to keep between PLOTs.
+- **A line that is made of the same as in the last picture stays**
+  (`fh_sum_lines`), as the games draw fewer pictures than are shown. What can
+  change how one looks has to be in that sum. A tile is in it by its number
+  (`fh.born`): one that is in VRAM is not written to, a copy is.
 - What is behind the polygons comes from drawing the span again without their
   layer, so sprites, windows and colour math need no second implementation.
 
