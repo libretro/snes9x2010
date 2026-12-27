@@ -1,7 +1,7 @@
 /* Test for the SuperFX polygons at a multiple of the resolution.
  *
  * Runs src/fxhires.c on its own, with a GSU of a few registers.  Random
- * polygons and single pixels are plotted the way the games' span loop does
+ * polygons, lines and single pixels are plotted the way the games' loops do
  * it, sent to VRAM, and drawn as tiles, in 4 and 8 bits per pixel and at both
  * scales.  Next to it the same scene is filled into one large bitmap by that
  * loop with every coordinate multiplied, which is what each picture has to
@@ -98,6 +98,7 @@ static void one_pixel (uint32_t x, uint32_t y)
 	GSU.avReg[1]  = x;
 	GSU.avReg[2]  = y;
 	GSU.avReg[12] = 0x1234;
+	GSU.avReg[13] = 0;
 	if (depth == 4)
 		c = (((GSU.vPlotOptionReg & 2) && ((x ^ y) & 1)) ? c >> 4 : c & 15) * 0x11;
 	plot(x, y);
@@ -175,12 +176,83 @@ static void polygon (void)
 	}
 }
 
+/* The way the games' two line loops do it.  The truth goes from one end to
+ * the other in steps of the finer size, as wide as a pixel. */
+static void line (void)
+{
+	const int32_t	x0 = rnd(COLS * 8), y0 = rnd(ROWS * 8);
+	const int32_t	x1 = rnd(3) ? (int32_t) rnd(COLS * 8) : x0;
+	const int32_t	y1 = rnd(3) ? (int32_t) rnd(ROWS * 8) : y0;
+	const int32_t	dx = abs(x1 - x0), dy = abs(y1 - y0);
+	const int32_t	go_x = x1 < x0 ? -1 : 1, go_y = y1 < y0 ? -1 : 1;
+	const int	flat = dx >= dy, reg = rnd(2) ? 4 : 9;
+	const int32_t	major = flat ? dx : dy, minor = flat ? dy : dx;
+	int32_t	x = x0, y = y0, e = ((major - minor) >> 1) - minor, k, i, j;
+
+	if (!major)
+		return;
+	color();
+	for (i = 0; i < 13; i++)
+		rom[0x9000 + i] = fh_along[!flat][i];
+	rom[0x9000 + fh_along_reg[!flat]] |= reg;
+	fh.stroke = NULL;   /* the ROM of a game does not change */
+
+	GSU.avReg[3]   = dx;
+	GSU.avReg[reg] = dy;
+	GSU.avReg[5]   = go_x & 0xffff;
+	GSU.avReg[6]   = go_y & 0xffff;
+	GSU.avReg[13]  = 0x9000 + FH_STROKE_AT;
+	for (k = 0; k <= major; k++)
+	{
+		GSU.avReg[0]  = e & 0xffff;
+		GSU.avReg[1]  = x;
+		GSU.avReg[2]  = y;
+		GSU.avReg[12] = major + 1 - k;
+		GSU.avReg[15] = GSU.avReg[13] + (e < 0 ? 2 : 6);
+		plot(x, y);
+		if (e < 0)
+		{
+			e += major;
+			if (flat)
+				y += go_y;
+			else
+				x += go_x;
+		}
+		e -= minor;
+		if (flat)
+			x += go_x;
+		else
+			y += go_y;
+	}
+
+	for (k = 0; k < (major + 1) * sc; k++)
+	{
+		/* half a pixel before the first one's middle, and on */
+		const int32_t	d = (minor * (2 * k + 1 - sc) + major + 2000 * major) / (2 * major) - 1000;
+
+		for (j = 0; j < sc; j++)
+		{
+			const int32_t	a = k % sc, b = k / sc;
+			int32_t	along = (flat ? x0 : y0) * sc + ((flat ? go_x : go_y) > 0 ? k : -b * sc + sc - 1 - a);
+			int32_t	aside = (flat ? y0 : x0) * sc + (flat ? go_y : go_x) * d + j;
+			int32_t	tx = flat ? along : aside, ty = flat ? aside : along;
+
+			if (tx >= 0 && ty >= 0 && tx < COLS * 8 * sc && ty < ROWS * 8 * sc)
+				truth[ty][tx] = value();
+		}
+	}
+}
+
 static void scene (int n)
 {
 	while (n--)
 	{
-		if (rnd(3))
+		const int	what = rnd(4);
+
+		if (what < 2)
 			polygon();
+		else if (what == 2)
+			line();
 		else
 		{
 			color();

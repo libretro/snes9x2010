@@ -105,9 +105,13 @@ the frames and samples must come out exactly as if it had not.
   DMA, drawing. Nothing has to be told of writes that go around it.
 - **Tiles are lent, not copied**: RAM, VRAM and the last state hold numbers of
   counted tiles, and only one drawn into while someone else has it is copied.
-- **The span loop is recognised by its code**, which Star Fox, Star Fox 2,
-  Stunt Race FX and Vortex share; no game is named and no address. Another
-  engine is another pattern with another `fh_line`.
+- **The loops are recognised by their code**, one for polygons and two for
+  lines, which Star Fox, Star Fox 2, Stunt Race FX and Vortex share; no game
+  is named and no address. Another engine is another pattern with another
+  `fh_line`.
+- **A line takes nothing but registers.** Its error term says how far the
+  pixel being plotted is from the true line, up to a pixel and a half with
+  the way the loop rounds, so there is nothing to keep between PLOTs.
 - What is behind the polygons comes from drawing the span again without their
   layer, so sprites, windows and colour math need no second implementation.
 

@@ -27,6 +27,22 @@ static const uint8_t fh_loop[12] =
 	0xb7, 0x11, 0xc0, 0xb9, 0xc0, 0x1c, 0x61, 0x0b, 0x03, 0xdc, 0x3c, 0x4c
 };
 
+/* The loops for lines, along x and along y.  R1 and R2 are the pixel, R5 and
+ * R6 the way it goes, R3 how far in x; how far in y is in R4 or R9, which
+ * takes the place of the zero.
+ *
+ *	move r13,r15; bcs +4; plot; add r3; with r2; add r6;
+ *	dec r1; with r1; add r5; loop; sub ry
+ *	move r13,r15; bcs +4; plot; add ry; with r1; add r5;
+ *	dec r1; with r2; add r6; loop; sub r3 */
+#define FH_STROKE_AT 2         /* of the BCS */
+static const uint8_t fh_along[2][13] =
+{
+	{ 0x2f, 0x1d, 0x0d, 0x04, 0x4c, 0x53, 0x22, 0x56, 0xe1, 0x21, 0x55, 0x3c, 0x60 },
+	{ 0x2f, 0x1d, 0x0d, 0x04, 0x4c, 0x50, 0x21, 0x55, 0xe1, 0x22, 0x56, 0x3c, 0x63 }
+};
+static const uint8_t fh_along_reg[2] = { 12, 5 };   /* where ry is in them */
+
 struct fh_record
 {
 	const uint16_t	*colors;
@@ -59,6 +75,9 @@ static struct
 	/* the line being plotted */
 	const uint8_t	*loop;           /* last place looked at */
 	int	loop_ok;
+	const uint8_t	*stroke;         /* and for a line */
+	int	stroke_kind;             /* 0 none, 1 along x, 2 along y */
+	uint32_t	stroke_reg;
 	struct fh_rest
 	{
 		uint32_t	left, x, y;
@@ -289,6 +308,111 @@ static void fh_line (uint32_t y, uint32_t bytes, uint32_t c)
 	}
 }
 
+/* Is this a pixel of a line? */
+static int fh_stroke_kind (void)
+{
+	const uint32_t	at = GSU.avReg[13] & 0xffff;
+	const uint32_t	pc = GSU.avReg[15] & 0xffff;
+	const uint8_t	*loop;
+	int	i;
+
+	/* The PLOT is behind the BCS, taken or not. */
+	if (pc != ((at + 2) & 0xffff) && pc != ((at + 6) & 0xffff))
+		return 0;
+	if (at < FH_STROKE_AT || at > 0xffff - 11)
+		return 0;
+
+	loop = GSU.pvPrgBank + at - FH_STROKE_AT;
+	if (loop != fh.stroke)
+	{
+		fh.stroke      = loop;
+		fh.stroke_kind = 0;
+		for (i = 0; i < 2; i++)
+		{
+			const uint32_t	k = fh_along_reg[i];
+
+			if (!memcmp(loop, fh_along[i], k) && !memcmp(loop + k + 1, fh_along[i] + k + 1, 12 - k)
+					&& (loop[k] & 0xf0) == (fh_along[i][k] & 0xf0)
+					&& ((loop[k] & 15) == 4 || (loop[k] & 15) == 9))
+			{
+				fh.stroke_kind = i + 1;
+				fh.stroke_reg  = loop[k] & 15;
+			}
+		}
+	}
+	return fh.stroke_kind;
+}
+
+/* This pixel's part of a line that is as wide as a pixel, with its middle
+ * where it would be between the two ends.  How far that is from the pixel is
+ * what the loop keeps in R0 to tell when to step. */
+static int fh_stroke (uint32_t x, uint32_t y, uint32_t bytes, uint32_t c)
+{
+	const int	kind  = fh_stroke_kind();
+	const int32_t	sc    = fh.scale;
+	const int32_t	dx    = GSU.avReg[3] & 0xffff;
+	const int32_t	dy    = GSU.avReg[fh.stroke_reg & 15] & 0xffff;
+	const int32_t	go_x  = (int16_t) GSU.avReg[5];
+	const int32_t	go_y  = (int16_t) GSU.avReg[6];
+	const int32_t	major = (kind == 1) ? dx : dy;
+	const int32_t	minor = (kind == 1) ? dy : dx;
+	const int32_t	go    = (kind == 1) ? go_x : go_y;
+	const int32_t	side  = (kind == 1) ? go_y : go_x;
+	const int32_t	limit = (int32_t) GSU.vScreenHeight * sc;
+	uint8_t	*cell[5];
+	int32_t	off, i, j, n;
+
+	if (!kind || !major || major > 255 || minor > major)
+		return FALSE;
+	if ((go != 1 && go != -1) || (side != 1 && side != -1))
+		return FALSE;
+
+	/* in halves of a finer pixel, times major */
+	off = (((major - minor) >> 1) - minor - (int16_t) GSU.avReg[0]) * 2 * sc;
+	if (off > 2 * sc * major || off < -2 * sc * major)
+		return FALSE;
+
+	for (i = 0; i < 5; i++)
+		cell[i] = NULL;
+	for (i = 0; i < sc; i++)
+	{
+		const int32_t	m = off + minor * (2 * i + 1 - sc) + major + 2 * major * 2 * sc;
+		const int32_t	d = (m / (2 * major) - 2 * sc) * side;
+		const int32_t	a = (go > 0) ? i : sc - 1 - i;
+
+		for (j = 0; j < sc; j++)
+		{
+			const int32_t	fx = (int32_t) x * sc + ((kind == 1) ? a : d + j);
+			const int32_t	fy = (int32_t) y * sc + ((kind == 1) ? d + j : a);
+			const int32_t	px = fx / sc, py = fy / sc;
+
+			if (fx < 0 || fy < 0 || px > 255 || fy >= limit)
+				continue;
+
+			/* The pixel itself, or one beside it: the loop is a pixel late
+			   to step where the line is steepest, and the line half a one
+			   further on at the far side of this pixel. */
+			n = (kind == 1) ? py - (int32_t) y + 2 : px - (int32_t) x + 2;
+			if (n < 0 || n > 4)
+				continue;
+			if (!cell[n])
+			{
+				const uint8_t	*tile = GSU.apvScreen[py >> 3] + GSU.x[px >> 3];
+				const size_t	at    = (size_t) (tile - GSU.pvRam);
+				uint32_t	id;
+
+				if (at + bytes > fh_ram_size())
+					continue;
+				id = fh_own((uint32_t) (at >> 5), tile, bytes);
+				fh.fine[id] = 1;
+				cell[n] = fh_pixels(id) + ((py & 7) * 8 * sc + (px & 7)) * sc;
+			}
+			cell[n][(fy % sc) * 8 * sc + fx % sc] = (uint8_t) c;
+		}
+	}
+	return TRUE;
+}
+
 void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
 {
 	const uint32_t	sc    = (uint32_t) fh.scale;
@@ -321,7 +445,10 @@ void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
 		drawn = TRUE;
 	}
 	else
+	{
 		fh.rest.left = 0;
+		drawn        = fh_stroke(x, y, bytes, c);
+	}
 
 	id = fh_own((uint32_t) (at >> 5), tile, bytes);
 	fh.current = id;
@@ -820,6 +947,7 @@ int S9xFxHiresSetScale (int scale)
 		fh.unused[fh.n_unused++] = (uint16_t) i;
 	fh.saved      = FALSE;
 	fh.loop       = NULL;
+	fh.stroke     = NULL;
 	fh.rest.left  = 0;
 	fh.current    = 0;
 	fh.n_records  = 0;
