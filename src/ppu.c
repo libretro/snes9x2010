@@ -4877,7 +4877,7 @@ static void S9xDoDMA (void)
 					CPU.InDMA = FALSE;
 					CPU.InDMAorHDMA = FALSE;
 					CPU.CurrentDMAorHDMAChannel = -1;
-					continue;
+					goto next_channel;
 				}
 			}while(c);
 
@@ -5099,7 +5099,7 @@ static void S9xDoDMA (void)
 				CPU.InDMAorHDMA = FALSE; \
 				CPU.InWRAMDMAorHDMA = FALSE; \
 				CPU.CurrentDMAorHDMAChannel = -1; \
-				continue; \
+				goto next_channel; \
 			}
 
 			do
@@ -5451,7 +5451,7 @@ static void S9xDoDMA (void)
 				CPU.InDMAorHDMA = FALSE; \
 				CPU.InWRAMDMAorHDMA = FALSE; \
 				CPU.CurrentDMAorHDMAChannel = -1; \
-				continue; \
+				goto next_channel; \
 			}
 
 			if(!reverse_dma_slow_path)
@@ -5560,6 +5560,10 @@ static void S9xDoDMA (void)
 		CPU.InDMAorHDMA = FALSE;
 		CPU.InWRAMDMAorHDMA = FALSE;
 		CPU.CurrentDMAorHDMAChannel = -1;
+
+		/* HDMA on the channel of a DMA ends it where it is. */
+next_channel:
+		;
 	}
 }
 
