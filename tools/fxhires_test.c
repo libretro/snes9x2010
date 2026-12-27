@@ -7,16 +7,22 @@
  * loop with every coordinate multiplied, which is what each picture has to
  * match, pixel for pixel, through flips, clipping and what is in front.
  *
+ * Walls that are drawn in strips are made up as the console has them, a list
+ * in GSU RAM with everything rounded, from walls that are known exactly.  What
+ * is drawn has to be those within a pixel and a half of the finer ones, but for
+ * a few in ten thousand.
+ *
  * And what must not show does not: a buffer that was cleared, one something
  * else has written to, and tiles of a state that is not the loaded one.
  *
  *   cc -std=gnu89 -O2 -w -o fxhires_test tools/fxhires_test.c \
- *      -Isrc -Ilibretro -Ilibretro/libretro-common/include
+ *      -Isrc -Ilibretro -Ilibretro/libretro-common/include -lm
  *   ./fxhires_test [rounds]
  *
  * Build it with -fsanitize=address,undefined as well.  It needs no ROM. */
 
 #include <stdio.h>
+#include <math.h>
 
 #include "../src/fxhires.c"
 
@@ -244,7 +250,7 @@ static void line (void)
 	}
 }
 
-/* The way Winter Gold does it: edges into a buffer that has a nibble for
+/* The other engine's way: edges into a buffer that has a nibble for
  * each pixel, down or up, and then every line from left to right.  The truth
  * is each finer line's own edges, looked at for every pixel. */
 static struct { int32_t x, slope, from, n, up, color; } made[24];
@@ -655,6 +661,233 @@ static void run (int rounds)
 	}
 }
 
+/* A flat wall: how large a texel is goes evenly from one side to the other. */
+struct wall { double size, grows, eye, before, slope; int from, to, bottom, top, period; };
+
+static double wall_line (const struct wall *w, double x, double v)
+{
+	return FH_HORIZON + (w->eye - v) * (w->size + w->grows * x);
+}
+
+/* Its upper end, or that of something in front of it. */
+static double wall_top (const struct wall *w, double x)
+{
+	const double	top = wall_line(w, x, w->top), before = w->before + w->slope * x;
+
+	return top > before ? top : before;
+}
+
+static uint8_t wall_color (const struct wall *w, double v)
+{
+	return (uint8_t) (1 + ((int) v % w->period) / 4);
+}
+
+static void put_word (uint32_t at, uint32_t v)
+{
+	ram[at]     = (uint8_t) v;
+	ram[at + 1] = (uint8_t) (v >> 8);
+}
+
+static uint8_t	texture[0x10000], maps[0x10000];
+
+static void walls (int rounds)
+{
+	const uint32_t	table = 0x9d08;
+	struct wall	w[2];
+	double	total = 0, edge = 0, off = 0;
+	int	i, j, k, x, y, n, half, state;
+
+	memset(rom + 0x8000, 0, FH_FLOORS_TO);
+	memcpy(rom + 0x8000, fh_wall, sizeof(fh_wall));
+	rom[0x8001] = 3;
+	rom[0x8003] = (uint8_t) (table - 2);
+	rom[0x8004] = (uint8_t) ((table - 2) >> 8);
+	memcpy(rom + 0x8000 + FH_WALL_PLOT, fh_wall_plot, sizeof(fh_wall_plot));
+	memcpy(rom + 0x8000 + FH_FLOOR_PLOT, fh_floor_plot, sizeof(fh_floor_plot));
+	Memory.CalculatedSize = 0x8000 + FH_FLOORS_TO;
+	S9xFxHiresSetScale(1);
+	S9xFxHiresDetect();
+	if (!S9xFxHiresSupported() || !fh.strips || S9xFxHiresSetScale(sc) != sc)
+	{
+		printf("FAIL the walls not found\n");
+		failed = 1;
+		return;
+	}
+	for (i = 0; i < 0x10000; i++)
+		maps[i] = (uint8_t) i;
+	/* 64 and 128 texels, a colour for every four */
+	for (i = 0, j = 0; i < 2; i++)
+	{
+		j = i * 0x100;
+		for (k = 0; k < (i ? 32 : 16); k++)
+			if (k & 1)
+			{
+				texture[j++] = 256 - 4;
+				texture[j++] = 1 + k;
+			}
+			else
+			{
+				texture[j++] = 4;
+				for (n = 0; n < 4; n++)
+					texture[j++] = 1 + k;
+			}
+		texture[j] = 0;
+	}
+	for (i = 0; i < 0x80; i++)
+		GSU.apvRomBank[i] = maps;
+	GSU.apvRomBank[2]  = texture;
+	GSU.vPrgBankReg    = 1;
+	GSU.vPlotOptionReg = 1;
+
+	while (rounds-- && !failed)
+	{
+		uint32_t	at = 0xa000;
+
+		clear(0);
+		half = 8 + rnd(20);
+		for (i = 0; i < 2; i++)
+		{
+			double	a = 0.3 + rnd(700) / 100.0, b = a * (0.4 + rnd(200) / 100.0);
+
+			w[i].from   = i ? half : 0;
+			w[i].to     = i ? FH_STRIPS : half;
+			w[i].grows  = (b - a) / ((w[i].to - w[i].from) * 2);
+			w[i].size   = a - w[i].grows * w[i].from * 2;
+			w[i].period = rnd(2) ? 64 : 128;
+			w[i].bottom = rnd(4) * 8;
+			w[i].top    = w[i].bottom + 8 + rnd(14) * 8;
+			w[i].eye    = rnd(140) + rnd(256) / 256.0;
+			w[i].before = rnd(2) ? (int) rnd(120) : -1e6;
+			w[i].slope  = ((int) rnd(200) - 100) / 100.0;
+		}
+
+		/* the lists */
+		for (k = 0; k < FH_STRIPS; k++)
+		{
+			const struct wall	*u = &w[k >= half];
+			const double	size = u->size + u->grows * (k * 2 + 1);
+			int	step = (int) (256 / size + 0.5);
+			int	low  = (int) floor(wall_line(u, k * 2 + 1, u->bottom) + 0.5) - 1;
+			int	high = (int) floor(wall_top(u, k * 2 + 1)    + 0.5);
+			int	v, last = 0, y1;
+
+			put_word(table + k * 2, 0);
+			if (low > FH_STRIP_H - 1)
+				low = FH_STRIP_H - 1;
+			if (high < 0)
+				high = 0;
+			/* from the top down, a piece for each time the texture begins */
+			for (y = high; y <= low; y = y1 + 1)
+			{
+				v = (int) (u->eye * 256) - ((2 * y + 1 - 2 * FH_HORIZON) * step) / 2;
+				if (v < 0)
+					v = 0;
+				for (y1 = y; y1 < low && (v - (y1 + 1 - y) * step) / 256 >= v / 256 / u->period * u->period && v >= (y1 + 1 - y) * step; y1++)
+					;
+				v = v - (y1 - y) * step;
+				v = v % (u->period * 256);
+				/* where it begins again the console leaves some out */
+				if (y1 < low && v < (u->period - 4) * 256)
+					v += rnd(4) * 256;
+				put_word(last ? last + 12 : table + k * 2, at);
+				last = at;
+				put_word(at,      y1 - y + 1);
+				put_word(at + 2,  step);
+				put_word(at + 4,  y1 | 0x200);
+				put_word(at + 6,  u->period == 64 ? 0 : 0x100);
+				put_word(at + 8,  v);
+				put_word(at + 10, 7);
+				put_word(at + 12, 0);
+				at += 14;
+			}
+		}
+
+		/* and what draws them, with a state loaded somewhere */
+		state = rnd(FH_STRIPS * 2);
+		for (n = 0; n < 2; n++)
+			for (k = 0; k < FH_STRIPS; k++)
+			{
+				const struct wall	*u = &w[k >= half];
+				const double	low = wall_line(u, k * 2 + 1, u->bottom), high = wall_top(u, k * 2 + 1);
+
+				if (n * FH_STRIPS + k == state)
+				{
+					S9xFxHiresStateSaved();
+					S9xFxHiresStateLoaded();
+				}
+				for (y = 0; y < FH_STRIP_H; y++)
+				{
+					const int	in = y >= (int) floor(high + 0.5) && y < (int) floor(low + 0.5);
+
+					if (in == n)
+						continue;
+					GSU.avReg[15]   = 0x8000 + (n ? FH_FLOOR_PLOT : FH_WALL_PLOT) + 1;
+					GSU.vColorReg   = 200 + (y > FH_HORIZON);
+					if (in)
+					{
+						double	v = u->eye - (y + 0.5 - FH_HORIZON) / (u->size + u->grows * (k * 2 + 1));
+
+						GSU.vColorReg = wall_color(u, v < 0 ? 0 : v);
+					}
+					plot(k * 2, y);
+					plot(k * 2 + 1, y);
+				}
+			}
+
+		/* the finer ones against the walls themselves */
+		for (x = 0; x < FH_STRIP_W * sc; x++)
+		{
+			const struct wall	*u = &w[x >= half * 2 * sc];
+			const double	xx = (x + 0.5) / sc, size = u->size + u->grows * xx;
+
+			for (y = 0; y < FH_STRIP_H * sc; y++)
+			{
+				const uint32_t	id = fh.ram[tile_at(x / sc / 8, y / sc / 8) >> 5];
+				const uint8_t	is = fh_pixels(id)[(y % (8 * sc)) * 8 * sc + x % (8 * sc)];
+				double	d, yy, best = 99;
+
+				truth[y][x] = is;
+				total++;
+				for (d = 0; d < 12 && best == 99; d += 0.25)
+					for (i = -1; i <= 1; i += 2)
+					{
+						double	v;
+
+						yy = (y + 0.5 + i * d) / sc;
+						v  = u->eye - (yy - FH_HORIZON) / size;
+						if (is == ((v >= u->bottom && yy >= wall_top(u, xx)) ? wall_color(u, v) : 200 + (yy > FH_HORIZON + 0.5)))
+							best = d;
+					}
+				off  += best > 1.5;
+				/* and what is wall and what is not, to the pixel */
+				yy    = (y + 0.5) / sc;
+				edge += (is >= 200) != !(yy >= wall_top(u, xx) && yy < wall_line(u, xx, u->bottom));
+			}
+		}
+		send();
+		check("walls", 0);
+	}
+	/* a state can hold anything: this is for the sanitizers */
+	for (n = 0; n < 2000 && !failed; n++)
+	{
+		for (i = 1 + rnd(200); i; i--)
+			ram[(rnd(3) ? 0xa000 : table) + rnd(rnd(2) ? 1200 : 80)] = rnd(4) ? rnd(256) : rnd(2) * 0xff;
+		S9xFxHiresStateLoaded();
+		for (i = 0; i < 2; i++)
+		{
+			GSU.avReg[15] = 0x8000 + (i ? FH_FLOOR_PLOT : FH_WALL_PLOT) + 1;
+			for (k = 0; k < 40; k++)
+				plot(rnd(FH_STRIP_W), rnd(FH_STRIP_H));
+		}
+	}
+	/* The console's own rounding of the steps is some of each. */
+	if (!failed && (off * 100 / total > 0.15 || edge * 100 / total > 0.055))
+	{
+		printf("FAIL walls, %dx: %.4f%% off, %.4f%% at the ends\n", sc, off * 100 / total, edge * 100 / total);
+		failed = 1;
+	}
+}
+
 int main (int argc, char **argv)
 {
 	const int	rounds = argc > 1 ? atoi(argv[1]) : 40;
@@ -711,8 +944,11 @@ int main (int argc, char **argv)
 	for (depth = 4; depth <= 8; depth += 4)
 		for (sc = 2; sc <= 4; sc += 2)
 			run(rounds);
+	depth = 8;
+	for (sc = 2; sc <= 4; sc += 2)
+		walls(rounds * 5);
 	S9xFxHiresDeinit();
 	if (!failed)
-		printf("ok: 2x and 4x, 4 and 8 bits, %d rounds each\n", rounds);
+		printf("ok: 2x and 4x, 4 and 8 bits and walls, %d rounds each\n", rounds);
 	return failed;
 }
