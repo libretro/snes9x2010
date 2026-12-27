@@ -123,6 +123,9 @@ the frames and samples must come out exactly as if it had not.
   is only as exact as the game's, as that is where its floors end. An end is where a line of the texture is
   if one stays within the native pixels, or else a straight line that does,
   and so is where two floors meet. Their dither is by the finer pixel.
+  Monsters and items are pictures in ROM that each have a record too, and go
+  on top. All of it is one layer, and as the walls and floors fetch every
+  pixel an object's outline is not bound to the pixels that it has itself.
   The lists are the game's: a loaded state makes the walls again from them.
 - **A line takes nothing but registers.** Its error term says how far the
   pixel being plotted is from the true line, up to a pixel and a half with
@@ -225,7 +228,7 @@ check bounds before the access rather than after it.
   and nothing past the end of the buffer the frontend lent.
   Takes core options too: run it over the Mode 7 hires ones and the pseudo
   hires blend after a change to rendering, and once with `no-read`.
-- `tools/fxhires_test.c` - the SuperFX polygons, walls and floors at 2x and 4x against the same
+- `tools/fxhires_test.c` - the SuperFX polygons, walls, floors and objects at 2x and 4x against the same
   scene filled at that size, through flips, clipping, clears, writes from
   elsewhere and run-ahead. It includes the source and needs no ROM.
 - `sh tools/no-libm-check.sh` - no source of the core calls a libm

@@ -10,7 +10,8 @@
  * Walls that are drawn in strips are made up as the console has them, a list
  * in GSU RAM with everything rounded, from walls that are known exactly.  What
  * is drawn has to be those within a pixel and a half of the finer ones, but for
- * a few in ten thousand.  Behind them are floors, a ceiling and a sky.
+ * a few in ten thousand.  Behind them are floors, a ceiling and a sky, and
+ * in front two things with holes in them.
  *
  * And what must not show does not: a buffer that was cleared, one something
  * else has written to, and tiles of a state that is not the loaded one.
@@ -717,15 +718,104 @@ static uint8_t plane_color (const struct planes *p, int plane, int strip, int li
 	return (uint8_t) (200 + plane * 2 + ((light + ((x + y + 1) & 1)) & 1));
 }
 
+/* A picture that stands in front of it all, with holes. */
+#define THING_W 40
+#define THING_H 48
+struct thing { int away, flip; double x, feet; };
+
+static uint8_t	pictures[0x10000];
+
+static uint8_t thing_texel (int u, int v)
+{
+	if (u < 0 || v < 0 || u >= THING_W || v >= THING_H || ((u >> 3) + (v >> 3)) % 4 == 3)
+		return 0;
+	return (uint8_t) (150 + (u >> 2) * 4 + (v >> 3) % 4);
+}
+
+/* x and y are pixels, and the console looks at the middle of a strip. */
+static uint8_t thing_at (const struct thing *t, double x, double y)
+{
+	const int	u = (int) floor((x - 1 - t->x) * t->away * 5 / 512);
+	const int	v = (int) floor((t->feet - y) * t->away * 2 / 256);
+
+	return (u < 0 || u >= THING_W) ? 0 : thing_texel(t->flip ? THING_W - 1 - u : u, v);
+}
+
+static void make_pictures (void)
+{
+	int	u, v, at = 0x400;
+
+	pictures[0] = THING_H;
+	pictures[1] = THING_W;
+	for (u = 0; u < THING_W; u++)
+	{
+		pictures[2 + u * 3]     = (uint8_t) at;
+		pictures[2 + u * 3 + 1] = (uint8_t) (at >> 8);
+		pictures[2 + u * 3 + 2] = 6;
+		for (v = 0; v < THING_H; v += 8)
+		{
+			const uint8_t	c = thing_texel(u, v);
+
+			if (!c || (v & 8))
+			{
+				pictures[at++] = 0;
+				pictures[at++] = c ? 256 - 8 : 8;
+				if (c)
+					pictures[at++] = c;
+			}
+			else
+			{
+				memset(pictures + at, c, 8);
+				at += 8;
+			}
+		}
+		at += 2;
+	}
+}
+
+/* Its record, and one for each strip.  Returns what is after the last. */
+static uint32_t put_thing (const struct thing *t, uint32_t object, uint32_t at, uint32_t next, int left)
+{
+	const int	last = (int) (t->x + THING_W * 512 / (5.0 * t->away)) - 1;
+	const int	y    = (t->feet - 0.5 > FH_STRIP_H - 1) ? FH_STRIP_H - 1 : (int) floor(t->feet - 0.5);
+	const int	step = t->away * 2;
+	const int	from = (int) floor((t->feet - y - 0.5) * step);
+	int	k, n;
+
+	put_word(object, t->away);
+	put_word(object + FH_OBJ_NEXT, next);
+	put_word(object + FH_OBJ_LEFT, (int) t->x + left * 2);
+	put_word(object + FH_OBJ_LEFT + 2, last + left * 2);
+	put_word(object + FH_OBJ_PICTURE, 0);
+	ram[object + FH_OBJ_FLIP] = t->flip ? THING_W - 1 : 0;
+	put_word(object + FH_OBJ_STRIPS, at);
+	for (n = 0; n <= y && from + n * step < THING_H * 256; n++)
+		;
+	for (k = 0; k < FH_STRIPS; k++)
+		if (k * 2 >= t->x && k * 2 <= last && n)
+		{
+			ram[at]     = (uint8_t) (from >> 8);
+			ram[at + 1] = 0;
+			put_word(at + 2, k | (y << 8));
+			put_word(at + 4, 0);
+			put_word(at + 6, 6);
+			put_word(at + 8, (from & 0xff) | (n << 8));
+			at += FH_OBJ_STRIP_BYTES;
+		}
+	put_word(object + FH_OBJ_STRIPS + 2, at);
+	return at;
+}
+
 static void walls (int rounds)
 {
 	const uint32_t	table = 0x9d08;
 	struct wall	w[2];
 	struct planes	p;
-	double	total = 0, edge = 0, meet = 0, shade = 0, off = 0;
+	struct thing	thing[2];
+	double	total = 0, edge = 0, meet = 0, shade = 0, off = 0, bad = 0;
 	int	i, j, k, x, y, n, half, state;
 
-	memset(rom + 0x8000, 0, FH_FLOORS_TO);
+	memset(rom + 0x8000, 0, FH_OBJECTS_TO);
 	memcpy(rom + 0x8000, fh_wall, sizeof(fh_wall));
 	rom[0x8001] = 3;
 	rom[0x8003] = (uint8_t) (table - 2);
@@ -750,10 +840,19 @@ static void walls (int rounds)
 	rom[0x9002] = 0x70;
 	rom[0x9005] = 0x14;
 	rom[0x9000 + FH_SEGMENT_COLUMN + 1] = 5;
-	Memory.CalculatedSize = 0x9000 + FH_SEGMENT_CODE;
+	memset(rom + 0x9100, 0, FH_OBJECT_CODE);
+	memcpy(rom + 0x9100, fh_object, sizeof(fh_object));
+	memcpy(rom + 0x9100 + FH_OBJECT_SCALE, fh_object_scale, sizeof(fh_object_scale));
+	memcpy(rom + 0x9100 + FH_OBJECT_COLUMN, fh_object_column, sizeof(fh_object_column));
+	memcpy(rom + 0x8000 + FH_OBJECT_STRIP, fh_object_strip, sizeof(fh_object_strip));
+	rom[0x9101] = 0x40 - 2;
+	rom[0x9102] = 0;
+	rom[0x9104] = 6;
+	Memory.CalculatedSize = 0x9100 + FH_OBJECT_CODE;
+	make_pictures();
 	S9xFxHiresSetScale(1);
 	S9xFxHiresDetect();
-	if (!S9xFxHiresSupported() || !fh.strips || !fh.planes || !fh.segments || S9xFxHiresSetScale(sc) != sc)
+	if (!S9xFxHiresSupported() || !fh.strips || !fh.planes || !fh.segments || !fh.objects || S9xFxHiresSetScale(sc) != sc)
 	{
 		printf("FAIL the walls not found\n");
 		failed = 1;
@@ -797,6 +896,7 @@ static void walls (int rounds)
 	GSU.apvRomBank[2]  = texture;
 	GSU.apvRomBank[4]  = sky;
 	GSU.apvRomBank[5]  = columns;
+	GSU.apvRomBank[6]  = pictures;
 	GSU.vPrgBankReg    = 1;
 	GSU.vPlotOptionReg = 1;
 
@@ -892,6 +992,18 @@ static void walls (int rounds)
 		}
 		put_word(0x28, record);
 
+		/* two things, the first one nearer */
+		for (i = 0; i < 2; i++)
+		{
+			thing[i].away = 60 + rnd(200) + i * 100;
+			thing[i].flip = rnd(2);
+			thing[i].x    = (int) rnd(90) - 20;
+			thing[i].feet = 40 + rnd(120) + rnd(256) / 256.0;
+		}
+		put_word(0x40, 0x7c00);
+		n = put_thing(&thing[0], 0x7c00, 0x7d00, 0x7c40, p.left);
+		put_thing(&thing[1], 0x7c40, n, 0, p.left);
+
 		/* the list of the planes, as long as each run is */
 		p.at    = FH_HORIZON + rnd(90);
 		p.slope = ((int) rnd(200) - 100) / 100.0;
@@ -961,6 +1073,19 @@ static void walls (int rounds)
 				}
 			}
 
+		for (n = 1; n >= 0; n--)
+			for (k = 0; k < FH_STRIPS; k++)
+				for (y = 0; y < FH_STRIP_H; y++)
+				{
+					GSU.avReg[15] = 0x8000 + FH_OBJECTS_FROM + 0x10;
+					GSU.vColorReg = thing_at(&thing[n], k * 2 + 1, y + 0.5);
+					if (GSU.vColorReg && k * 2 <= thing[n].x + THING_W * 512 / (5.0 * thing[n].away) - 1)
+					{
+						plot(k * 2, y);
+						plot(k * 2 + 1, y);
+					}
+				}
+
 		/* the finer ones against the walls themselves */
 		for (x = 0; x < FH_STRIP_W * sc; x++)
 		{
@@ -972,6 +1097,7 @@ static void walls (int rounds)
 				const uint32_t	id = fh.ram[tile_at(x / sc / 8, y / sc / 8) >> 5];
 				const uint8_t	is = fh_pixels(id)[(y % (8 * sc)) * 8 * sc + x % (8 * sc)];
 				double	d, yy, best = 99;
+				int	seen, there = 0;
 
 				truth[y][x] = is;
 				total++;
@@ -981,6 +1107,19 @@ static void walls (int rounds)
 						double	v;
 
 						yy = (y + 0.5 + i * d) / sc;
+						for (k = -1, seen = 0; k <= 1; k++)
+						{
+							uint8_t	c = thing_at(&thing[0], xx + k * 0.5 / sc, yy);
+
+							if (!c)
+								c = thing_at(&thing[1], xx + k * 0.5 / sc, yy);
+							seen  += c != 0;
+							there += c != 0;
+							if (c && c == is)
+								best = d;
+						}
+						if (seen == 3)
+							continue;
 						v  = u->eye - (yy - FH_HORIZON) / size;
 						if (v >= u->bottom && yy >= wall_top(u, xx))
 						{
@@ -997,6 +1136,10 @@ static void walls (int rounds)
 				off  += best > 1.5;
 				/* and what is wall and what is not, to the pixel */
 				yy    = (y + 0.5) / sc;
+				seen  = thing_at(&thing[0], xx, yy) ? thing_at(&thing[0], xx, yy) : thing_at(&thing[1], xx, yy);
+				bad  += seen ? is != seen : is >= 150 && is < 199;
+				if (seen || there || (is >= 150 && is < 199))
+					continue;
 				edge += (is >= 199) != !(yy >= wall_top(u, xx) && yy < wall_line(u, xx, u->bottom));
 				if (is >= 200 && !(yy >= wall_top(u, xx) && yy < wall_line(u, xx, u->bottom)))
 				{
@@ -1013,7 +1156,7 @@ static void walls (int rounds)
 	for (n = 0; n < 2000 && !failed; n++)
 	{
 		for (i = 1 + rnd(200); i; i--)
-			ram[(rnd(3) ? 0xa000 : rnd(2) ? 0x7000 : table) + rnd(rnd(2) ? 1200 : 80) + (rnd(4) ? 0 : 0x2000)] = rnd(4) ? rnd(256) : rnd(2) * 0xff;
+			ram[(rnd(3) ? 0xa000 : rnd(2) ? 0x7000 + rnd(2) * 0xc00 : table) + rnd(rnd(2) ? 1200 : 80) + (rnd(4) ? 0 : 0x2000)] = rnd(4) ? rnd(256) : rnd(2) * 0xff;
 		S9xFxHiresStateLoaded();
 		for (i = 0; i < 2; i++)
 		{
@@ -1024,10 +1167,10 @@ static void walls (int rounds)
 	}
 	/* The console's own rounding of the steps is some of each. */
 	if (!failed && (off * 100 / total > 0.15 || edge * 100 / total > 0.055
-				|| meet * 100 / total > 0.05 || shade * 100 / total > 0.065))
+				|| bad * 100 / total > 0.03 || meet * 100 / total > 0.05 || shade * 100 / total > 0.065))
 	{
-		printf("FAIL walls, %dx: %.4f%% off, %.4f%% at the ends, %.4f%% where planes meet, %.4f%% shades\n", sc,
-				off * 100 / total, edge * 100 / total, meet * 100 / total, shade * 100 / total);
+		printf("FAIL walls, %dx: %.4f%% off, %.4f%% at the ends, %.4f%% where planes meet, %.4f%% shades, %.4f%% of things\n", sc,
+				off * 100 / total, edge * 100 / total, meet * 100 / total, shade * 100 / total, bad * 100 / total);
 		failed = 1;
 	}
 }

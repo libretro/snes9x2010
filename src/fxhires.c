@@ -155,6 +155,36 @@ static const uint8_t fh_segment_column[14] =
 #define FH_SEG_ANGLE       0x38 /* then how far off, and the texture's place */
 #define FH_SEGMENTS        192
 #define FH_MIDDLE          54   /* of all strips: 45 degrees from the first */
+/* The monsters and what lies around are in a list of their own, the nearest
+ * first, with a strip's column in ROM, where it begins and how light it is.
+ * The first of these is part of what draws them and says how a strip is laid
+ * out, the others work out the columns. */
+static const uint8_t fh_object_strip[27]  =
+{
+	0xeb, 0xeb, 0x4b, 0x20, 0xb0, 0x17, 0x09, 0xef, 0xc0, 0x9e, 0x16, 0x4d, 0xd0,
+	0x2b, 0x3e, 0x64, 0xeb, 0xeb, 0x4b, 0x1c, 0xc0, 0x18, 0x09, 0xe8, 0x9e, 0x28,
+	0x4d
+};
+static const uint8_t fh_object[23]        =
+{
+	0xfb, 0x00, 0x00, 0xa0, 0x00, 0x3f, 0xdf, 0x02, 0xdb, 0xdb, 0x4b, 0x2b, 0xb0,
+	0x09, 0xd9, 0xa1, 0x18, 0x51, 0x1a, 0x40, 0xe0, 0xe0, 0x19
+};
+static const uint8_t fh_object_scale[8]   = { 0xf6, 0x00, 0x40, 0xb8, 0x9f, 0x58, 0x50, 0x18 };
+static const uint8_t fh_object_column[8]  = { 0x3f, 0x83, 0xb5, 0x1e, 0x50, 0xd9, 0xd9, 0xb9 };
+#define FH_OBJECT_STRIP    0x29d
+#define FH_OBJECTS_FROM    0x280
+#define FH_OBJECTS_TO      0x380
+#define FH_OBJECT_SCALE    0x26
+#define FH_OBJECT_COLUMN   0x5d
+#define FH_OBJECT_CODE     0x79
+#define FH_OBJECTS         64
+#define FH_OBJ_NEXT        0x02 /* in the record of one, after its distance */
+#define FH_OBJ_LEFT        0x0a /* pixels, and the last one */
+#define FH_OBJ_PICTURE     0x12
+#define FH_OBJ_FLIP        0x15 /* the last column, or 0 */
+#define FH_OBJ_STRIPS      0x16 /* first, and after the last */
+#define FH_OBJ_STRIP_BYTES 10
 #define FH_WALL_PLOT    0x05f
 #define FH_WALLS_FROM   0x040
 #define FH_WALLS_TO     0x1a0
@@ -219,6 +249,9 @@ struct fh_walls
 	int32_t	length;
 	const uint8_t	*texture_at;             /* what is in there */
 	const uint8_t	*texture_map;
+	uint16_t	picture[256];            /* and the column of an object */
+	int32_t	picture_length;
+	const uint8_t	*picture_at;
 };
 
 struct fh_record
@@ -265,6 +298,7 @@ static struct
 	const uint8_t	*strips;         /* the code, in ROM */
 	int	planes;                  /* and it has the floors this way */
 	const uint8_t	*segments;       /* the code for the walls, or NULL */
+	const uint8_t	*objects;        /* and for the objects, or NULL */
 	struct fh_walls	*walls;
 	int	third, saved_third;      /* 0 not drawing, 1 walls, 2 floors */
 	int	third_ok;                /* walls holds it */
@@ -1307,6 +1341,15 @@ static void fh_find_borders (struct fh_walls *w)
 		}
 }
 
+static int32_t fh_border_at (const struct fh_walls *w, int strip, const struct fh_border *edge, int32_t x)
+{
+	const struct fh_border	*prev = (edge->prev >= 0) ? &w->border[strip - 1][edge->prev] : NULL;
+	const struct fh_border	*next = (edge->next >= 0) ? &w->border[strip + 1][edge->next] : NULL;
+
+	return fh_slant(edge->at, edge->line, prev ? &prev->at : NULL, prev ? prev->line : 0,
+			next ? &next->at : NULL, next ? next->line : 0, x);
+}
+
 /* A strip of the planes.  Where there is a wall they go on to the middle of
  * it, and the wall is drawn over that. */
 static void fh_draw_planes (struct fh_walls *w, int strip)
@@ -1322,7 +1365,7 @@ static void fh_draw_planes (struct fh_walls *w, int strip)
 	for (a = 0; a < FH_STRIP_H; a = b)
 	{
 		const uint16_t	plane = w->plane[a][strip];
-		const struct fh_border	*edge = NULL, *prev = NULL, *next = NULL;
+		const struct fh_border	*edge = NULL;
 
 		for (b = a + 1; b < FH_STRIP_H && w->plane[b][strip] == plane; b++)
 			;
@@ -1332,11 +1375,7 @@ static void fh_draw_planes (struct fh_walls *w, int strip)
 		for (y = b; y < FH_STRIP_H && !w->plane[y][strip]; y++)
 			;
 		if (y == b && b < FH_STRIP_H && borders < w->borders[strip])
-		{
 			edge = &w->border[strip][borders++];
-			prev = (edge->prev >= 0) ? &w->border[strip - 1][edge->prev] : NULL;
-			next = (edge->next >= 0) ? &w->border[strip + 1][edge->next] : NULL;
-		}
 		y0 = FH_STRIP_H * sc;
 		y1 = 0;
 		for (i = 0; i < 2 * sc; i++)
@@ -1347,8 +1386,7 @@ static void fh_draw_planes (struct fh_walls *w, int strip)
 				/* from the middle of the strip, in strips, 8.8 */
 				const int32_t	x = ((2 * i + 1) * 128) / (2 * sc) - 128;
 
-				to[i] = fh_line_from(fh_slant(edge->at, edge->line, prev ? &prev->at : NULL, prev ? prev->line : 0,
-						next ? &next->at : NULL, next ? next->line : 0, x));
+				to[i] = fh_line_from(fh_border_at(w, strip, edge, x));
 			}
 			else
 				to[i] = (b + y) * sc / 2;
@@ -1381,6 +1419,149 @@ static void fh_draw_planes (struct fh_walls *w, int strip)
 					out[i] = c[i & 1];
 		}
 	}
+}
+
+/* A column of an object, from its feet up: colours, or a zero and how many are
+ * left out, or how often the next one is there.  Two zeroes are the end. */
+static void fh_read_picture (struct fh_walls *w, const uint8_t *rom, uint32_t at)
+{
+	uint32_t	n = 0, k, c;
+
+	if (w->picture_at == rom + at)
+		return;
+	w->picture_at = rom + at;
+	while (n < 256)
+	{
+		c = rom[at++ & 0xffff];
+		if (c)
+		{
+			w->picture[n++] = (uint16_t) c;
+			continue;
+		}
+		k = rom[at++ & 0xffff];
+		if (!k)
+			break;
+		c = FH_NO_WALL;
+		if (k & 0x80)
+		{
+			k = 256 - k;
+			c = rom[at++ & 0xffff];
+		}
+		for (; k && n < 256; k--)
+			w->picture[n++] = (uint16_t) c;
+	}
+	w->picture_length = (int32_t) n;
+}
+
+/* Where something that ends on this line of the console is cut off: by a wall
+ * or a floor that has its own end there, or there. */
+static int32_t fh_cut_at (const struct fh_walls *w, int strip, int32_t line, int32_t x)
+{
+	int	i, top;
+
+	for (i = w->first[strip]; i < w->first[strip + 1]; i++)
+		for (top = 0; top < 2; top++)
+			if (fh_native_end(&w->piece[i], top) == line)
+				return fh_end_at(w, &w->piece[i], top, x);
+	if (fh.planes)
+		for (i = 0; i < w->borders[strip]; i++)
+			if ((int32_t) w->border[strip][i].y << 8 == line)
+				return fh_border_at(w, strip, &w->border[strip][i], x);
+	return line;
+}
+
+static void fh_draw_object (struct fh_walls *w, uint32_t object)
+{
+	const uint8_t	*table = GSU.apvRomBank[fh.objects[4] & 0x7f];
+	const uint8_t	*maps  = GSU.apvRomBank[fh.strips[1] & 0x7f];
+	const uint32_t	picture = fh_word(object + FH_OBJ_PICTURE);
+	const uint32_t	end    = fh_word(object + FH_OBJ_STRIPS + 2);
+	const int32_t	away   = (int32_t) fh_word(object);
+	const int32_t	step   = away * 2;               /* 8.8, for a line */
+	const int32_t	height = table[picture], width = table[(picture + 1) & 0xffff];
+	const int32_t	flip   = GSU.pvRam[(object + FH_OBJ_FLIP) & 0xffff];
+	const int32_t	left   = fh_signed(fh_word(object + FH_OBJ_LEFT))
+			- 2 * fh_signed(fh_word(fh.strips[FH_PLANE_SKY + 10] * 2));
+	const int32_t	right  = left + fh_signed(fh_word(object + FH_OBJ_LEFT + 2))
+			- fh_signed(fh_word(object + FH_OBJ_LEFT));
+	const int32_t	sc     = fh.scale, half = 128 / sc;
+	uint32_t	at     = fh_word(object + FH_OBJ_STRIPS);
+	int	n, i, wide;
+
+	if (!away || away > 0x1fff)
+		return;
+	for (n = 0; at < end && n < FH_STRIPS; at += FH_OBJ_STRIP_BYTES, n++)
+	{
+		const uint32_t	where = fh_word(at + 2), how = fh_word(at + 6), many = fh_word(at + 8);
+		const int	strip = where & 0xff, y = (int) (where >> 8), lines = (int) (many >> 8);
+		const int32_t	begin = (int32_t) ((fh_word(at) & 0xff) << 8 | (many & 0xff));
+		const uint8_t	*map  = maps + (how & 0xff00);
+		int32_t	above;
+
+		if (strip >= FH_STRIPS || y >= FH_STRIP_H || !lines || lines > y + 1)
+			continue;
+		/* whether there is more of it than the console draws */
+		above = begin + (lines - 1) * step + step + step / 2;
+
+		/* The console leaves out what is not half a strip on the right. */
+		wide  = (at + FH_OBJ_STRIP_BYTES >= end && 2 * strip + 2 > right && strip + 1 < FH_STRIPS) ? 4 * sc : 2 * sc;
+
+		for (i = 0; i < wide; i++)
+		{
+			const int	in  = strip + i / (2 * sc);
+			const int32_t	x   = ((2 * (i % (2 * sc)) + 1) * 128) / (2 * sc) - 128;
+			const int32_t	off = (2 * in - left) * 256 + 2 * x;     /* pixels, 24.8 */
+			int32_t	column, top, bottom, v;
+			int	y0, y1;
+			uint32_t	entry;
+			uint16_t	*out;
+
+			if (off < 0)
+				continue;
+			column = (int32_t) (((int64_t) off * away * 5) >> 17);
+			if (column >= width)
+				continue;
+			if (flip)
+				column = flip - column;
+			if (column < 0)
+				continue;
+			entry  = picture + 2 + (uint32_t) column * 3;
+			fh_read_picture(w, GSU.apvRomBank[table[(entry + 2) & 0xffff] & 0x7f],
+					table[entry & 0xffff] | ((uint32_t) table[(entry + 1) & 0xffff] << 8));
+
+			/* Its feet are where they are, unless something hides them. */
+			bottom = (int32_t) (y + 1) << 8;
+			bottom = (begin >> 8) ? fh_cut_at(w, in, bottom, x) : bottom + 256;
+			top    = (int32_t) (y + 1 - lines) << 8;
+			top    = (above < height * 256) ? fh_cut_at(w, in, top, x) : top - 512;
+			y0     = fh_line_from(top);
+			y1     = fh_line_from(bottom);
+			out    = w->layer + (size_t) y0 * FH_STRIP_W * sc + strip * 2 * sc + i;
+			for (; y0 < y1; y0++, out += FH_STRIP_W * sc)
+			{
+				v = begin + ((((int32_t) y << 8) + 128 - (2 * y0 + 1) * half) * step >> 8);
+				if (v < 0)
+					break;
+				v >>= 8;
+				if (v < w->picture_length && w->picture[v] != FH_NO_WALL)
+					*out = map[w->picture[v]];
+			}
+		}
+	}
+}
+
+/* The nearest is drawn last. */
+static void fh_draw_objects (struct fh_walls *w)
+{
+	uint32_t	object[FH_OBJECTS], at;
+	int	n;
+
+	at = (fh.objects[1] | ((uint32_t) fh.objects[2] << 8)) + 2;
+	for (n = 0; n < FH_OBJECTS && (at = fh_word(at)) != 0; at += FH_OBJ_NEXT)
+		object[n++] = at;
+	w->picture_at = NULL;
+	while (n)
+		fh_draw_object(w, object[--n]);
 }
 
 /* The walls of a third of the screen, before the first of them is drawn or
@@ -1427,6 +1608,8 @@ static void fh_make_walls (void)
 	for (k = 0; k < FH_STRIPS; k++)
 		for (i = w->first[k]; i < w->first[k + 1]; i++)
 			fh_draw_piece(w, &w->piece[i], k);
+	if (fh.objects)
+		fh_draw_objects(w);
 	fh.third_ok = TRUE;
 }
 
@@ -1468,7 +1651,7 @@ static uint32_t fh_strip_plot (uint32_t x, uint32_t y, uint32_t c)
 			fh.third_ok = FALSE;
 		fh.third = 2;
 	}
-	else
+	else if (!fh.objects || !fh.third || pc < FH_OBJECTS_FROM || pc >= FH_OBJECTS_TO)
 		return 0;
 	if (!fh.third_ok)
 		fh_make_walls();
@@ -2119,14 +2302,31 @@ static const uint8_t *fh_find_segments (void)
 	return NULL;
 }
 
+/* And the objects. */
+static const uint8_t *fh_find_objects (void)
+{
+	const uint8_t	*at  = Memory.ROM;
+	const uint8_t	*end = at + Memory.CalculatedSize;
+
+	if (Memory.CalculatedSize < FH_OBJECT_CODE)
+		return NULL;
+	end -= FH_OBJECT_CODE;
+	for (; at <= end && (at = (const uint8_t *) memchr(at, fh_object[0], (size_t) (end - at) + 1)) != NULL; at++)
+		if (fh_is_code(at, fh_object, sizeof(fh_object))
+				&& fh_is_code(at + FH_OBJECT_SCALE, fh_object_scale, sizeof(fh_object_scale))
+				&& fh_is_code(at + FH_OBJECT_COLUMN, fh_object_column, sizeof(fh_object_column)))
+			return at;
+	return NULL;
+}
+
 static const uint8_t *fh_find_strips (void)
 {
 	const uint8_t	*at  = Memory.ROM;
 	const uint8_t	*end = at + Memory.CalculatedSize;
 
-	if (Memory.CalculatedSize < FH_FLOORS_TO)
+	if (Memory.CalculatedSize < FH_OBJECTS_TO)
 		return NULL;
-	end -= FH_FLOORS_TO;
+	end -= FH_OBJECTS_TO;
 	for (; at <= end && (at = (const uint8_t *) memchr(at, fh_wall[0], (size_t) (end - at) + 1)) != NULL; at++)
 	{
 		if (fh_is_code(at, fh_wall, sizeof(fh_wall)) && at[7] == at[15]
@@ -2155,6 +2355,9 @@ void S9xFxHiresDetect (void)
 				&& fh_is_code(fh.strips + FH_PLANE_COLOR, fh_plane_color, sizeof(fh_plane_color))
 				&& fh_is_code(fh.strips + FH_PLANE_RUN, fh_plane_run, sizeof(fh_plane_run))
 				&& fh_is_code(fh.strips + FH_PLANE_SKY, fh_plane_sky, sizeof(fh_plane_sky));
+		/* which side of the screen this third is comes with the sky */
+		fh.objects   = (fh.planes && fh_is_code(fh.strips + FH_OBJECT_STRIP, fh_object_strip, sizeof(fh_object_strip)))
+				? fh_find_objects() : NULL;
 	}
 }
 
