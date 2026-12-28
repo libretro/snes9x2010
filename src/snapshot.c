@@ -1388,6 +1388,10 @@ uint8_t S9xFreezeGame (void)
 
 	S9xPackStatus();
 
+	/* The next frame sets it, whatever is left of it after the lines the
+	   thread may have been given ahead. */
+	PPU.RecomputeClipWindows = TRUE;
+
 	s.data = s9x_stream_buffer;
 	s.size = (size_t) s9x_stream_buffer_size;
 	s.pos  = 0;
