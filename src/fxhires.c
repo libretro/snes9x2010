@@ -462,6 +462,7 @@ static struct
 	uint16_t	*frame;
 	uint8_t	done[FH_LINES];
 	uint64_t	made_of[FH_LINES];       /* what is in it, or 0 */
+	uint32_t	shade[256];              /* colours that are worked out, see fh_shade */
 } fh;
 
 int	S9xFxHiresOn = 0;
@@ -2885,7 +2886,13 @@ static uint16_t fh_math (int op, uint16_t c, uint16_t s, uint8_t sd, int clip)
 	return c;
 }
 
-static uint16_t fh_color (const struct fh_record *rec, uint32_t v, uint16_t behind, uint32_t at)
+/* Colours are worked out once for all the tiles that have them alike.  In
+ * fh.shade is the colour, FH_THROUGH if half of what is behind goes in too, or
+ * FH_NO_SHADE.  s and sd are what is on the subscreen. */
+#define FH_THROUGH	0x10000
+#define FH_NO_SHADE	0xffffffff
+
+static uint32_t fh_shade (const struct fh_record *rec, uint32_t v, uint16_t s, uint8_t sd)
 {
 	uint16_t	c;
 	int	through = FALSE;
@@ -2908,8 +2915,8 @@ static uint16_t fh_color (const struct fh_record *rec, uint32_t v, uint16_t behi
 		c = rec->clip ? 0 : rec->colors[v];
 
 	if (rec->math)
-		c = fh_math(rec->math, c, GFX.SubScreen[at], GFX.SubZBuffer[at], rec->clip);
-	return through ? fh_average(c, behind) : c;
+		c = fh_math(rec->math, c, s, sd, rec->clip);
+	return c | (through ? FH_THROUGH : 0);
 }
 
 static void fh_widen (uint16_t *out, const uint16_t *in, int width, int sc)
@@ -2919,50 +2926,66 @@ static void fh_widen (uint16_t *out, const uint16_t *in, int width, int sc)
 
 	if (sc == 4)
 		for (x = 0; x < width; x++)
-			out[x * 4] = out[x * 4 + 1] = out[x * 4 + 2] = out[x * 4 + 3] = in[x];
+		{
+			const uint64_t	v = in[x] * (((uint64_t) 0x00010001 << 32) | 0x00010001);
+
+			memcpy(out + x * 4, &v, 8);
+		}
 	else
 		for (x = 0; x < width; x++)
-			out[x * 2] = out[x * 2 + 1] = in[x];
+		{
+			const uint32_t	v = in[x] * (uint32_t) 0x00010001;
+
+			memcpy(out + x * 2, &v, 4);
+		}
 	for (j = 1; j < sc; j++)
 		memcpy(out + j * row, out, row * sizeof(uint16_t));
 }
 
-/* A line of the native tile, as the finer one has its colours. */
-static void fh_native_row (uint8_t *out, uint32_t id, uint32_t line)
+/* The bits of a byte in eight, the leftmost pixel on top. */
+static uint64_t fh_spread (uint32_t plane)
 {
-	const uint8_t	*key = fh.key[id] + line * 2;
-	int	x;
+	const uint64_t	ones = ((uint64_t) 0x01010101 << 32) | 0x01010101;
+	const uint64_t	bits = (plane * ones) & (((uint64_t) 0x80402010 << 32) | 0x08040201);
 
-	for (x = 0; x < 8; x++)
-	{
-		const int	b = 7 - x;
-		uint32_t	c = ((key[0x00] >> b) & 1) | (((key[0x01] >> b) & 1) << 1)
-			| (((key[0x10] >> b) & 1) << 2) | (((key[0x11] >> b) & 1) << 3);
-
-		if (fh.key_bytes[id] == 64)
-			c |= (((key[0x20] >> b) & 1) << 4) | (((key[0x21] >> b) & 1) << 5)
-				| (((key[0x30] >> b) & 1) << 6) | (((key[0x31] >> b) & 1) << 7);
-		else
-			c *= 0x11;
-		out[x] = (uint8_t) c;
-	}
+	return ((bits + ones * 0x7f) >> 7) & ones;
 }
 
-/* Is all of this pixel the native one's colour? */
-static int fh_is_pixel (const uint8_t *in, uint32_t c, int sc)
+/* Which pixels of a line of the native tile have something else in the finer
+ * one, by its own numbers from the left.  in is its first line there. */
+static uint32_t fh_finer (const uint8_t *in, uint32_t id, uint32_t line, int sc)
 {
-	if (sc == 4)
-	{
-		uint32_t	a[4];
+	const uint8_t	*key = fh.key[id] + line * 2;
+	uint64_t	v = fh_spread(key[0x00]) | (fh_spread(key[0x01]) << 1)
+		| (fh_spread(key[0x10]) << 2) | (fh_spread(key[0x11]) << 3);
+	uint32_t	x, finer = 0;
 
-		c *= 0x01010101;
-		memcpy(&a[0], in,      4);
-		memcpy(&a[1], in + 32, 4);
-		memcpy(&a[2], in + 64, 4);
-		memcpy(&a[3], in + 96, 4);
-		return !((a[0] ^ c) | (a[1] ^ c) | (a[2] ^ c) | (a[3] ^ c));
-	}
-	return in[0] == c && in[1] == c && in[16] == c && in[17] == c;
+	if (fh.key_bytes[id] == 64)
+		v |= (fh_spread(key[0x20]) << 4) | (fh_spread(key[0x21]) << 5)
+			| (fh_spread(key[0x30]) << 6) | (fh_spread(key[0x31]) << 7);
+	else
+		v |= v << 4;
+
+	if (sc == 4)
+		for (x = 0; x < 8; x++, in += 4)
+		{
+			const uint32_t	c = (uint32_t) ((v >> (56 - 8 * x)) & 0xff) * 0x01010101;
+			uint32_t	a[4];
+
+			memcpy(&a[0], in,      4);
+			memcpy(&a[1], in + 32, 4);
+			memcpy(&a[2], in + 64, 4);
+			memcpy(&a[3], in + 96, 4);
+			finer |= (uint32_t) (((a[0] ^ c) | (a[1] ^ c) | (a[2] ^ c) | (a[3] ^ c)) != 0) << x;
+		}
+	else
+		for (x = 0; x < 8; x++, in += 2)
+		{
+			const uint32_t	c = (uint32_t) ((v >> (56 - 8 * x)) & 0xff);
+
+			finer |= (uint32_t) (((in[0] ^ c) | (in[1] ^ c) | (in[16] ^ c) | (in[17] ^ c)) != 0) << x;
+		}
+	return finer;
 }
 
 /* One number for all that a line is made of.  A game draws a third or less of
@@ -2975,16 +2998,24 @@ static int fh_is_pixel (const uint8_t *in, uint32_t c, int sc)
 		(sum) ^= (sum) >> 32; \
 	} while (0)
 
+/* bytes is a multiple of 32: four numbers that don't wait for each other. */
 static uint64_t fh_sum (uint64_t sum, const void *data, size_t bytes)
 {
 	const uint8_t	*at = (const uint8_t *) data;
-	uint64_t	v;
+	uint64_t	b = sum + 1, c = sum + 2, d = sum + 3;
+	uint64_t	v[4];
 
-	for (; bytes; bytes -= 8, at += 8)
+	for (; bytes; bytes -= 32, at += 32)
 	{
-		memcpy(&v, at, 8);
-		FH_MIX(sum, v);
+		memcpy(v, at, 32);
+		FH_MIX(sum, v[0]);
+		FH_MIX(b,   v[1]);
+		FH_MIX(c,   v[2]);
+		FH_MIX(d,   v[3]);
 	}
+	FH_MIX(sum, b);
+	FH_MIX(sum, c);
+	FH_MIX(sum, d);
 	return sum;
 }
 
@@ -3024,8 +3055,11 @@ static void fh_sum_lines (uint64_t *sum, uint32_t from, uint32_t to)
 	for (y = from; y < to; y++)
 	{
 		const size_t	at = (size_t) y * regs->PPL;
+		const int	bare = sum[y] == all;    /* with no finer tile on it */
 
 		sum[y] = fh_sum(sum[y], regs->Screen + at,   256 * sizeof(uint16_t));
+		if (bare)
+			continue;
 		sum[y] = fh_sum(sum[y], fh.under + at,       256 * sizeof(uint16_t));
 		sum[y] = fh_sum(sum[y], fh.under_depth + at, 256);
 		if (math)
@@ -3036,12 +3070,19 @@ static void fh_sum_lines (uint64_t *sum, uint32_t from, uint32_t to)
 	}
 }
 
+static void fh_widen_line (uint32_t y)
+{
+	fh_widen(fh.frame + (size_t) y * fh.scale * 256 * fh.scale,
+			S9xCurRenderRegs->Screen + y * S9xCurRenderRegs->PPL, 256, fh.scale);
+}
+
 void S9xFxHiresCompose (void)
 {
 	const int	sc  = fh.scale;
 	const int	row = 256 * sc;
 	uint64_t	sum[FH_LINES];
-	uint8_t	again[FH_LINES];
+	uint8_t	again[FH_LINES];                 /* 1 to be made, 2 while tiles are drawn on it */
+	const struct fh_record	*alike = NULL;   /* that fh.shade is for */
 	uint32_t	y, i;
 	const uint32_t	end = (S9xCurRenderRegs->EndY < FH_LINES) ? S9xCurRenderRegs->EndY + 1 : FH_LINES;
 
@@ -3050,82 +3091,119 @@ void S9xFxHiresCompose (void)
 	{
 		again[y]   = (uint8_t) fh_line_is_new(y, sum[y]);
 		fh.done[y] = TRUE;
-		if (again[y])
-			fh_widen(fh.frame + (size_t) y * sc * row, S9xCurRenderRegs->Screen + y * S9xCurRenderRegs->PPL, 256, sc);
 	}
 
 	for (i = 0; i < fh.n_records; i++)
 	{
 		const struct fh_record	*rec = &fh.records[i];
 		const uint8_t	*pixels = fh_pixels(rec->tile);
-		const int	plain = fh.key_bytes[rec->tile] == 64 && !rec->math && !rec->clip;
-		uint32_t	r, n;
+		const int	deep  = fh.key_bytes[rec->tile] == 64;
+		const int	plain = deep && !rec->math && !rec->clip;
+		/* The operations that take the subscreen where there is one, and those
+		   that are half of each then. */
+		const int	sub   = rec->math && rec->math != 2 && rec->math != 5;
+		const int	half  = deep && rec->math == 3 && !rec->clip;
+		const uint32_t	from  = rec->start, to = (uint32_t) rec->start + rec->width;
+		uint32_t	r;
+
+		if (!plain && (!alike || rec->colors != alike->colors || rec->math != alike->math
+				|| rec->clip != alike->clip || fh.key_bytes[rec->tile] != fh.key_bytes[alike->tile]))
+		{
+			memset(fh.shade, 0xff, sizeof(fh.shade));
+			alike = rec;
+		}
 
 		for (r = 0; r < rec->lines && rec->y + r < end; r++)
 		{
 			const uint32_t	line = rec->vflip ? 7 - (rec->line + r) : rec->line + r;
-			uint8_t	native[8];
+			const uint8_t	*tile = pixels + line * 8 * sc * sc;
+			uint32_t	n, finer;
 
-			if (!again[rec->y + r])
+			/* A pixel that is the same all over is there already. */
+			if (!again[rec->y + r] || !(finer = fh_finer(tile, rec->tile, line, sc)))
 				continue;
-			fh_native_row(native, rec->tile, line);
+			if (again[rec->y + r] == 1)
+			{
+				fh_widen_line(rec->y + r);
+				again[rec->y + r] = 2;
+			}
 
-			for (n = rec->start; n < (uint32_t) rec->start + rec->width; n++)
+			for (n = from; n < to; n++)
 			{
 				const int32_t	x  = rec->x + (int32_t) n;
 				const uint32_t	at = (rec->y + r) * S9xCurRenderRegs->PPL + x;
-				const uint8_t	*in = pixels + (line * 8 * sc + (rec->hflip ? 7 - n : n)) * sc;
+				const uint32_t	m  = rec->hflip ? 7 - n : n;
+				const uint8_t	*src = tile + m * sc;
+				const int	turn = rec->hflip ? sc - 1 : 0;
+				int	next = 8 * sc;
 				uint16_t	*out;
-				uint16_t	behind, c, other;
-				uint32_t	last = 0, last_other = 0;
+				uint16_t	behind;
 				int	a, b;
 
-				/* In front of this layer nothing changes, and neither does a
-				   pixel that is the same all over. */
-				if (rec->z <= fh.under_depth[at] || fh_is_pixel(in, native[rec->hflip ? 7 - n : n], sc))
+				/* In front of this layer nothing changes. */
+				if (!((finer >> m) & 1) || rec->z <= fh.under_depth[at])
 					continue;
 
-				/* The last two colours are kept: floors go to and fro. */
-				behind = c = other = fh.under[at];
+				behind = fh.under[at];
 				out    = fh.frame + ((size_t) (rec->y + r) * row + x) * sc;
-				for (b = 0; b < sc; b++, out += row)
+				if (rec->vflip)
 				{
-					const uint8_t	*src = in + (rec->vflip ? sc - 1 - b : b) * 8 * sc;
+					src += (sc - 1) * next;
+					next = -next;
+				}
 
-					if (plain)
-					{
+				if (plain)
+				{
+					for (b = 0; b < sc; b++, out += row, src += next)
 						for (a = 0; a < sc; a++)
 						{
-							const uint32_t	v = src[rec->hflip ? sc - 1 - a : a];
+							const uint32_t	v = src[a ^ turn];
 
 							out[a] = v ? rec->colors[v] : behind;
 						}
-						continue;
-					}
+				}
+				else if (sub && (GFX.SubZBuffer[at] & 0x20))
+				{
+					const uint16_t	s = GFX.SubScreen[at];
 
-					for (a = 0; a < sc; a++)
-					{
-						const uint32_t	v = src[rec->hflip ? sc - 1 - a : a];
-
-						if (v != last)
+					for (b = 0; b < sc; b++, out += row, src += next)
+						for (a = 0; a < sc; a++)
 						{
-							const uint32_t	swap   = last;
-							const uint16_t	swap_c = c;
+							const uint32_t	v = src[a ^ turn];
 
-							if (v == last_other)
-								c = other;
+							if (!v)
+								out[a] = behind;
+							else if (half)
+								out[a] = COLOR_ADD1_2(rec->colors[v], s);
 							else
-								c = v ? fh_color(rec, v, behind, at) : behind;
-							last       = v;
-							last_other = swap;
-							other      = swap_c;
+							{
+								const uint32_t	c = fh_shade(rec, v, s, 0x20);
+
+								out[a] = (c & FH_THROUGH) ? fh_average(c & 0xffff, behind) : (uint16_t) c;
+							}
 						}
-						out[a] = c;
-					}
+				}
+				else
+				{
+					fh.shade[0] = behind;
+					for (b = 0; b < sc; b++, out += row, src += next)
+						for (a = 0; a < sc; a++)
+						{
+							const uint32_t	v = src[a ^ turn];
+							uint32_t	c = fh.shade[v];
+
+							if (c == FH_NO_SHADE)
+								c = fh.shade[v] = fh_shade(rec, v, 0, 0);
+							out[a] = (c & FH_THROUGH) ? fh_average(c & 0xffff, behind) : (uint16_t) c;
+						}
 				}
 			}
 		}
 	}
+
+	for (y = S9xCurRenderRegs->StartY; y < end; y++)
+		if (again[y] == 1)
+			fh_widen_line(y);
 
 	fh.n_records = 0;
 	fh.paused    = FALSE;

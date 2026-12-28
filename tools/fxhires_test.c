@@ -18,6 +18,9 @@
  * a few in ten thousand.  Behind them are floors, a ceiling and a sky, and
  * in front two things with holes in them.
  *
+ * Every way of blending is done over what is behind, and compared with the same
+ * one pixel at a time.
+ *
  * And what must not show does not: a buffer that was cleared, one something
  * else has written to, and tiles of a state that is not the loaded one.
  *
@@ -1628,7 +1631,7 @@ static void walls (int rounds)
 
 /* A line that is made of the same as in the last picture is left as it is.  One
  * thing at a time changes here, and that has to give what making all of it
- * again does. */
+ * again does, and what the rules say of each pixel. */
 #define REUSE_TILES 6
 static struct fh_record	again_records[REUSE_TILES * 4];
 static uint16_t	again_picture[256 * 64 * 16], sub[WIDE * 240];
@@ -1654,6 +1657,59 @@ static void again_compose (void)
 	S9xFxHiresCompose();
 }
 
+/* What a finer pixel shows, by the rules and nothing kept from another. */
+static uint16_t blended (const struct fh_record *rec, uint32_t v, uint32_t at)
+{
+	uint32_t	a = v, b = v;
+	uint16_t	c;
+
+	if (!v)
+		return fh.under[at];
+	if (fh.key_bytes[rec->tile] == 32)
+	{
+		a = v & 15;
+		b = v >> 4;
+	}
+	c = rec->clip ? 0 : fh_average(rec->colors[a ? a : b], rec->colors[b ? b : a]);
+	if (rec->math)
+		c = fh_math(rec->math, c, sub[at], sub_depth[at], rec->clip);
+	return (a && b) ? c : fh_average(c, fh.under[at]);
+}
+
+/* The whole picture that way, a tile after the other. */
+static void again_expect (uint32_t lines)
+{
+	const uint32_t	wide = 256 * sc, size = 8 * sc;
+	uint32_t	x, y, i, j;
+
+	for (y = 0; y < lines * sc; y++)
+		for (x = 0; x < wide; x++)
+			again_picture[y * wide + x] = screen[y / sc * WIDE + x / sc];
+	for (i = 0; i < REUSE_TILES * 4; i++)
+	{
+		const struct fh_record	*rec = &again_records[i];
+		const uint8_t	*key = fh.key[rec->tile], *in = fh_pixels(rec->tile);
+
+		for (y = 0; y < size; y++)
+			for (x = 0; x < size; x++)
+			{
+				const uint32_t	at = (rec->y + y / sc) * WIDE + rec->x + x / sc;
+				const uint32_t	tx = rec->hflip ? size - 1 - x : x, ty = rec->vflip ? size - 1 - y : y;
+				const uint32_t	bit = 7 - tx / sc, line = ty / sc * 2;
+				uint32_t	c = 0, same = 1;
+
+				for (j = 0; j < fh.key_bytes[rec->tile] / 8u; j++)
+					c |= (uint32_t) ((key[line + (j >> 1) * 16 + (j & 1)] >> bit) & 1) << j;
+				if (fh.key_bytes[rec->tile] == 32)
+					c *= 0x11;
+				for (j = 0; j < (uint32_t) (sc * sc); j++)
+					same &= in[(ty / sc * sc + j / sc) * size + tx / sc * sc + j % sc] == c;
+				if (!same && fh.under_depth[at] < rec->z)
+					again_picture[(rec->y * sc + y) * wide + rec->x * sc + x] = blended(rec, in[ty * size + tx], at);
+			}
+	}
+}
+
 static void reuse (int rounds)
 {
 	const uint32_t	lines = REUSE_TILES * 8;
@@ -1667,6 +1723,8 @@ static void reuse (int rounds)
 	GFX.SubScreen   = sub;
 	GFX.SubZBuffer  = sub_depth;
 	GFX.FixedColour = 0x1234;
+	for (i = 0; i < 64; i++)
+		brightness_cap[i] = (uint8_t) (i < 25 ? i : 25);
 	GFX.X2          = halves;
 	GFX.ZERO        = halves;
 	for (i = 0; i < 0x10000; i++)
@@ -1692,7 +1750,8 @@ static void reuse (int rounds)
 		rec->y      = (uint16_t) (i / 4 * 8);
 		rec->z      = 47;
 		rec->width  = rec->lines = 8;
-		rec->math   = (uint8_t) ((i & 1) ? 1 + rnd(6) : 0);
+		rec->math   = (uint8_t) ((i & 1) ? 1 + rnd(8) : 0);
+		rec->clip   = !rnd(4);
 	}
 	again_compose();
 
@@ -1713,7 +1772,7 @@ static void reuse (int rounds)
 
 		at   = (rec->y + rnd(8)) * WIDE + rec->x + rnd(8);
 		again_compose();
-		what = rnd(14);
+		what = rnd(15);
 		switch (what)
 		{
 			case 0: screen[at]         ^= 1 << rnd(16); break;
@@ -1726,9 +1785,10 @@ static void reuse (int rounds)
 			case 7: rec->hflip         ^= 1; break;
 			case 8: rec->vflip         ^= 1; break;
 			case 9: rec->z             ^= 47 ^ 61; break;
-			case 10: rec->math          = (uint8_t) rnd(7); break;
+			case 10: rec->math          = (uint8_t) rnd(9); break;
 			case 11: rec->colors        = colors + rnd(16) * 16 % 128; break;
 			case 12: rec->x            ^= 32; break;
+			case 13: rec->clip         ^= 1; break;
 			default:
 				/* another one in the same place, as when one is let go */
 				i  = rnd(REUSE_TILES);
@@ -1748,6 +1808,12 @@ static void reuse (int rounds)
 		if (memcmp(again_picture, fh.frame, bytes))
 		{
 			printf("FAIL a line was not made again, %dx, change %u\n", sc, (unsigned) what);
+			failed = 1;
+		}
+		again_expect(lines);
+		if (memcmp(again_picture, fh.frame, bytes))
+		{
+			printf("FAIL another colour than by the rules, %dx, change %u\n", sc, (unsigned) what);
 			failed = 1;
 		}
 	}
