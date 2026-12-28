@@ -4972,7 +4972,11 @@ static void S9xDoDMA (void)
 		if (S9xFxHiresOn && (d->ABank & 0xfe) == 0x70 && d->BAddress == 0x18
 				&& d->TransferMode == 1 && inc == 1 && !d->ReverseTransfer
 				&& PPU.VMA.High && PPU.VMA.Increment == 1 && !PPU.VMA.FullGraphicCount)
+		{
+			/* it lets go of tiles that lines before this are drawn with */
+			S9xRenderDrain();
 			S9xFxHiresDMA(d->ABank, d->AAddress, PPU.VMA.Address, count);
+		}
 
 		/* Prepare for custom chip DMA */
 		in_sdd1_dma = NULL;

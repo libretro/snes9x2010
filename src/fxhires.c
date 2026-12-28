@@ -397,6 +397,9 @@ static struct
 	uint16_t	*refs;
 	uint16_t	*unused;
 	uint32_t	*born;                   /* which one it is, of all there were */
+
+	/* From here on up to the span is the emulation's.  See S9X_CACHE_PAD. */
+	uint8_t	pad_tiles[S9X_CACHE_PAD];
 	uint32_t	births;
 	uint32_t	n_unused;
 
@@ -441,7 +444,9 @@ static struct
 	}	rest, saved_rest;                /* PLOTs of it still to come */
 	uint32_t	current, current_at;     /* tile of the PLOT under way, and where */
 
-	/* the span being rendered */
+	uint8_t	pad_plots[S9X_CACHE_PAD];
+
+	/* the span being rendered: this and all after it is the renderer's */
 	int	paused, math, layer;
 	uint32_t	n_records;
 	struct fh_record	records[FH_RECORDS];
@@ -2949,7 +2954,7 @@ static int fh_line_is_new (uint32_t y, uint64_t sum)
 static void fh_sum_lines (uint64_t *sum, uint32_t from, uint32_t to)
 {
 	const struct SRenderRegs	*regs = S9xCurRenderRegs;
-	const uint64_t	all = fh_sum(GFX.FixedColour | ((uint32_t) PPU.Brightness << 16),
+	const uint64_t	all = fh_sum(GFX.FixedColour | ((uint32_t) regs->Brightness << 16),
 			regs->ScreenColors, 256 * sizeof(regs->ScreenColors[0]));
 	uint32_t	y, i, r;
 	int	math = FALSE;

@@ -1330,17 +1330,9 @@ static bool update_superfx_resolution(void)
 	const int before = S9xFxHiresScale();
 	const int wanted = (snes_ntsc_filter || S9xHdPackRecording()) ? 1 : superfx_resolution_pref;
 
-#if defined(HAVE_THREADS)
-	/* GSU RAM reaches VRAM on this thread, and what is drawn next to it is
-	   not among what a recorded span takes along. */
-	if (wanted > 1 && S9xFxHiresSupported())
-		S9xRenderThreadStop();
-#endif
+	/* The renderer has none of it in hand between frames. */
+	S9xRenderDrain();
 	S9xFxHiresSetScale(wanted);
-#if defined(HAVE_THREADS)
-	if (before > 1 && S9xFxHiresScale() == 1 && threaded_ppu_pref && !S9xHdPackRecording())
-		S9xRenderThreadStart();
-#endif
 	return S9xFxHiresScale() != before;
 }
 
@@ -2231,7 +2223,7 @@ bool retro_load_game(const struct retro_game_info *game)
 	   runs before the frontend has answered for any of them.  An HD
 	   pack's hooks read GFX as each tile is drawn, so with one loaded
 	   the drawing stays on this thread. */
-	if (threaded_ppu_pref && !S9xHdPackRecording() && !S9xFxHiresOn)
+	if (threaded_ppu_pref && !S9xHdPackRecording())
 		S9xRenderThreadStart();
 #endif
 

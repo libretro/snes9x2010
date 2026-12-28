@@ -91,6 +91,9 @@ the frames and samples must come out exactly as if it had not.
   one the CPU reads costs more than the thread gains.
 - **Memory the renderer uses is touched on the renderer**, the depth
   buffer clear included: it goes with the frame's first span.
+- **Finer SuperFX tiles are drawn on it too.** The ones VRAM has are not
+  written to again and only let go of by a transfer, which waits for the
+  renderer first.
 - **A span carries or owns what it is drawn from.** The renderer reads no
   `PPU`, `IPPU` or `FillRAM` that the CPU can change; run the thread
   sanitizer with `--option snes9x_2010_threaded_ppu=enabled`.
