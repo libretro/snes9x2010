@@ -431,6 +431,7 @@ static struct
 
 	/* walls in strips */
 	const uint8_t	*strips;         /* the code, in ROM */
+	uint32_t	strips_code, strips_bank;
 	int	planes;                  /* and it has the floors this way */
 	const uint8_t	*segments;       /* the code for the walls, or NULL */
 	const uint8_t	*objects;        /* and for the objects, or NULL */
@@ -1961,6 +1962,7 @@ static void fh_draw_piece (struct fh_walls *w, const struct fh_piece *p, int str
 		const int32_t	x = ((2 * i + 1) * 128) / (2 * sc) - 128;
 		const struct fh_piece	*q = NULL;
 		int32_t	step = p->fine, f = x, y0, y1, v;
+		int64_t	end;
 		uint16_t	*out;
 
 		/* Straight to the strip on that side, or on from the other. */
@@ -1988,6 +1990,14 @@ static void fh_draw_piece (struct fh_walls *w, const struct fh_piece *p, int str
 			v += (int32_t) (((int64_t) (fh_texture_at(q, (2 * y1 + 1) * half) - v) * f) / 256);
 		step  /= sc;
 		out    = w->layer + (size_t) y1 * FH_STRIP_W * sc + strip * 2 * sc + i;
+		/* mostly it is all within the texture, from the first line to the last */
+		if (!p->period && y1 - y0 < FH_STRIP_H * 4 && v >= 0 && v >> 16 < w->length
+				&& (end = v + (int64_t) step * (y1 - y0)) >= 0 && end >> 16 < w->length)
+		{
+			for (; y1 >= y0; y1--, v += step, out -= FH_STRIP_W * sc)
+				*out = w->texture[v >> 16];
+			continue;
+		}
 		for (; y1 >= y0; y1--, v += step, out -= FH_STRIP_W * sc)
 		{
 			int32_t	t = (v < 0) ? 0 : v >> 16;
@@ -2130,7 +2140,7 @@ static void fh_draw_planes (struct fh_walls *w, int strip)
 {
 	const uint8_t	*maps = GSU.apvRomBank[fh.strips[1] & 0x7f];
 	const int	sc = fh.scale;
-	int	from[8], to[8], borders = 0, last, a, b, i, y, y0, y1;
+	int	from[8], to[8], borders = 0, last, a, b, i, y, y0, y1, all0, all1;
 
 	for (y = 0; y < FH_STRIP_H && !w->plane[y][strip]; y++)
 		;
@@ -2152,6 +2162,8 @@ static void fh_draw_planes (struct fh_walls *w, int strip)
 			edge = &w->border[strip][borders++];
 		y0 = FH_STRIP_H * sc;
 		y1 = 0;
+		all0 = 0;               /* the lines that are all of it */
+		all1 = FH_STRIP_H * sc;
 		for (i = 0; i < 2 * sc; i++)
 		{
 			from[i] = to[i];
@@ -2168,6 +2180,10 @@ static void fh_draw_planes (struct fh_walls *w, int strip)
 				y0 = from[i];
 			if (y1 < to[i])
 				y1 = to[i];
+			if (all0 < from[i])
+				all0 = from[i];
+			if (all1 > to[i])
+				all1 = to[i];
 		}
 		last = b - 1;
 
@@ -2187,6 +2203,12 @@ static void fh_draw_planes (struct fh_walls *w, int strip)
 
 				c[~y & 1] = maps[(light << 8) + color];
 				c[y & 1]  = maps[(((light + 1) << 8) & 0xffff) + color];
+			}
+			if (y >= all0 && y < all1)
+			{
+				for (i = 0; i < 2 * sc; i += 2)
+					memcpy(out + i, c, sizeof(c));
+				continue;
 			}
 			for (i = 0; i < 2 * sc; i++)
 				if (y >= from[i] && y < to[i])
@@ -2387,31 +2409,59 @@ static void fh_make_walls (void)
 	fh.third_ok = TRUE;
 }
 
-static uint8_t *fh_cell (uint32_t x, uint32_t y, uint32_t *id)
+/* One pixel of the console from the walls, a line of it at a time.  FH_NO_WALL
+ * has the bits above a colour set, and is where the console's stays.  Returns
+ * whether it is anything else than that one. */
+static INLINE int fh_block (uint8_t *out, const uint16_t *wall, uint32_t c, const int sc)
 {
-	const uint8_t	*tile = GSU.apvScreen[y >> 3] + GSU.x[x >> 3];
-	const size_t	at    = (size_t) (tile - GSU.pvRam);
+	const uint64_t	all = ((uint64_t) 0x00010001 << 32) | 0x00010001, four = all * c;
+	uint64_t	other = 0;
+	int	j;
 
-	if (at + 64 > fh_ram_size())
-		return NULL;
-	*id = fh_own((uint32_t) (at >> 5), tile, 64);
-	return fh_pixels(*id) + ((y & 7) * 8 * fh.scale + (x & 7)) * fh.scale;
+	for (j = 0; j < sc; j++, out += 8 * sc, wall += FH_STRIP_W * sc)
+	{
+		uint64_t	v, none;
+		uint32_t	half;
+		uint16_t	quarter;
+
+		if (sc == 4)
+			memcpy(&v, wall, 8);
+		else
+		{
+			memcpy(&half, wall, 4);
+			v = half;
+		}
+		none   = (v >> 8) & all;
+		none   = (none << 8) - none;
+		v      = (v & (all * 0xff) & ~none) | (four & none);
+		other |= v ^ four;
+		v      = (v | (v >> 8)) & (((uint64_t) 0xffff << 32) | 0xffff);
+		if (sc == 4)
+		{
+			half = (uint32_t) (v | (v >> 16));
+			memcpy(out, &half, 4);
+		}
+		else
+		{
+			quarter = (uint16_t) v;
+			memcpy(out, &quarter, 2);
+		}
+	}
+	return (sc == 4) ? other != 0 : (uint32_t) other != 0;
 }
 
 /* A PLOT of the walls or of the floors.  Returns the tile, or 0 if it was
  * neither. */
-static uint32_t fh_strip_plot (uint32_t x, uint32_t y, uint32_t c)
+static uint32_t fh_strip_plot (uint32_t x, uint32_t y, uint32_t c, uint32_t at, const uint8_t *tile, uint32_t last)
 {
-	const uint32_t	code = 0x8000 | (uint32_t) ((fh.strips - Memory.ROM) & 0x7fff);
-	const uint32_t	bank = (uint32_t) ((fh.strips - Memory.ROM) >> 15);
-	const uint32_t	pc   = (GSU.avReg[15] - code) & 0xffff;
+	const uint32_t	pc = (GSU.avReg[15] - fh.strips_code) & 0xffff;
 	const int	sc = fh.scale;
+	const int	again = fh.third && fh.third_ok;
 	const uint16_t	*wall;
 	uint32_t	id;
 	uint8_t	*out;
-	int	i, j;
 
-	if ((GSU.vPrgBankReg & 0x7f) != bank || GSU.vMode != 3 || x >= FH_STRIP_W || y >= FH_STRIP_H)
+	if ((GSU.vPrgBankReg & 0x7f) != fh.strips_bank || GSU.vMode != 3 || x >= FH_STRIP_W || y >= FH_STRIP_H)
 		return 0;
 	if (pc >= FH_WALLS_FROM && pc < FH_WALLS_TO)
 	{
@@ -2430,19 +2480,16 @@ static uint32_t fh_strip_plot (uint32_t x, uint32_t y, uint32_t c)
 	if (!fh.third_ok)
 		fh_make_walls();
 
-	out = fh_cell(x, y, &id);
-	if (!out)
-		return 0;
-	wall = fh.walls->layer + ((size_t) y * FH_STRIP_W * sc + x) * sc;
-	for (j = 0; j < sc; j++, out += 8 * sc, wall += FH_STRIP_W * sc)
-		for (i = 0; i < sc; i++)
-		{
-			const uint32_t	v = (wall[i] == FH_NO_WALL) ? c : wall[i];
+	/* It is the tile of the last PLOT more often than not, and that has done
+	   nothing to it since: a new picture comes after a transfer. */
+	id = last;
+	if (!again || !last || fh.current_at != at || fh.ram[at] != last || fh.refs[last] != 1 || fh.key_bytes[last] != 64)
+		id = fh_own(at, tile, 64);
 
-			out[i] = (uint8_t) v;
-			if (v != c)
-				fh.fine[id] = 1;
-		}
+	out  = fh_pixels(id) + ((y & 7) * 8 * sc + (x & 7)) * sc;
+	wall = fh.walls->layer + ((size_t) y * FH_STRIP_W * sc + x) * sc;
+	if ((sc == 4) ? fh_block(out, wall, c, 4) : fh_block(out, wall, c, 2))
+		fh.fine[id] = 1;
 	return id;
 }
 
@@ -2466,7 +2513,7 @@ void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
 
 	if (fh.walls)
 	{
-		fh.current    = fh_strip_plot(x, y, c);
+		fh.current    = fh_strip_plot(x, y, c, (uint32_t) (at >> 5), tile, last);
 		fh.current_at = (uint32_t) (at >> 5);
 		if (fh.current)
 			return;
@@ -3245,6 +3292,8 @@ void S9xFxHiresDetect (void)
 	else if ((fh.strips = fh_find_strips()) != NULL)
 	{
 		fh.supported = TRUE;
+		fh.strips_code = 0x8000 | (uint32_t) ((fh.strips - Memory.ROM) & 0x7fff);
+		fh.strips_bank = (uint32_t) ((fh.strips - Memory.ROM) >> 15);
 		fh.segments  = fh_find_segments();
 		fh.planes    = fh_is_code(fh.strips + FH_PLANE_LIST, fh_plane_list, sizeof(fh_plane_list))
 				&& fh_is_code(fh.strips + FH_PLANE_COLOR, fh_plane_color, sizeof(fh_plane_color))
