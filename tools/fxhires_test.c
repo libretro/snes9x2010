@@ -8,7 +8,9 @@
  * match, pixel for pixel, through flips, clipping and what is in front.
  *
  * Triangles are also done by way of a table with the sides of each line, plain
- * and with a texture, over the screen's sides and down to less than a pixel.
+ * and with a texture, over the screen's sides and down to less than a pixel,
+ * and so are discs, with and without a picture that turns, and pictures that
+ * are made larger or smaller.
  *
  * Walls that are drawn in strips are made up as the console has them, a list
  * in GSU RAM with everything rounded, from walls that are known exactly.  What
@@ -342,7 +344,7 @@ static void filled (int broken)
  * The truth is each finer pixel's place in the triangle, straight from the
  * corners; `unsure` are those where the texture is just about to change. */
 #define TABLE  0x2ee
-static uint8_t	sheet[0x10000];
+static uint8_t	sheet[0x10000], discs[0x10000];
 struct corner { int32_t x, y, u, v; };
 struct chain { int32_t x, u, v, slope, us, vs, y; };
 
@@ -397,6 +399,8 @@ static void walk (const struct corner *a, const struct corner *b, int side, int 
 			ram[at] = (uint8_t) ((w < 0) ? 0 : (w > COLS * 8) ? COLS * 8 : w);
 		}
 	}
+	if (dy)
+		put16(FH_SIDE_BOTTOM, b->y);
 }
 
 static int opaque (void)
@@ -435,6 +439,13 @@ static void triangle (int textured)
 		c[1].x = c[0].x + (int32_t) rnd(5) - 2;
 		c[1].y = c[0].y;
 	}
+	if (!rnd(5))              /* not a pixel in it, but wide */
+	{
+		c[0].y = rnd(ROWS * 8);
+		c[1].y = c[2].y = c[0].y + 1;
+		c[1].x = c[0].x - (int32_t) rnd(30);
+		c[2].x = c[0].x + (int32_t) rnd(30);
+	}
 	for (i = 0; i < 2; i++)
 		for (j = 0; j < 2; j++)
 			if (c[j].y > c[j + 1].y)
@@ -459,6 +470,7 @@ static void triangle (int textured)
 	last_textured = textured;
 	memcpy(last, c, sizeof(last));
 	memset(drawn, 0, sizeof(drawn));
+	put16(FH_SIDE_BOTTOM, 0xffff);
 	if (!again)
 		walk(&c[0], &c[2], !side, textured, by_line);
 	walk(&c[0], &c[1], side,  textured, by_line);
@@ -515,7 +527,7 @@ static void triangle (int textured)
 			drawn[y]      = 1;
 			GSU.avReg[3]  = at + 2;
 			GSU.avReg[8]  = (y - bottom) & 0xffff;
-			GSU.avReg[13] = 0xc300 + FH_BETWEEN_AT;
+			GSU.avReg[13] = 0xc300 + 12;
 			for (x = ram[at]; x < ram[at + 1]; x++)
 			{
 				GSU.avReg[1]  = x;
@@ -526,7 +538,14 @@ static void triangle (int textured)
 		}
 	}
 
-	/* a line without a pixel comes with one that has some */
+	/* a line without a pixel comes with one that has some, or all do if none has */
+	if (!textured && !again)
+	{
+		for (y = c[0].y; y < bottom && drawn[y] == 2; y++)
+			;
+		if (y == bottom)
+			memset(drawn + c[0].y, 1, (size_t) (bottom - c[0].y));
+	}
 	for (y = c[0].y + 1; y < bottom; y++)
 		if (drawn[y] == 2 && drawn[y - 1] == 1)
 			drawn[y] = 1;
@@ -753,6 +772,145 @@ static void check (const char *what, int plain)
 	}
 }
 
+/* A finer pixel of a picture at u and v, 8.8. */
+static void texel (int32_t x, int32_t y, double u, double v)
+{
+	const double	off = 6, a = fmod(u + 65536, 256), b = fmod(v + 65536, 256);
+	const int	near = a < off || a > 256 - off || b < off || b > 256 - off;
+
+	GSU.vColorReg = sheet[((int) floor(v / 256) & 255) * 256 + ((int) floor(u / 256) & 255)];
+	if (opaque())
+	{
+		truth[y][x]  = value();
+		unsure[y][x] = near;
+	}
+	else
+		unsure[y][x] |= near;
+}
+
+/* A disc, plain or with a picture that turns. */
+static void disc (int wheel)
+{
+	const int32_t	size = 2 + rnd(rnd(2) ? 20 : 76), cx = (int32_t) rnd(COLS * 8 + 80) - 40, cy = rnd(ROWS * 8);
+	const int32_t	x_step = (int32_t) rnd(600) - 300, y_step = (int32_t) rnd(600) - 300;
+	const double	rim = (2 * size - 2) / (2 * size - 1.0);
+	int32_t	line, half, start, count, i, j, x, seen;
+
+	color();
+	if (wheel)
+		GSU.vPlotOptionReg = 0;
+	for (line = 1 - size; line < size; line++)
+	{
+		const uint32_t	at = 0x853c + (size - 1) * (size - 1) - 1 + line + size - 1;
+		const int32_t	v = 0x8000 + y_step * line, u = 0x8000 - x_step * line;
+
+		if (cy + line < 0 || cy + line >= ROWS * 8)
+			continue;
+		half  = (int32_t) floor(sqrt((double) size * size - line * line));
+		if (half > size - 1)
+			half = size - 1;
+		start = cx - half;
+		count = 2 * half + 1;
+		if (start < 0)
+		{
+			count += start;
+			start  = 0;
+		}
+		if (start + count > COLS * 8)
+			count = COLS * 8 - start;
+		if (count <= 0)
+			continue;
+		discs[at]     = (uint8_t) half;
+		GSU.avReg[2]  = cy + line;
+		GSU.pvRomBank = wheel ? sheet : discs;
+		GSU.vRomBankReg = wheel ? 5 : 6;
+		for (seen = i = 0; i < count; i++)
+		{
+			x = start + i;
+			GSU.avReg[1]  = x;
+			GSU.avReg[12] = count - 1 - i;
+			if (wheel)
+			{
+				GSU.vColorReg = sheet[((v + x_step * (x - cx)) & 0xff00) | ((u + y_step * (x - cx)) >> 8 & 0xff)];
+				GSU.avReg[3]  = u;
+				GSU.avReg[4]  = at + 1;
+				GSU.avReg[5]  = x_step & 0xffff;
+				GSU.avReg[6]  = (cx - start - count) & 0xffff;
+				GSU.avReg[9]  = v;
+				GSU.avReg[10] = y_step & 0xffff;
+				GSU.avReg[13] = 0xc500 + 55;
+				GSU.avReg[15] = GSU.avReg[13] + (GSU.avReg[12] ? 0 : 9);
+				if (!opaque())
+					continue;
+			}
+			else
+			{
+				GSU.avReg[10] = cx & 0xffff;
+				GSU.avReg[14] = at + 1;
+				GSU.avReg[13] = 0xc400 + 29;
+				GSU.avReg[15] = GSU.avReg[13] + (GSU.avReg[12] ? 0 : 2);
+			}
+			seen = 1;
+			plot(x, cy + line);
+		}
+		for (j = 0; j < sc && seen; j++)
+			for (x = 0; x < COLS * 8 * sc; x++)
+			{
+				const double	right = (x + 0.5) / sc - 0.5 - cx, down = line + (j + 0.5) / sc - 0.5;
+				const int32_t	y = (cy + line) * sc + j;
+
+				if (right * right + down * down > (size - 0.5) * (size - 0.5) + 1e-9)
+					continue;
+				if (wheel)
+					texel(x, y, u + y_step * right * rim - x_step * (down * rim - line), v + x_step * right * rim + y_step * (down * rim - line));
+				else
+				{
+					truth[y][x]  = value();
+					unsure[y][x] = 0;
+				}
+			}
+	}
+	GSU.pvRomBank = sheet;
+}
+
+/* A picture that is only made larger or smaller. */
+static void scaled (void)
+{
+	const int32_t	x0 = rnd(COLS * 8), y0 = rnd(ROWS * 8), wide = 1 + rnd(COLS * 8 - x0), high = 1 + rnd(ROWS * 8 - y0);
+	const int32_t	x_step = (int32_t) rnd(1000) - 300, y_step = rnd(1000), u = rnd(0x10000);
+	int32_t	v = rnd(0x10000), i, j, k, x, seen;
+
+	color();
+	GSU.vPlotOptionReg = 0;
+	for (k = 0; k < high; k++, v += y_step)
+	{
+		for (seen = i = 0; i < wide; i++)
+		{
+			GSU.vColorReg = sheet[(v & 0xff00) | ((u + x_step * i) >> 8 & 0xff)];
+			GSU.avReg[1]  = x0 + i;
+			GSU.avReg[2]  = y0 + k;
+			GSU.avReg[3]  = y_step;
+			GSU.avReg[4]  = x0;
+			GSU.avReg[5]  = x_step & 0xffff;
+			GSU.avReg[6]  = u;
+			GSU.avReg[7]  = v & 0xffff;
+			GSU.avReg[9]  = wide;
+			GSU.avReg[10] = (k - high) & 0xffff;
+			GSU.avReg[12] = wide - 1 - i;
+			GSU.avReg[13] = 0xc600 + 2;
+			GSU.avReg[15] = GSU.avReg[13] + (GSU.avReg[12] ? 0 : 7);
+			if (!opaque())
+				continue;
+			seen = 1;
+			plot(x0 + i, y0 + k);
+		}
+		for (j = 0; j < sc && seen; j++)
+			for (x = 0; x < wide * sc; x++)
+				texel(x0 * sc + x, (y0 + k) * sc + j, u + x_step * ((x < (wide - 1) * sc) ? x / (double) sc : wide - 1),
+					v + ((k < high - 1) ? y_step * j / (double) sc : 0));
+	}
+}
+
 static void tables (int rounds)
 {
 	uint32_t	i;
@@ -764,6 +922,9 @@ static void tables (int rounds)
 	memcpy(rom + 0xc100, fh_side,     sizeof(fh_side));
 	memcpy(rom + 0xc200, fh_textured, sizeof(fh_textured));
 	memcpy(rom + 0xc300, fh_between,  sizeof(fh_between));
+	memcpy(rom + 0xc400, fh_disc,     sizeof(fh_disc));
+	memcpy(rom + 0xc500, fh_wheel,    sizeof(fh_wheel));
+	memcpy(rom + 0xc600, fh_scaled,   sizeof(fh_scaled));
 	GSU.pvRamBank = ram;
 	GSU.pvRomBank = sheet;
 	fh.marks      = 2;
@@ -776,7 +937,25 @@ static void tables (int rounds)
 		memset(unsure, 0, sizeof(unsure));
 		triangle(-1);
 		for (n = 1 + rnd(8); n; n--)
-			triangle(rnd(2));
+		{
+			const int	what = rnd(8);
+
+			if (what < 5)
+				triangle(what & 1);
+			else if (what < 7)
+				disc(what & 1);
+			else
+				scaled();
+		}
+		/* that is once there is another */
+		for (n = 0; n < 2; n++)
+		{
+			put16(FH_SIDE_BOTTOM, n ? 0 : 0xffff);
+			GSU.avReg[3]  = TABLE + 250 * 2;
+			GSU.avReg[15] = 0xc100 + FH_SIDE_STB + 1;
+			S9xFxHiresSide();
+		}
+		fh.sides->high = 0;
 		send();
 		check("sides in a table", 0);
 	}

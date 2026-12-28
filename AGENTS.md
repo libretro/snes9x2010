@@ -128,9 +128,13 @@ the frames and samples must come out exactly as if it had not.
   at that moment, and it is noted there (`S9xFxHiresSide`,
   `S9xFxHiresCorner`). A line with no whole pixel has no PLOT, so it is drawn
   with the line next to it; without those there are gaps between polygons
-  that share an edge. Such a row must be of the same walk down the edge as
-  that line, as there can be older ones in the table; a line with pixels need
-  not be of this polygon's, since it can use an edge of the one before.
+  that share an edge. One with no whole pixel at all is done on its own
+  (`fh_thin_polygon`). There can be older rows in the table: a polygon is
+  known by its number, and one with four corners is two with an edge in common.
+- **Its other loops** are in `fh_loops`: discs, whose size and line follow
+  from where in ROM the width comes from, wheels (discs with a picture that
+  turns) and pictures that are made larger or smaller. None of them may take
+  more of a picture than the console does, as the next one is right beside it.
 - **Doom's walls are strips two pixels wide**, in lists in GSU RAM that are
   whole when the first wall is drawn, and so is the one of the floors,
   ceilings and sky (`fh_read_planes`). All of a third of the screen is made
