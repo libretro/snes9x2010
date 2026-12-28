@@ -83,6 +83,9 @@ the frames and samples must come out exactly as if it had not.
   whole frame at the moment it is wanted.
 - **Neither side parks inside a frame.** A park and a wake take longer
   than drawing a span. The renderer parks once, between frames.
+  Only when waits keep running out, because the two have to share a core, do
+  both park early for a while (`S9X_RT_MISSES`). Time it with something else
+  running as well, and with `taskset -c 0`.
 - **What the two threads write lives on different cache lines**
   (`S9X_CACHE_PAD`, `render_sync`). A global the renderer writes next to
   one the CPU reads costs more than the thread gains.

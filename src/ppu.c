@@ -2187,9 +2187,18 @@ static int                 rt_ahead;   /* there is a core to run ahead on */
  * the frontend asks for the next one, the renderer parks at once.
  *
  * S9X_RT_SPIN bounds the turning for the case where the other side has
- * lost its core to something else; past it a waiter parks.  A single
+ * lost its core to something else; past it a waiter parks.  That can be
+ * because the two share a core, with something else on the others, and
+ * then the turning is what keeps the other side from running.  So with
+ * S9X_RT_MISSES of those in a frame both only turn for a moment, in that
+ * frame and the S9X_RT_BUSY after it, before it is tried again.  A single
  * core never turns, since the other side cannot run while it does. */
-#define S9X_RT_SPIN 0x40000
+#define S9X_RT_SPIN       0x4000
+#define S9X_RT_SPIN_SHORT 0x100
+#define S9X_RT_MISSES     3
+#define S9X_RT_BUSY       60
+static retro_atomic_int_t  rt_misses;  /* waits that were too long */
+static unsigned            rt_busy;    /* frames since there were many */
 
 /* How many scanlines the CPU records before it hands them over.  A span
  * otherwise ends where a register write ends it, and in most games none
@@ -2197,7 +2206,14 @@ static int                 rt_ahead;   /* there is a core to run ahead on */
  * which is when it is due.  Fewer lines overlap more of the frame and
  * cut more tiles in two. */
 #define S9X_RT_LINES 16
-static unsigned rt_spin;
+
+static unsigned rt_spin_limit (void)
+{
+   if (!rt_ahead)
+      return 0;
+   return (retro_atomic_load_acquire_int(&rt_misses) >= S9X_RT_MISSES)
+         ? S9X_RT_SPIN_SHORT : S9X_RT_SPIN;
+}
 #endif
 
 /* Palette and object-table updates waiting to be applied.
@@ -2873,12 +2889,13 @@ static void S9xRenderThread(void *unused)
       {
          int key;
 
+         const unsigned limit = rt_spin_limit();
          unsigned spin;
 
          if (retro_atomic_load_acquire_int(&rt_quit))
             return;
 
-         for (spin = 0; spin < rt_spin && retro_atomic_load_acquire_int(&rt_frame); spin++)
+         for (spin = 0; spin < limit && retro_atomic_load_acquire_int(&rt_frame); spin++)
          {
             if (retro_atomic_load_acquire_size(&rt_recorded) != drawn)
                break;
@@ -2886,12 +2903,14 @@ static void S9xRenderThread(void *unused)
          }
          if (retro_atomic_load_acquire_size(&rt_recorded) != drawn)
             continue;
+         if (limit && spin == limit)
+            retro_atomic_fetch_add_int(&rt_misses, 1);
 
          key = retro_eventcount_prepare_wait(&rt_work);
 
          if (retro_atomic_load_acquire_size(&rt_recorded) != drawn
                || retro_atomic_load_acquire_int(&rt_quit)
-               || (spin < rt_spin && retro_atomic_load_acquire_int(&rt_frame)))
+               || (spin < limit && retro_atomic_load_acquire_int(&rt_frame)))
          {
             retro_eventcount_cancel_wait(&rt_work);
             continue;
@@ -2919,6 +2938,8 @@ static void S9xRenderThread(void *unused)
 
 void S9xRenderThreadStart(void)
 {
+   unsigned cores[2];
+
    if (rt_running)
       return;
 
@@ -2928,8 +2949,10 @@ void S9xRenderThreadStart(void)
 
    retro_atomic_int_init(&rt_frame, 0);
 
-   rt_ahead = cpu_features_get_core_amount() > 1;
-   rt_spin  = rt_ahead ? S9X_RT_SPIN : 0;
+   /* Of the ones this may run on, which can be fewer than there are. */
+   rt_ahead = cpu_features_get_processor_order(cores, 2) > 1;
+   rt_busy  = 0;
+   retro_atomic_int_init(&rt_misses, 0);
 
    if (!retro_eventcount_init(&rt_work))
       return;
@@ -2971,6 +2994,11 @@ void S9xRenderFrameBegin(void)
 {
    if (!rt_running || !rt_ahead)
       return;
+   if (retro_atomic_load_acquire_int(&rt_misses) < S9X_RT_MISSES || ++rt_busy > S9X_RT_BUSY)
+   {
+      rt_busy = 0;
+      retro_atomic_store_release_int(&rt_misses, 0);
+   }
    retro_atomic_store_release_int(&rt_frame, 1);
    retro_eventcount_notify(&rt_work);
 }
@@ -3014,19 +3042,22 @@ void S9xRenderDrain (void)
          size_t rec = retro_atomic_load_relaxed_size(&rt_recorded);
          int    key;
 
+         const unsigned limit = rt_spin_limit();
          unsigned spin;
 
          if (retro_atomic_load_acquire_size(&rt_drawn) == rec)
             break;
 
-         for (spin = 0; spin < rt_spin; spin++)
+         for (spin = 0; spin < limit; spin++)
          {
             if (retro_atomic_load_acquire_size(&rt_drawn) == rec)
                break;
             retro_cpu_relax();
          }
-         if (spin < rt_spin)
+         if (spin < limit)
             continue;
+         if (limit)
+            retro_atomic_fetch_add_int(&rt_misses, 1);
 
          key = retro_eventcount_prepare_wait(&rt_done);
 
