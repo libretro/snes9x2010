@@ -250,6 +250,8 @@ check bounds before the access rather than after it.
   on a ROM of each chip, after a change to what a state holds.
   Run it on the ROM `tools/gen_framehash_rom.c` writes with `--states` too,
   whose frames end where the most is under way.
+  Options can follow, as `snes9x_2010_superfx_timing=hardware` on a SuperFX
+  game: some of what a state holds is only used with one.
 - `tools/frame_test.c` - every `retro_run` shows one frame, writes all of it,
   and nothing past the end of the buffer the frontend lent.
   Takes core options too: run it over the Mode 7 hires ones and the pseudo

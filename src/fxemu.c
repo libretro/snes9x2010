@@ -240,7 +240,6 @@ static void fx_cache (void)
 	if (GSU.vCacheBaseReg != c || !GSU.bCacheActive)
 	{
 		GSU.vCacheFlags = 0;
-		GSU.vHwFillMask = 0;
 		GSU.vCacheBaseReg = c;
 		GSU.bCacheActive = TRUE;
 	}
@@ -5020,9 +5019,9 @@ void S9xSuperFXExec (void)
 				uint32_t bit = 1U << (fca >> 4);
 
 				fetch = costCache;
-				if (!(GSU.vHwFillMask & bit))
+				if (!(GSU.vCacheFlags & bit))
 				{
-					GSU.vHwFillMask |= bit;
+					GSU.vCacheFlags |= bit;
 					fetch += costMem << 4;	/* 16-byte line fill */
 				}
 			}

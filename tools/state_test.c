@@ -21,7 +21,10 @@
  *      tools/state_test.c -ldl
  *   ./state_test ./snes9x2010_libretro.so framehash_test.sfc
  *
- * and once with the ROM that gen_framehash_rom writes with --states. */
+ * and once with the ROM that gen_framehash_rom writes with --states.
+ *
+ * Core options can follow, as key=value: what a state lacks may only be used
+ * with one of them. */
 
 #include <dlfcn.h>
 #include <stdio.h>
@@ -60,6 +63,10 @@ static void digest(const void *data, size_t n)
 		heard = (heard ^ *p++) * 16777619u;
 }
 
+/* key=value, with a zero in the place of the = */
+static char **options;
+static int option_count;
+
 static bool environment(unsigned cmd, void *data)
 {
 	if (cmd == RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT)
@@ -70,7 +77,16 @@ static bool environment(unsigned cmd, void *data)
 	if (cmd == RETRO_ENVIRONMENT_SET_PIXEL_FORMAT)
 		return true;
 	if (cmd == RETRO_ENVIRONMENT_GET_VARIABLE)
-		((struct retro_variable *) data)->value = NULL;
+	{
+		struct retro_variable *var = (struct retro_variable *) data;
+		int i;
+
+		var->value = NULL;
+		for (i = 0; i < option_count; i++)
+			if (!strcmp(options[i], var->key))
+				var->value = options[i] + strlen(options[i]) + 1;
+		return var->value != NULL;
+	}
 	return false;
 }
 
@@ -186,8 +202,20 @@ int main(int argc, char **argv)
 
 	if (argc < 3)
 	{
-		printf("usage: state_test core rom [damaged states]\n");
+		printf("usage: state_test core rom [damaged states] [key=value ...]\n");
 		return 2;
+	}
+	options = argv + ((argc > 3 && !strchr(argv[3], '=')) ? 4 : 3);
+	for (; options + option_count < argv + argc; option_count++)
+	{
+		char *value = strchr(options[option_count], '=');
+
+		if (!value)
+		{
+			printf("state_test: not an option: %s\n", options[option_count]);
+			return 2;
+		}
+		*value = 0;
 	}
 	if (!(core = dlopen(argv[1], RTLD_NOW)))
 	{
@@ -335,7 +363,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	printf("run-ahead: ok\n");
-	if (argc > 3)
+	if (options > argv + 3)
 		damaged(atoi(argv[3]));
 	p_retro_unload_game();
 	p_retro_deinit();

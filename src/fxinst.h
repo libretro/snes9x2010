@@ -328,7 +328,8 @@ struct FxRegs_s
 	uint32_t	vRomBankReg;				/* Rom bank index register */
 	uint32_t	vRamBankReg;				/* Ram bank index register */
 	uint32_t	vCacheBaseReg;				/* Cache base address register */
-	uint32_t	vCacheFlags;				/* Saying what parts of the cache was written to */
+	uint32_t	vCacheFlags;				/* Which 16-byte lines of the cache are loaded: by the SNES, and
+						   with hardware timing by the program running from them */
 	uint32_t	vLastRamAdr;				/* Last RAM address accessed */
 	uint32_t	*pvDreg;				/* Pointer to current destination register */
 	uint32_t	*pvSreg;				/* Pointer to current source register */
@@ -382,11 +383,6 @@ struct FxRegs_s
 	
 	uint8_t	*avRegAddr;				/* To reference avReg in snapshot.cpp */
 
-	uint32_t	vHwFillMask;			/* Hardware-timing billing state: cache lines that have
-						   already been charged their 16-byte fill cost.  Not
-						   serialized (snapshot.c lists fields explicitly), so
-						   after a savestate load line fills are re-charged once;
-						   the mispricing is bounded and one-time. */
 	uint32_t	vCelHoldLines;			/* Winter Gold pose-cel hold (fx_cel_delay): lines left
 						   to keep $70:EBC0 zeroed from CPU view.  In a state
 						   it is with the read-only registers, see
