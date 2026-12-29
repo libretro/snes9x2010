@@ -148,6 +148,10 @@
 #ifndef _FXINST_H_
 #define _FXINST_H_
 
+#include <string.h>
+
+#include <retro_inline.h>
+
 /*
  * FxChip(GSU) register space specification
  * (Register address space 3000-32ff)
@@ -436,5 +440,22 @@ void S9xSuperFXPostLoadState (const struct FxRegs_s *own);
 #define VCR			USEX8(GSU.pvRegisters[GSU_VCR])
 #define CFGR			USEX8(GSU.pvRegisters[GSU_CFGR])
 #define CLSR			USEX8(GSU.pvRegisters[GSU_CLSR])
+
+/* Clear flags */
+#define CLRFLAGS		GSU.vStatusReg &= ~(FLG_ALT1 | FLG_ALT2 | FLG_B); GSU.pvDreg = GSU.pvSreg = &R0
+
+/* Two bits of c go into the two planes that are side by side, the pixel being
+ * the bit that is set in both halves of v. */
+static const uint8_t fx_planePairs[4][2] = { { 0x00, 0x00 }, { 0xff, 0x00 }, { 0x00, 0xff }, { 0xff, 0xff } };
+
+static INLINE void fx_putPlanes (uint8_t *at, uint32_t bits, uint32_t v)
+{
+	uint16_t	old, set;
+
+	memcpy(&old, at,                      2);
+	memcpy(&set, fx_planePairs[bits & 3], 2);
+	old = (uint16_t) ((old & ~v) | (set & v));
+	memcpy(at,   &old,                    2);
+}
 
 #endif

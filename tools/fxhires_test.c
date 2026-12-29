@@ -75,21 +75,34 @@ static uint32_t tile_at (uint32_t col, uint32_t row)
 
 static void plot (uint32_t x, uint32_t y)
 {
-	uint8_t	*t = ram + tile_at(x >> 3, y >> 3);
-	uint32_t	c = GSU.vColorReg, b;
+	uint8_t	*t = ram + tile_at(x >> 3, y >> 3), want[64];
+	uint32_t	c = GSU.vColorReg, b, r1, r15;
 
 	if (depth == 4 && (GSU.vPlotOptionReg & 2) && ((x ^ y) & 1))
 		c >>= 4;
-	S9xFxHiresPlotBefore(x, y, t);
+	memcpy(want, t, depth * 8);
 	for (b = 0; b < (uint32_t) depth; b++)
 	{
-		uint8_t	*p = t + (b >> 1) * 16 + (b & 1) + (y & 7) * 2;
+		uint8_t	*p = want + (b >> 1) * 16 + (b & 1) + (y & 7) * 2;
 
 		*p &= ~(0x80 >> (x & 7));
 		if (c & (1u << b))
 			*p |= 0x80 >> (x & 7);
 	}
-	S9xFxHiresPlotAfter(y, t);
+	r1  = GSU.avReg[1];
+	r15 = GSU.avReg[15];
+	if (depth == 8)
+		S9xFxHiresPlot8(x, y, t);
+	else
+		S9xFxHiresPlot4(x, y, t);
+	/* the loops here are written without what it does to these */
+	r1 -= --GSU.avReg[1];
+	r15 -= --GSU.avReg[15];
+	if (r1 || r15 || memcmp(want, t, depth * 8))
+	{
+		printf("FAIL the console's own pixel, %d bits\n", depth);
+		failed = 1;
+	}
 }
 
 static void color (void)

@@ -452,7 +452,10 @@ static struct
 		uint32_t	left, x, y;
 		uint32_t	row, end;        /* with a texture */
 	}	rest, saved_rest;                /* PLOTs of it still to come */
-	uint32_t	current, current_at;     /* tile of the PLOT under way, and where */
+	/* The tile of the last PLOT, or 0, and where.  It is the only one there
+	   and no-one else has it: what could change that makes this 0. */
+	uint32_t	current;
+	const uint8_t	*current_tile;
 
 	uint8_t	pad_plots[S9X_CACHE_PAD];
 
@@ -912,6 +915,7 @@ static void fh_thin_polygon (void)
 	const int32_t	width = (int32_t) fh_word(FH_SIDE_WIDTH);
 	uint32_t	c = fh.sides->color, at;
 
+	fh.current     = 0;
 	fh.sides->high = 0;
 	if (width > 256 || (!(option & 0x01) && !((bytes == 32) ? c & 0x0f : c)))
 		return;
@@ -2499,7 +2503,7 @@ static uint32_t fh_strip_plot (uint32_t x, uint32_t y, uint32_t c, uint32_t at, 
 	/* It is the tile of the last PLOT more often than not, and that has done
 	   nothing to it since: a new picture comes after a transfer. */
 	id = last;
-	if (!again || !last || fh.current_at != at || fh.ram[at] != last || fh.refs[last] != 1 || fh.key_bytes[last] != 64)
+	if (!again || !last || fh.current_tile != tile || fh.key_bytes[last] != 64)
 		id = fh_own(at, tile, 64);
 
 	out  = fh_pixels(id) + ((y & 7) * 8 * sc + (x & 7)) * sc;
@@ -2509,7 +2513,8 @@ static uint32_t fh_strip_plot (uint32_t x, uint32_t y, uint32_t c, uint32_t at, 
 	return id;
 }
 
-static FH_NOINLINE void fh_plot (uint32_t x, uint32_t y, const uint8_t *tile)
+/* Returns the finer tile, or 0 if there can be none. */
+static uint32_t fh_plot (uint32_t x, uint32_t y, const uint8_t *tile)
 {
 	const uint32_t	sc    = (uint32_t) fh.scale;
 	const uint32_t	bytes = (GSU.vMode == 3) ? 64 : 32;
@@ -2525,14 +2530,14 @@ static FH_NOINLINE void fh_plot (uint32_t x, uint32_t y, const uint8_t *tile)
 	last       = fh.current;
 	fh.current = 0;
 	if (at + bytes > fh_ram_size())
-		return;
+		return 0;
 
 	if (fh.walls)
 	{
-		fh.current    = fh_strip_plot(x, y, c, (uint32_t) (at >> 5), tile, last);
-		fh.current_at = (uint32_t) (at >> 5);
+		fh.current      = fh_strip_plot(x, y, c, (uint32_t) (at >> 5), tile, last);
+		fh.current_tile = tile;
 		if (fh.current)
-			return;
+			return fh.current;
 	}
 
 	if (bytes == 32 && !turns)
@@ -2568,10 +2573,10 @@ static FH_NOINLINE void fh_plot (uint32_t x, uint32_t y, const uint8_t *tile)
 	}
 
 	id = fh_own((uint32_t) (at >> 5), tile, bytes);
-	fh.current    = id;
-	fh.current_at = (uint32_t) (at >> 5);
+	fh.current      = id;
+	fh.current_tile = tile;
 	if (drawn && (fh.fine[id] || !turns))
-		return;
+		return id;
 	if (bytes == 32)
 		c = ((((x ^ y) & 1) ? (c >> 4) : c) & 0x0f) * 0x11;
 	out = fh_pixels(id) + ((y & 7) * 8 * sc + (x & 7)) * sc;
@@ -2582,44 +2587,85 @@ static FH_NOINLINE void fh_plot (uint32_t x, uint32_t y, const uint8_t *tile)
 	else
 		for (j = 0; j < 2; j++, out += 16)
 			memcpy(out, &c, 2);
+	return id;
 }
 
-void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
+/* The console's own pixel, and what PLOT does to the registers. */
+static S9X_ALWAYS_INLINE void fh_plot_native (uint32_t x, uint32_t y, uint8_t *tile, uint32_t id, const int deep)
 {
-	const uint32_t	last = fh.current;
-	const uint32_t	at   = (uint32_t) ((size_t) (tile - GSU.pvRam) >> 5);
-
-	/* Most are of a line that is there already, in the tile of the last one.
-	   The loop has done nothing since but this. */
-	if (last && fh.rest.left && x == fh.rest.x && y == fh.rest.y && !fh.walls
-			&& fh.current_at == at && fh.ram[at] == last && fh.refs[last] == 1
-			&& fh.key_bytes[last] == ((GSU.vMode == 3) ? 64 : 32)
-			&& (fh.fine[last] || !(GSU.vPlotOptionReg & 0x02) || GSU.vMode == 3))
-	{
-		fh.rest.left--;
-		fh.rest.x++;
-		return;
-	}
-	fh_plot(x, y, tile);
-}
-
-/* The rest of the tile is as it was. */
-void S9xFxHiresPlotAfter (uint32_t y, const uint8_t *tile)
-{
+	const uint32_t	v = 0x8080u >> (x & 7);
 	const uint32_t	row = (y & 7) * 2;
+	uint32_t	c = GSU.vColorReg & 0xff;
 	uint8_t	*key;
 
-	if (!fh.current)
-		return;
-	key   = fh.key[fh.current] + row;
+	if (!deep && (GSU.vPlotOptionReg & 0x02) && ((x ^ y) & 1))
+		c >>= 4;
 	tile += row;
+	fx_putPlanes(tile,        c,      v);
+	fx_putPlanes(tile + 0x10, c >> 2, v);
+	if (deep)
+	{
+		fx_putPlanes(tile + 0x20, c >> 4, v);
+		fx_putPlanes(tile + 0x30, c >> 6, v);
+	}
+
+	R15++;
+	CLRFLAGS;
+	R1++;
+
+	/* The rest of the tile is as it was. */
+	if (!id)
+		return;
+	key = fh.key[id] + row;
 	memcpy(key,        tile,        2);
 	memcpy(key + 0x10, tile + 0x10, 2);
-	if (fh.key_bytes[fh.current] == 64)
+	if (deep)
 	{
 		memcpy(key + 0x20, tile + 0x20, 2);
 		memcpy(key + 0x30, tile + 0x30, 2);
 	}
+}
+
+static FH_NOINLINE void fh_plot_4 (uint32_t x, uint32_t y, uint8_t *tile)
+{
+	fh_plot_native(x, y, tile, fh_plot(x, y, tile), FALSE);
+}
+
+static FH_NOINLINE void fh_plot_8 (uint32_t x, uint32_t y, uint8_t *tile)
+{
+	fh_plot_native(x, y, tile, fh_plot(x, y, tile), TRUE);
+}
+
+/* Most are of a line that is there already, in the tile of the last one.  The
+ * loop has done nothing since but this.  Nothing is called for those, so that
+ * no registers have to be kept. */
+static S9X_ALWAYS_INLINE int fh_plot_rest (uint32_t x, uint32_t y, const uint8_t *tile, const int deep)
+{
+	const uint32_t	id = fh.current;
+
+	if (!id || tile != fh.current_tile || !fh.rest.left || x != fh.rest.x || y != fh.rest.y || fh.walls
+			|| fh.key_bytes[id] != (deep ? 64 : 32)
+			|| (!deep && (GSU.vPlotOptionReg & 0x02) && !fh.fine[id]))
+		return FALSE;
+	fh.rest.left--;
+	fh.rest.x++;
+	return TRUE;
+}
+
+void S9xFxHiresPlot4 (uint32_t x, uint32_t y, uint8_t *tile)
+{
+	if (fh_plot_rest(x, y, tile, FALSE))
+		fh_plot_native(x, y, tile, fh.current, FALSE);
+	else
+		fh_plot_4(x, y, tile);
+}
+
+void S9xFxHiresPlot8 (uint32_t x, uint32_t y, uint8_t *tile)
+{
+	if (fh_plot_rest(x, y, tile, TRUE))
+		fh_plot_native(x, y, tile, fh.current, TRUE);
+	else
+		fh_plot_8(x, y, tile);
 }
 
 /* ---------------------------------------------------------------- */
@@ -2646,7 +2692,8 @@ void S9xFxHiresDMA (uint8_t bank, uint16_t addr, uint16_t vma, uint32_t count)
 	uint32_t	from, at;
 
 	/* what has been drawn is on its way */
-	fh.third = 0;
+	fh.third   = 0;
+	fh.current = 0;
 
 	if ((first ^ to) & 31)
 		return;
@@ -2726,6 +2773,7 @@ void S9xFxHiresStateSaved (void)
 	else if (S9xFxHiresMarks == 2)
 		memcpy(fh.saved_sides, fh.sides, sizeof(*fh.sides));
 	fh.saved      = TRUE;
+	fh.current    = 0;
 }
 
 /* It need not be the state that was saved last: tiles that do not belong to
@@ -2738,6 +2786,7 @@ void S9xFxHiresStateLoaded (void)
 		return;
 	fh_hand_over(fh.ram,  fh.saved_ram,  FH_RAM_TILES);
 	fh_hand_over(fh.vram, fh.saved_vram, FH_VRAM_TILES);
+	fh.current  = 0;
 	fh.rest     = fh.saved_rest;
 	fh.third    = fh.saved_third;
 	fh.third_ok = FALSE;

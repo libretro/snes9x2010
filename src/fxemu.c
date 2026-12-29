@@ -163,9 +163,6 @@
 #define USEX16(a)		((uint32_t) ((uint16_t) (a)))
 #define SUSEX16(a)		((int32_t)  ((uint16_t) (a)))
 
-/* Clear flags */
-#define CLRFLAGS		GSU.vStatusReg &= ~(FLG_ALT1 | FLG_ALT2 | FLG_B); GSU.pvDreg = GSU.pvSreg = &R0
-
 /* Read current RAM-Bank */
 #define RAM(adr)		GSU.pvRamBank[USEX16(adr)]
 
@@ -870,20 +867,6 @@ static void fx_ldb_r11 (void)
 	FX_LDB(11);
 }
 
-/* Two bits of c go into the two planes that are side by side, the pixel being
- * the bit that is set in both halves of v. */
-static const uint8_t fx_planePairs[4][2] = { { 0x00, 0x00 }, { 0xff, 0x00 }, { 0x00, 0xff }, { 0xff, 0xff } };
-
-static INLINE void fx_putPlanes (uint8_t *at, uint32_t bits, uint32_t v)
-{
-	uint16_t	old, set;
-
-	memcpy(&old, at,                      2);
-	memcpy(&set, fx_planePairs[bits & 3], 2);
-	old = (uint16_t) ((old & ~v) | (set & v));
-	memcpy(at,   &old,                    2);
-}
-
 /* 4c - plot - plot pixel with R1, R2 as x, y and the color register as the color*/
 /* SuperFX plot transparency (the hardware PLOT_EXEC test): in each colour
  * depth only the bits that actually exist are compared against zero.
@@ -892,13 +875,13 @@ static INLINE void fx_putPlanes (uint8_t *at, uint32_t bits, uint32_t v)
  *   mode 2 / 3   : colour & 0xff, or & 0x0f when the freeze-high bit (POR bit
  *                  3) is set
  * POR bit 0 (transparency disabled) always forces the pixel opaque. */
-static INLINE int fx_plot_opaque (void)
+static INLINE int fx_plot_opaque_in (const uint32_t mode)
 {
 	uint8_t c = (uint8_t) GSU.vColorReg;
 
 	if (GSU.vPlotOptionReg & 0x01)
 		return TRUE;
-	switch (GSU.vMode)
+	switch (mode)
 	{
 		case 0:
 			/* ares tests COLR & 0x0f in 2bpp as well (SuperFX::plot:
@@ -912,6 +895,11 @@ static INLINE int fx_plot_opaque (void)
 				return (c & 0x0f) != 0;
 			return (c & 0xff) != 0;
 	}
+}
+
+static INLINE int fx_plot_opaque (void)
+{
+	return fx_plot_opaque_in(GSU.vMode);
 }
 
 static void fx_plot_2bit (void)
@@ -4154,22 +4142,42 @@ static void (*fx_PlotTable[]) (void) =
 
 /* Opcode table*/
 
-/* 4c - plot, with the finer drawing next to it; see fxhires.h */
-static void fx_plot_hires (void)
-{
-	const uint32_t	x = USEX8(R1);
-	const uint32_t	y = USEX8(R2);
-	const uint8_t	*tile = GSU.apvScreen[y >> 3] + GSU.x[x >> 3];
+/* 4c - plot, with the finer drawing next to it; see fxhires.h.  By vMode. */
+#define FX_PLOT_HIRES(mode, plot) \
+	do \
+	{ \
+		if (fx_plot_opaque_in(mode)) \
+		{ \
+			const uint32_t	x = USEX8(R1); \
+			const uint32_t	y = USEX8(R2); \
+			\
+			plot(x, y, GSU.apvScreen[y >> 3] + GSU.x[x >> 3]); \
+			return; \
+		} \
+		R15++; \
+		CLRFLAGS; \
+		R1++; \
+	} while (0)
 
-	if (!fx_plot_opaque())
-	{
-		(*fx_PlotTable[GSU.vMode])();
-		return;
-	}
-	S9xFxHiresPlotBefore(x, y, tile);
-	(*fx_PlotTable[GSU.vMode])();
-	S9xFxHiresPlotAfter(y, tile);
+static void fx_plot_hires_1 (void)
+{
+	FX_PLOT_HIRES(1, S9xFxHiresPlot4);
 }
+
+static void fx_plot_hires_2 (void)
+{
+	FX_PLOT_HIRES(2, S9xFxHiresPlot4);
+}
+
+static void fx_plot_hires_3 (void)
+{
+	FX_PLOT_HIRES(3, S9xFxHiresPlot8);
+}
+
+static void (*const fx_PlotHiresTable[3]) (void) =
+{
+	&fx_plot_hires_1, &fx_plot_hires_2, &fx_plot_hires_3
+};
 
 static void fx_sbk_hires (void)
 {
@@ -4453,7 +4461,7 @@ static void fx_readRegisterSpace (void)
 	fx_OpcodeTable[0x24c] = fx_PlotTable[GSU.vMode];
 	fx_OpcodeTable[0x34c] = fx_PlotTable[GSU.vMode + 5];
 	if (S9xFxHiresOn && GSU.vMode >= 1 && GSU.vMode <= 3)
-		fx_OpcodeTable[0x04c] = fx_OpcodeTable[0x24c] = fx_plot_hires;
+		fx_OpcodeTable[0x04c] = fx_OpcodeTable[0x24c] = fx_PlotHiresTable[GSU.vMode - 1];
 	fx_OpcodeTable[0x090] = (S9xFxHiresMarks == 1) ? fx_sbk_hires : fx_sbk;
 	fx_OpcodeTable[0x133] = (S9xFxHiresMarks == 2) ? fx_stb_r3_hires : fx_stb_r3;
 	fx_OpcodeTable[0x03b] = (S9xFxHiresMarks == 2) ? fx_stw_r11_hires : fx_stw_r11;

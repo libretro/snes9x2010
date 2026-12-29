@@ -39,9 +39,10 @@ int  S9xFxHiresSetScale (int scale);
 int  S9xFxHiresScale (void);
 void S9xFxHiresDeinit (void);
 
-/* GSU: around each PLOT that writes to the tile at `tile`. */
-void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile);
-void S9xFxHiresPlotAfter (uint32_t y, const uint8_t *tile);
+/* GSU: a PLOT that writes to the tile at `tile`, of 4 bits or of 8, there and
+ * in the finer one, and does to the registers what it does to them. */
+void S9xFxHiresPlot4 (uint32_t x, uint32_t y, uint8_t *tile);
+void S9xFxHiresPlot8 (uint32_t x, uint32_t y, uint8_t *tile);
 /* Before an SBK, before an STB (R3) and before an STW (R11). */
 void S9xFxHiresMark (void);
 void S9xFxHiresSide (void);

@@ -24,8 +24,8 @@ struct STimings	Timings;
 struct SRegisters	Registers;
 int	S9xFxHiresOn, S9xFxHiresMarks;
 
-void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile) { }
-void S9xFxHiresPlotAfter (uint32_t y, const uint8_t *tile) { }
+void S9xFxHiresPlot4 (uint32_t x, uint32_t y, uint8_t *tile) { }
+void S9xFxHiresPlot8 (uint32_t x, uint32_t y, uint8_t *tile) { }
 void S9xFxHiresMark (void) { }
 void S9xFxHiresSide (void) { }
 void S9xFxHiresCorner (void) { }
