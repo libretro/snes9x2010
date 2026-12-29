@@ -7002,9 +7002,21 @@ uint8_t	S9xMode7Stale[64];
 static uint8_t Mode7TileMap[M7_PLANE];
 static uint8_t Mode7Gfx[M7_PLANE];
 
+/* Tiles of the map as they are next to each other, for lines that are turned: a
+ * window of 512 by 512 that goes round in both directions, with one more pixel to
+ * the right and below.  Mode7PatchTile has which tile of the map is in each place,
+ * plus 1.  A row is a bit longer than that so that rows do not compete for the
+ * same few lines of the cache. */
+#define M7_PATCH	512
+#define M7_PATCH_ROW	(M7_PATCH + 64)
+
+static uint64_t	Mode7Patch[(M7_PATCH + 1) * M7_PATCH_ROW / 8];
+static uint16_t	Mode7PatchTile[(M7_PATCH / 8) * (M7_PATCH / 8)];
+
 void S9xMode7DeinterleaveVRAM (void)
 {
 	uint32_t	block, i;
+	int	changed = FALSE;
 
 	for (block = 0; block < M7_PLANE / M7_BLOCK; block++)
 	{
@@ -7015,6 +7027,7 @@ void S9xMode7DeinterleaveVRAM (void)
 		if (!S9xMode7Stale[block])
 			continue;
 		S9xMode7Stale[block] = FALSE;
+		changed = TRUE;
 		i = 0;
 #if defined(TILE_HAVE_SSE2)
 		for (; i < M7_BLOCK; i += 16)
@@ -7041,6 +7054,8 @@ void S9xMode7DeinterleaveVRAM (void)
 			gfx[i] = v[i * 2 + 1];
 		}
 	}
+	if (changed)
+		memset(Mode7PatchTile, 0, sizeof(Mode7PatchTile));
 }
 /* The per-pixel gathers below read these planes directly.  Index
  * derivation (byte-for-byte identical to the original VRAM reads):
@@ -7374,13 +7389,14 @@ enum
 };
 
 /* The four pixels around each place, for blending: those of the upper row in top
- * and of the lower one in bot, two for each, and how far it is into them. */
+ * and of the lower one in bot, two for each with the left one first in memory, and
+ * how far it is into them. */
 struct tile_mode7_corners
 {
-	uint8_t	top[2 * M7_LINE];
-	uint8_t	bot[2 * M7_LINE];
-	uint8_t	xf[M7_LINE];
-	uint8_t	yf[M7_LINE];
+	uint16_t	top[M7_LINE];
+	uint16_t	bot[M7_LINE];
+	uint8_t	xf[M7_LINE + 16];
+	uint8_t	yf[M7_LINE + 16];
 };
 
 typedef void (*tile_mode7_draw_fn) (const uint8_t *, uint32_t, uint32_t, uint32_t, unsigned);
@@ -7421,6 +7437,24 @@ static void tile_mode7_fetch (uint8_t *pix, uint32_t n, int32_t a, int32_t c, in
 	}
 }
 
+/* Two pixels as they are next to each other in memory */
+static INLINE uint16_t tile_mode7_pair (const uint8_t *p)
+{
+	uint16_t	v;
+
+	memcpy(&v, p, 2);
+	return v;
+}
+
+static INLINE uint16_t tile_mode7_pair_of (uint8_t left, uint8_t right)
+{
+#ifdef MSB_FIRST
+	return (uint16_t) ((left << 8) | right);
+#else
+	return (uint16_t) (left | (right << 8));
+#endif
+}
+
 /* The same with the pixels to the right and below. */
 static void tile_mode7_fetch4 (struct tile_mode7_corners *q, uint32_t at, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
 {
@@ -7431,17 +7465,10 @@ static void tile_mode7_fetch4 (struct tile_mode7_corners *q, uint32_t at, uint32
 		const uint32_t	in = ((y & 7) << 3) | (x & 7);
 		const uint8_t	*gfx = &Mode7Gfx[((uint32_t) map[x >> 3] << 6) | in];
 
-		q->xf[at] = (uint8_t) a;
-		q->yf[at] = (uint8_t) c;
 		if ((x & 7) != 7 && (y & 7) != 7)
 		{
-			/* read first, so that they are moved as pairs */
-			const uint8_t	tl = gfx[0], tr = gfx[1], bl = gfx[8], br = gfx[9];
-
-			q->top[2 * at]     = tl;
-			q->top[2 * at + 1] = tr;
-			q->bot[2 * at]     = bl;
-			q->bot[2 * at + 1] = br;
+			q->top[at] = tile_mode7_pair(gfx);
+			q->bot[at] = tile_mode7_pair(gfx + 8);
 		}
 		else
 		{
@@ -7450,19 +7477,155 @@ static void tile_mode7_fetch4 (struct tile_mode7_corners *q, uint32_t at, uint32
 			const uint8_t	*map1 = &Mode7TileMap[(y1 & ~7u) << 4];
 			const uint32_t	in1 = (y1 & 7) << 3;
 
-			q->top[2 * at]     = *gfx;
-			q->top[2 * at + 1] = Mode7Gfx[((uint32_t) map[x1 >> 3] << 6) | ((y & 7) << 3) | (x1 & 7)];
-			q->bot[2 * at]     = Mode7Gfx[((uint32_t) map1[x >> 3] << 6) | in1 | (x & 7)];
-			q->bot[2 * at + 1] = Mode7Gfx[((uint32_t) map1[x1 >> 3] << 6) | in1 | (x1 & 7)];
+			q->top[at] = tile_mode7_pair_of(*gfx, Mode7Gfx[((uint32_t) map[x1 >> 3] << 6) | ((y & 7) << 3) | (x1 & 7)]);
+			q->bot[at] = tile_mode7_pair_of(Mode7Gfx[((uint32_t) map1[x >> 3] << 6) | in1 | (x & 7)],
+				Mode7Gfx[((uint32_t) map1[x1 >> 3] << 6) | in1 | (x1 & 7)]);
 		}
+	}
+}
+
+/* The eight pixels of a tile in a row, the first one first in memory */
+static INLINE uint64_t tile_mode7_eight (const uint8_t *p)
+{
+	uint64_t	v;
+
+	memcpy(&v, p, 8);
+	return v;
+}
+
+/* A line that is not turned stays between the same two rows of the map.  The part of
+ * them that it passes is laid out first, from the tile of the pixel lo to that of
+ * the pixel hi. */
+struct tile_mode7_rows
+{
+	uint64_t	top[128 + 1];
+	uint64_t	bot[128 + 1];
+};
+
+static void tile_mode7_lay_out (struct tile_mode7_rows *r, int32_t lo, int32_t hi, int32_t c)
+{
+	const uint32_t	c1 = (uint32_t) c + 256;
+	const uint8_t	*map  = &Mode7TileMap[((uint32_t) c >> 4) & 0x3f80], *gfx  = &Mode7Gfx[((uint32_t) c >> 5) & 0x38];
+	const uint8_t	*map1 = &Mode7TileMap[(c1 >> 4) & 0x3f80], *gfx1 = &Mode7Gfx[(c1 >> 5) & 0x38];
+	int32_t	t = lo >> 3;
+	const int32_t	last = ((hi >> 3) - t > 127) ? t + 127 : hi >> 3;
+
+	for (; t <= last; t++)
+	{
+		const uint32_t	at = (uint32_t) t & 127;
+
+		r->top[at] = tile_mode7_eight(gfx  + ((uint32_t) map[at]  << 6));
+		r->bot[at] = tile_mode7_eight(gfx1 + ((uint32_t) map1[at] << 6));
+	}
+	/* it goes round */
+	r->top[128] = r->top[0];
+	r->bot[128] = r->bot[0];
+}
+
+static void tile_mode7_fetch4_flat (struct tile_mode7_corners *q, const struct tile_mode7_rows *r, uint32_t at, uint32_t n, int32_t a, int32_t da, uint32_t by)
+{
+	const uint8_t	*top = (const uint8_t *) r->top, *bot = (const uint8_t *) r->bot;
+
+	for (; n; n--, at += by, a += da)
+	{
+		const uint32_t	x = (a >> 8) & 0x3ff;
+
+		q->top[at] = tile_mode7_pair(top + x);
+		q->bot[at] = tile_mode7_pair(bot + x);
+	}
+}
+
+/* Has the tiles in the patch that n pixels of a line pass, with the pixels next to
+ * those.  0 if the line is too long for it. */
+static int tile_mode7_patch (int32_t n, int32_t a, int32_t c, int32_t da, int32_t dc)
+{
+	const int32_t	wa = (da < 0) ? -da : da, wc = (dc < 0) ? -dc : dc;
+	/* so many pixels are not further apart than a tile */
+	const int32_t	step = 2048 / (((wa > wc) ? wa : wc) + 1) + 1;
+	int32_t	i;
+
+	if (n * wa > ((M7_PATCH - 32) << 8) || n * wc > ((M7_PATCH - 32) << 8))
+		return 0;
+	for (i = 0; i < n; i += step)
+	{
+		const int32_t	e  = (i + step < n) ? i + step : n;
+		const int32_t	a0 = a + i * da, a1 = a + e * da, c0 = c + i * dc, c1 = c + e * dc;
+		const int32_t	left = ((a0 < a1) ? a0 : a1) >> 11, right  = (((a0 < a1) ? a1 : a0) + 256) >> 11;
+		const int32_t	up   = ((c0 < c1) ? c0 : c1) >> 11, bottom = (((c0 < c1) ? c1 : c0) + 256) >> 11;
+		int32_t	tx, ty;
+		uint32_t	k;
+
+		for (ty = up; ty <= bottom; ty++)
+			for (tx = left; tx <= right; tx++)
+			{
+				const uint32_t	cell = ((ty & 127) << 7) | (tx & 127);
+				const uint32_t	px   = tx & (M7_PATCH / 8 - 1), py = ty & (M7_PATCH / 8 - 1);
+				uint16_t	*has  = &Mode7PatchTile[py * (M7_PATCH / 8) + px];
+				const uint8_t	*gfx;
+				uint64_t	*to;
+
+				if (*has == cell + 1)
+					continue;
+				*has = (uint16_t) (cell + 1);
+				gfx  = &Mode7Gfx[(uint32_t) Mode7TileMap[cell] << 6];
+				to   = &Mode7Patch[py * M7_PATCH_ROW + px];
+				for (k = 0; k < 8; k++)
+					to[k * (M7_PATCH_ROW / 8)] = tile_mode7_eight(gfx + k * 8);
+				/* the first column and row are the last ones too */
+				if (!px)
+					for (k = 0; k < 8; k++)
+						to[k * (M7_PATCH_ROW / 8) + M7_PATCH / 8] = to[k * (M7_PATCH_ROW / 8)];
+				if (!py)
+				{
+					to[M7_PATCH * (M7_PATCH_ROW / 8)] = to[0];
+					if (!px)
+						to[M7_PATCH * (M7_PATCH_ROW / 8) + M7_PATCH / 8] = to[0];
+				}
+			}
+	}
+	return 1;
+}
+
+static void tile_mode7_fetch4_patch (struct tile_mode7_corners *q, uint32_t at, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
+{
+	for (; n; n--, at += by, a += da, c += dc)
+	{
+		const uint8_t	*p = (const uint8_t *) Mode7Patch + (((c >> 8) & (M7_PATCH - 1)) * M7_PATCH_ROW + ((a >> 8) & (M7_PATCH - 1)));
+
+		q->top[at] = tile_mode7_pair(p);
+		q->bot[at] = tile_mode7_pair(p + M7_PATCH_ROW);
+	}
+}
+
+/* How far into a pixel the places of a line are, from from up to to.  a is that of
+ * the first, by of them are one of the screen, and da is from there to the next. */
+static void tile_mode7_parts (uint8_t *part, uint32_t from, uint32_t to, int32_t a, int32_t da, int32_t by)
+{
+	const uint8_t	step = (uint8_t) (16 / by * da);
+	uint32_t	x;
+	int32_t	i, s;
+
+	part += from;
+	to   -= from;
+	for (i = 0; i < 16; i += by)
+		for (s = 0; s < by; s++)
+			part[i + s] = (uint8_t) (a + i / by * da + s * (da / by));
+	for (x = 16; x < to; x += 16)
+	{
+#if defined(TILE_HAVE_SSE2)
+		_mm_storeu_si128((__m128i *) (part + x), _mm_add_epi8(_mm_loadu_si128((const __m128i *) (part + x - 16)), _mm_set1_epi8((char) step)));
+#elif defined(TILE_HAVE_NEON)
+		vst1q_u8(part + x, vaddq_u8(vld1q_u8(part + x - 16), vdupq_n_u8(step)));
+#else
+		for (i = 0; i < 16; i++)
+			part[x + i] = (uint8_t) (part[x + i - 16] + step);
+#endif
 	}
 }
 
 static INLINE void tile_mode7_clear (struct tile_mode7_corners *q, uint32_t at)
 {
-	q->top[2 * at] = q->top[2 * at + 1] = 0;
-	q->bot[2 * at] = q->bot[2 * at + 1] = 0;
-	q->xf[at]      = q->yf[at] = 0;
+	q->top[at] = q->bot[at] = 0;
 }
 
 /* Of the pixels from *from up to *to, leaves those where a place that begins at
@@ -7513,12 +7676,8 @@ static void tile_mode7_fill4 (struct tile_mode7_corners *q, uint32_t at, int32_t
 		const uint32_t	x = (a >> 8) & 7, y = (c >> 5) & 0x38;
 		const uint32_t	x1 = (x + 1) & 7, y1 = (y + 8) & 0x38;
 
-		q->xf[at]          = (uint8_t) a;
-		q->yf[at]          = (uint8_t) c;
-		q->top[2 * at]     = Mode7Gfx[y | x];
-		q->top[2 * at + 1] = Mode7Gfx[y | x1];
-		q->bot[2 * at]     = Mode7Gfx[y1 | x];
-		q->bot[2 * at + 1] = Mode7Gfx[y1 | x1];
+		q->top[at] = tile_mode7_pair_of(Mode7Gfx[y | x], Mode7Gfx[y | x1]);
+		q->bot[at] = tile_mode7_pair_of(Mode7Gfx[y1 | x], Mode7Gfx[y1 | x1]);
 	}
 }
 
@@ -7640,9 +7799,9 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 
 	for (x = Left & ~7u; x < Right; x += 8)
 	{
-		const __m128i	raw = _mm_loadu_si128((const __m128i *) &q->top[2 * x]);
+		const __m128i	raw = _mm_loadu_si128((const __m128i *) &q->top[x]);
 		const __m128i	t   = _mm_and_si128(raw, kmask);
-		const __m128i	b   = _mm_and_si128(_mm_loadu_si128((const __m128i *) &q->bot[2 * x]), kmask);
+		const __m128i	b   = _mm_and_si128(_mm_loadu_si128((const __m128i *) &q->bot[x]), kmask);
 		const __m128i	tl  = _mm_and_si128(t, klow), tr = _mm_srli_epi16(t, 8);
 		/* a depth of 3 or 7, and 8 more by the top bit of the pixel */
 		__m128i	d = _mm_add_epi16(kz, _mm_srli_epi16(_mm_and_si128(raw, kprio), 4));
@@ -7740,8 +7899,8 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 
 	for (x = Left & ~7u; x < Right; x += 8)
 	{
-		const uint8x8x2_t	t = vld2_u8(&q->top[2 * x]);
-		const uint8x8x2_t	b = vld2_u8(&q->bot[2 * x]);
+		const uint8x8x2_t	t = vld2_u8((const uint8_t *) &q->top[x]);
+		const uint8x8x2_t	b = vld2_u8((const uint8_t *) &q->bot[x]);
 		const uint8x8_t	tl = vand_u8(t.val[0], kmask), tr = vand_u8(t.val[1], kmask);
 		const uint8x8_t	bl = vand_u8(b.val[0], kmask), br = vand_u8(b.val[1], kmask);
 		const uint8x8_t	level = vceq_u8(tl, tr);
@@ -7831,8 +7990,9 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 #else
 	for (x = Left; x < Right; x++)
 	{
-		const uint8_t	p0 = q->top[2 * x] & mask, p1 = q->top[2 * x + 1] & mask;
-		const uint8_t	p2 = q->bot[2 * x] & mask, p3 = q->bot[2 * x + 1] & mask;
+		const uint8_t	*top = (const uint8_t *) &q->top[x], *bot = (const uint8_t *) &q->bot[x];
+		const uint8_t	p0 = top[0] & mask, p1 = top[1] & mask;
+		const uint8_t	p2 = bot[0] & mask, p3 = bot[1] & mask;
 
 		int	some;
 
@@ -7849,7 +8009,7 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 		else
 			some = m7hr_blend_stable_cold(p0, p1, p2, p3, q->xf[x], &col[x]);
 		if (some)
-			dep[x] = (uint8_t) (z + ((bg2 && (q->top[2 * x] & 0x80)) ? 8 : 0));
+			dep[x] = (uint8_t) (z + ((bg2 && (top[0] & 0x80)) ? 8 : 0));
 	}
 #endif
 }
@@ -8119,15 +8279,26 @@ static S9X_NOINLINE_HOT void tile_mode7_blended (uint32_t Left, uint32_t Right, 
 	const int how, tile_mode7_colours_fn colours)
 {
 	struct tile_mode7_corners	q;
+	struct tile_mode7_rows	rows;
 	uint16_t	col[M7_LINE];
 	uint8_t	dep[M7_LINE];
 	const int32_t	by = how & 7;
 	int32_t	first[4], end[4], from = 0, to = (int32_t) (Right - Left), s, i;
 	uint32_t	x, x1, x8;
+	int	patch = 0;
 
 	tile_mode7_range(first, end, &from, &to, a, c, da, dc, by);
 	if (from >= to)
 		return;
+	if (!dc)
+	{
+		/* of all the places, and a pixel more on the right */
+		const int32_t	one = a + from * da, other = a + to * da;
+
+		tile_mode7_lay_out(&rows, ((one < other) ? one : other) >> 8, (((one < other) ? other : one) >> 8) + 1, c);
+	}
+	else
+		patch = tile_mode7_patch(to - from, a + from * da, c + from * dc, da, dc);
 	for (s = 0; s < by; s++)
 	{
 		const int32_t	as = a + s * (da / by), cs = c + s * (dc / by);
@@ -8145,7 +8316,12 @@ static S9X_NOINLINE_HOT void tile_mode7_blended (uint32_t Left, uint32_t Right, 
 			for (i = end[s]; i < to; i++)
 				tile_mode7_clear(&q, at + i * by);
 		}
-		tile_mode7_fetch4(&q, at + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, cs + first[s] * dc, da, dc, by);
+		if (!dc)
+			tile_mode7_fetch4_flat(&q, &rows, at + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, da, by);
+		else if (patch)
+			tile_mode7_fetch4_patch(&q, at + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, cs + first[s] * dc, da, dc, by);
+		else
+			tile_mode7_fetch4(&q, at + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, cs + first[s] * dc, da, dc, by);
 	}
 	x  = (Left + from) * by;
 	x1 = (Left + to) * by;
@@ -8154,6 +8330,12 @@ static S9X_NOINLINE_HOT void tile_mode7_blended (uint32_t Left, uint32_t Right, 
 		tile_mode7_clear(&q, x8);
 	for (x8 = x1; x8 & 7; x8++)
 		tile_mode7_clear(&q, x8);
+	/* these go on in the same way over all of it */
+	x8 = x & ~7u;
+	i  = (int32_t) (x8 / by) - (int32_t) Left;
+	tile_mode7_parts(q.xf, x8, x1, a + i * da, da, by);
+	if (Settings.Mode7HiresBilinear == 2)
+		tile_mode7_parts(q.yf, x8, x1, c + i * dc, dc, by);
 	tile_mode7_blend(&q, col, dep, x, x1, D, how & M7_BG2, Settings.Mode7HiresBilinear == 2);
 	colours(col, dep, x, x1, Offset);
 }
