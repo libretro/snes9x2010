@@ -52,6 +52,19 @@ static uint32_t digest (uint32_t h, const void *data, size_t n)
 	return h;
 }
 
+/* Low byte first, whatever the host has. */
+static uint32_t digest_sound (uint32_t h, const short *out, int count)
+{
+	for (; count > 0; count--, out++)
+	{
+		uint8_t b [2];
+		b [0] = (uint8_t) *out;
+		b [1] = (uint8_t) (*out >> 8);
+		h     = digest( h, b, 2 );
+	}
+	return h;
+}
+
 static void poke (int addr, int data)
 {
 	m.smp_regs [0] [R_DSPADDR] = (uint8_t) addr;
@@ -129,7 +142,7 @@ static uint32_t run (int mode)
 				{
 					int count;
 					const short *out = S9xDrainAudio( &count );
-					h = digest( h, out, count * sizeof (short) );
+					h = digest_sound( h, out, count );
 					S9xAPULoadState( state [0] );
 					S9xAPUSaveState( state [1] );
 					if (memcmp( state [0], state [1], sizeof state [0] ))
@@ -143,7 +156,7 @@ static uint32_t run (int mode)
 			{
 				int count;
 				const short *out = S9xDrainAudio( &count );
-				h = digest( h, out, count * sizeof (short) );
+				h = digest_sound( h, out, count );
 			}
 		}
 	}

@@ -288,8 +288,13 @@ S9X_ACCESS_INLINE void s9x_write_3word (void *s, uint32_t d)
 #define READ_WORD(s)		(__loadshortbytereverse(0, s))
 #define WRITE_WORD(s, d)	(__storeshortbytereverse(d, 0, s))
 #elif defined(GEKKO) || defined(__PPC__) || defined(__powerpc__)
-#define READ_WORD(addr)		({unsigned ppc_lhbrx_; asm( "lhbrx %0,0,%1" : "=r" (ppc_lhbrx_) : "r" (addr), "0" (ppc_lhbrx_) ); ppc_lhbrx_;})
-#define WRITE_WORD(addr, in)	({asm( "sthbrx %0,0,%1" : : "r" (in), "r" (addr) );})
+/* The memory is an operand too, or the compiler does not know it is used. */
+#define READ_WORD(addr) \
+	({ const uint8_t *ppc_at_ = (const uint8_t *) (addr); unsigned ppc_in_; \
+	__asm__( "lhbrx %0,0,%1" : "=r" (ppc_in_) : "r" (ppc_at_), "m" (*(const uint8_t (*) [2]) ppc_at_) ); ppc_in_; })
+#define WRITE_WORD(addr, in) \
+	({ uint8_t *ppc_at_ = (uint8_t *) (addr); \
+	__asm__( "sthbrx %1,0,%2" : "=m" (*(uint8_t (*) [2]) ppc_at_) : "r" (in), "r" (ppc_at_) ); })
 #else
 #define READ_WORD(s)		(*(uint8_t *) (s) | (*((uint8_t *) (s) + 1) << 8))
 #define WRITE_WORD(s, d)	(*(uint8_t *) (s) = (uint8_t) (d), \

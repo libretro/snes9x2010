@@ -264,10 +264,19 @@ typedef uint16_t spc_u16_t;
 #define SET_LE16(addr, in)	(__sthbrx(in, addr, 0))
 #define SET_LE32(addr, in)	(__stwbrx(in, addr, 0))
 #elif (defined(__GNUC__) || defined(__SNC__)) && (defined(__powerpc__) || defined(__ppc__) || defined(__POWERPC__))
-#define GET_LE16(addr)		({unsigned ppc_lhbrx_; asm( "lhbrx %0,0,%1" : "=r" (ppc_lhbrx_) : "r" (addr), "0" (ppc_lhbrx_) ); ppc_lhbrx_;})
-#define GET_LE32(addr)		({unsigned ppc_lwbrx_; asm( "lwbrx %0,0,%1" : "=r" (ppc_lwbrx_) : "r" (addr), "0" (ppc_lwbrx_) ); ppc_lwbrx_;})
-#define SET_LE16(addr, in)	({asm( "sthbrx %0,0,%1" : : "r" (in), "r" (addr) );})
-#define SET_LE32(addr, in)	({asm( "stwbrx %0,0,%1" : : "r" (in), "r" (addr) );})
+/* The memory is an operand too, or the compiler does not know it is used. */
+#define GET_LE16(addr) \
+	({ const uint8_t *ppc_at_ = (const uint8_t *) (addr); unsigned ppc_in_; \
+	__asm__( "lhbrx %0,0,%1" : "=r" (ppc_in_) : "r" (ppc_at_), "m" (*(const uint8_t (*) [2]) ppc_at_) ); ppc_in_; })
+#define GET_LE32(addr) \
+	({ const uint8_t *ppc_at_ = (const uint8_t *) (addr); unsigned ppc_in_; \
+	__asm__( "lwbrx %0,0,%1" : "=r" (ppc_in_) : "r" (ppc_at_), "m" (*(const uint8_t (*) [4]) ppc_at_) ); ppc_in_; })
+#define SET_LE16(addr, in) \
+	({ uint8_t *ppc_at_ = (uint8_t *) (addr); \
+	__asm__( "sthbrx %1,0,%2" : "=m" (*(uint8_t (*) [2]) ppc_at_) : "r" (in), "r" (ppc_at_) ); })
+#define SET_LE32(addr, in) \
+	({ uint8_t *ppc_at_ = (uint8_t *) (addr); \
+	__asm__( "stwbrx %1,0,%2" : "=m" (*(uint8_t (*) [4]) ppc_at_) : "r" (in), "r" (ppc_at_) ); })
 #else
 /* Generic big-endian fallback: assemble/disassemble byte by byte. */
 #define GET_LE16(addr) \
