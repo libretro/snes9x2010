@@ -488,7 +488,7 @@ struct m7_family
    int by;       /* places in the map for each pixel */
    int bg2;
    int mosaic;
-   int shape;    /* 1 and 2: pixels of the frame for each; 3: hires */
+   int shape;    /* 1, 2 and 4: pixels of the frame for each; 3: hires */
    int blended;
 };
 
@@ -501,6 +501,8 @@ static const struct m7_family m7_families[] =
    M7F(MosaicBG1Normal1x1, 1, 0, 1, 1, 0), M7F(MosaicBG2Normal1x1, 1, 1, 1, 1, 0),
    M7F(MosaicBG1Normal2x1, 1, 0, 1, 2, 0), M7F(MosaicBG2Normal2x1, 1, 1, 1, 2, 0),
    M7F(MosaicBG1Hires, 1, 0, 1, 3, 0),     M7F(MosaicBG2Hires, 1, 1, 1, 3, 0),
+   M7F(BG1Normal4x1, 1, 0, 0, 4, 0),       M7F(BG2Normal4x1, 1, 1, 0, 4, 0),
+   M7F(MosaicBG1Normal4x1, 1, 0, 1, 4, 0), M7F(MosaicBG2Normal4x1, 1, 1, 1, 4, 0),
    M7F(BG1HRNormal1x1, 2, 0, 0, 1, 0),     M7F(BG2HRNormal1x1, 2, 1, 0, 1, 0),
    M7F(BG1HR4XNormal1x1, 4, 0, 0, 1, 0),   M7F(BG2HR4XNormal1x1, 4, 1, 0, 1, 0),
    M7F(BG1BL1XNormal1x1, 1, 0, 0, 1, 1),   M7F(BG2BL1XNormal1x1, 1, 1, 0, 1, 1),
@@ -599,7 +601,22 @@ static void mode7_reference(const struct m7_family *f, uint32_t left, uint32_t r
          const uint32_t cell = Offset + n * (f->shape == 1 ? 1 : 2);
          const uint8_t Pix = raw & mask;
 
-         if ((outside && regs.Mode7Repeat != 3) || z <= GFX.DB[cell])
+         if (outside && regs.Mode7Repeat != 3)
+            continue;
+         if (f->shape == 4)
+         {
+            /* each of the four by what is there */
+            uint32_t i;
+
+            for (i = Offset + n * 4; Pix && i < Offset + n * 4 + 4; i++)
+               if (z > GFX.DB[i])
+               {
+                  mode7_put(i, kind, GFX.ScreenColors[Pix]);
+                  GFX.DB[i] = z;
+               }
+            continue;
+         }
+         if (z <= GFX.DB[cell])
             continue;
          if (f->blended)
          {

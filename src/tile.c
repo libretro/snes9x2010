@@ -13648,7 +13648,8 @@ static int m7hr_blend_stable_cold(uint8_t p_tl, uint8_t p_tr, uint8_t p_bl, uint
 enum
 {
 	M7_X1 = 1, M7_X2 = 2, M7_X4 = 4,	/* how many for a pixel of the screen */
-	M7_BG2 = 8, M7_MOSAIC = 16
+	M7_BG2 = 8, M7_MOSAIC = 16,
+	M7_EACH4 = 32			/* one, that is four of the frame */
 };
 
 /* The four pixels around each place, for blending: those of the upper row in top
@@ -14725,8 +14726,12 @@ static void tile_mode7_run (uint32_t Left, uint32_t Right, int D, const int how,
 		}
 		if (from < to)
 		{
-			const uint32_t	x0 = (Left + from) * by, x1 = (Left + to) * by;
+			const int	each = (how & M7_EACH4) ? 4 : by;
+			const uint32_t	x0 = (Left + from) * each, x1 = (Left + to) * each;
 
+			if (how & M7_EACH4)
+				for (x = Left + to; x-- > Left + from; )
+					memset(pix + 4 * x, pix[x], 4);
 			/* transparent, up to where the drawing begins and ends */
 			for (x = x0 & ~7u; x < x0; x++)
 				pix[x] = 0;
@@ -14785,6 +14790,13 @@ M7_ALL(DrawMode7MosaicBG1Hires,     M7_X1 | M7_MOSAIC,          M7_BYHR, M7_NO)
 M7_ALL(DrawMode7MosaicBG2Normal1x1, M7_X1 | M7_MOSAIC | M7_BG2, M7_BY1,  M7_NO)
 M7_ALL(DrawMode7MosaicBG2Normal2x1, M7_X1 | M7_MOSAIC | M7_BG2, M7_BY2,  M7_NO)
 M7_ALL(DrawMode7MosaicBG2Hires,     M7_X1 | M7_MOSAIC | M7_BG2, M7_BYHR, M7_NO)
+
+/* For a frame that is four times as wide: what is not taken finer than a pixel is
+ * four of the same there, mosaic and the subscreen */
+M7_ALL(DrawMode7BG1Normal4x1,       M7_X1 | M7_EACH4,                      M7_BY1, M7_NO)
+M7_ALL(DrawMode7BG2Normal4x1,       M7_X1 | M7_EACH4 | M7_BG2,             M7_BY1, M7_NO)
+M7_ALL(DrawMode7MosaicBG1Normal4x1, M7_X1 | M7_EACH4 | M7_MOSAIC,          M7_BY1, M7_NO)
+M7_ALL(DrawMode7MosaicBG2Normal4x1, M7_X1 | M7_EACH4 | M7_MOSAIC | M7_BG2, M7_BY1, M7_NO)
 
 /* With the hires option: two or four places for each pixel */
 M7_ALL(DrawMode7BG1HRNormal1x1,   M7_X2,          M7_BY1, M7_NO)
@@ -15378,14 +15390,8 @@ void S9xSelectTileRenderers (int BGMode, uint8_t sub, uint8_t obj)
 		DCT    = Renderers_DrawClippedTile16Normal4x1;
 		DMP    = Renderers_DrawMosaicPixel16Normal4x1;
 		DB     = Renderers_DrawBackdrop16Normal4x1;
-		/* M7-mosaic 4x not implemented; mosaic is meaningless under
-		   sub-pixel refinement. Fall through to 2x mosaic, which
-		   replicates each native pixel twice -- the buffer is 4x
-		   wide, so half the columns will be unfilled. Mode 7 mosaic
-		   is rare; this is a graceful-degrade rather than a hard
-		   failure. */
-		DM7BG1 = M7M1 ? Renderers_DrawMode7MosaicBG1Normal2x1 : Renderers_DrawMode7BG1Normal2x1;
-		DM7BG2 = M7M2 ? Renderers_DrawMode7MosaicBG2Normal2x1 : Renderers_DrawMode7BG2Normal2x1;
+		DM7BG1 = M7M1 ? Renderers_DrawMode7MosaicBG1Normal4x1 : Renderers_DrawMode7BG1Normal4x1;
+		DM7BG2 = M7M2 ? Renderers_DrawMode7MosaicBG2Normal4x1 : Renderers_DrawMode7BG2Normal4x1;
 		GFX.LinesPerTile = 8;
 	}
 	else if (!S9xCurRenderRegs->DoubleWidthPixels)	/* normal width */
