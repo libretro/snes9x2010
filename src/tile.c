@@ -1060,6 +1060,9 @@ static uint8_t ConvertTile4h_even (uint8_t *pCache, uint32_t TileAddr, uint32_t 
 
 #define GET_CACHED_TILE() \
 	uint32_t	TileNumber, TileAddr; \
+	FIND_CACHED_TILE()
+
+#define FIND_CACHED_TILE() \
 	TileAddr = BG.TileAddress + ((Tile & 0x3ff) << BG.TileShift); \
 	if (Tile & 0x100) \
 		TileAddr += BG.NameSelect; \
@@ -5952,13 +5955,24 @@ static void (*Renderers_DrawTile16HiresInterlace[9]) (uint32_t, uint32_t, uint32
  *
  * Six NAME2 x 7 math = 42 functions plus 6 dispatch arrays. */
 
+/* A tile that nothing is cut off from is drawn by the renderer for whole ones,
+ * which is the one for this CPU.  Offset-per-tile backgrounds have all of
+ * theirs drawn as if they were cut. */
+#define TILE_WHOLE_1X1(MATH) \
+    if (StartPixel == 0 && Width >= 8) \
+    { \
+        Renderers_DrawTile16Normal1x1[MATH](Tile, Offset, StartLine, LineCount); \
+        return; \
+    }
+
 /* DrawClippedTile16 NAME2 = Normal1x1: 7 math variants. */
 static void DrawClippedTile16_Normal1x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
 {
     uint8_t *pCache, *bp, Pix;
     int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
+    uint32_t endpix, TileNumber, TileAddr;
+    TILE_WHOLE_1X1(0)
+    FIND_CACHED_TILE();
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
@@ -6012,44 +6026,14 @@ static void DrawClippedTile16Add_Normal1x1 (uint32_t Tile, uint32_t Offset, uint
 {
     uint8_t *pCache, *bp, Pix;
     int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
+    uint32_t endpix, TileNumber, TileAddr;
+    TILE_WHOLE_1X1(1)
+    FIND_CACHED_TILE();
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
     endpix = StartPixel + Width;
     if (endpix > 8) endpix = 8;
-
-#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
-    /* Full-row fast path, same shape as the NOMATH clipped renderer:
-     * when the clip degenerates to a complete 8-pixel row with no
-     * H/V flip, delegate to the SIMD row kernel already used by the
-     * corresponding unclipped renderer. Measured on the corpus, the
-     * color-math clipped traffic is dominated by this degenerate
-     * case (99.5% of clipped-Add calls in one heavy title-screen
-     * user, 96.6% of clipped-SubS1_2 in another). Flipped and
-     * genuinely-partial tiles stay on the scalar fallback below. */
-    if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
-    {
-        const unsigned  z1  = GFX.Z1;
-        const unsigned  z2  = GFX.Z2;
-        const uint16_t *pal = GFX.ScreenColors;
-        uint8_t        *db  = GFX.DB;
-        uint16_t       *sc  = GFX.S;
-        const uint32_t  ppl = S9xCurRenderRegs->PPL;
-        bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
-        {
-            tile_draw_row_regmath_add_n1x1(
-                db + Offset, sc + Offset, bp,
-                0, z1, z2, pal,
-                GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
-                GFX.FixedColour, 0x1f);
-        }
-        return;
-    }
-#endif
-
     if (!(Tile & (V_FLIP | H_FLIP)))
     {
         bp = pCache + (StartLine);
@@ -6098,44 +6082,14 @@ static void DrawClippedTile16AddBrightness_Normal1x1 (uint32_t Tile, uint32_t Of
 {
     uint8_t *pCache, *bp, Pix;
     int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
+    uint32_t endpix, TileNumber, TileAddr;
+    TILE_WHOLE_1X1(7)
+    FIND_CACHED_TILE();
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
     endpix = StartPixel + Width;
     if (endpix > 8) endpix = 8;
-
-#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
-    /* Full-row fast path, same shape as the NOMATH clipped renderer:
-     * when the clip degenerates to a complete 8-pixel row with no
-     * H/V flip, delegate to the SIMD row kernel already used by the
-     * corresponding unclipped renderer. Measured on the corpus, the
-     * color-math clipped traffic is dominated by this degenerate
-     * case (99.5% of clipped-Add calls in one heavy title-screen
-     * user, 96.6% of clipped-SubS1_2 in another). Flipped and
-     * genuinely-partial tiles stay on the scalar fallback below. */
-    if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
-    {
-        const unsigned  z1  = GFX.Z1;
-        const unsigned  z2  = GFX.Z2;
-        const uint16_t *pal = GFX.ScreenColors;
-        uint8_t        *db  = GFX.DB;
-        uint16_t       *sc  = GFX.S;
-        const uint32_t  ppl = S9xCurRenderRegs->PPL;
-        bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
-        {
-            tile_draw_row_regmath_add_n1x1(
-                db + Offset, sc + Offset, bp,
-                0, z1, z2, pal,
-                GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
-                GFX.FixedColour, brightness_cap[63]);
-        }
-        return;
-    }
-#endif
-
     if (!(Tile & (V_FLIP | H_FLIP)))
     {
         bp = pCache + (StartLine);
@@ -6184,73 +6138,14 @@ static void DrawClippedTile16AddF1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, 
 {
     uint8_t *pCache, *bp, Pix;
     int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
+    uint32_t endpix, TileNumber, TileAddr;
+    TILE_WHOLE_1X1(2)
+    FIND_CACHED_TILE();
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
     endpix = StartPixel + Width;
     if (endpix > 8) endpix = 8;
-
-#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
-    /* Full-row fast path, same shape as the NOMATH clipped renderer:
-     * when the clip degenerates to a complete 8-pixel row with no
-     * H/V flip, delegate to the SIMD row kernel already used by the
-     * corresponding unclipped renderer. Measured on the corpus, the
-     * color-math clipped traffic is dominated by this degenerate
-     * case (99.5% of clipped-Add calls in one heavy title-screen
-     * user, 96.6% of clipped-SubS1_2 in another). Flipped and
-     * genuinely-partial tiles stay on the scalar fallback below. */
-    if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
-    {
-        const unsigned  z1  = GFX.Z1;
-        const unsigned  z2  = GFX.Z2;
-        const uint16_t *pal = GFX.ScreenColors;
-        uint8_t        *db  = GFX.DB;
-        uint16_t       *sc  = GFX.S;
-        const uint32_t  ppl = S9xCurRenderRegs->PPL;
-        bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
-        {
-            tile_draw_row_mathf12_add_n1x1(
-                db + Offset, sc + Offset, bp,
-                0, z1, z2, pal,
-                GFX.FixedColour, GFX.ClipColors);
-        }
-        return;
-    }
-#endif
-
-
-#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
-    /* Fast path: full-row clipped tile (no actual clipping inside).
-     * SuperFX games (Star Fox) hit this in 96%+ of their clipped-tile
-     * traffic — polygon rasterisers emit per-row 8-pixel runs that
-     * happen to go through the Clipped renderer regardless. Delegates
-     * to the existing Normal1x1 SIMD row kernel. The H/V flip cases
-     * are rare on the Clipped path and remain on the scalar fallback.
-     *
-     * StartPixel must be 0 (no left clip) and endpix == 8 (no right
-     * clip), which together mean the full 8 pixels are written. */
-    if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
-    {
-        const unsigned  z1  = GFX.Z1;
-        const unsigned  z2  = GFX.Z2;
-        const uint16_t *pal = GFX.ScreenColors;
-        uint8_t        *db  = GFX.DB;
-        uint16_t       *sc  = GFX.S;
-        const uint32_t  ppl = S9xCurRenderRegs->PPL;
-        bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
-        {
-            tile_draw_row_nomath_n1x1(
-                db + Offset, sc + Offset, bp,
-                0, z1, z2, pal);
-        }
-        return;
-    }
-#endif
-
     if (!(Tile & (V_FLIP | H_FLIP)))
     {
         bp = pCache + (StartLine);
@@ -6299,44 +6194,14 @@ static void DrawClippedTile16AddS1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, 
 {
     uint8_t *pCache, *bp, Pix;
     int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
+    uint32_t endpix, TileNumber, TileAddr;
+    TILE_WHOLE_1X1(3)
+    FIND_CACHED_TILE();
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
     endpix = StartPixel + Width;
     if (endpix > 8) endpix = 8;
-
-#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
-    /* Full-row fast path, same shape as the NOMATH clipped renderer:
-     * when the clip degenerates to a complete 8-pixel row with no
-     * H/V flip, delegate to the SIMD row kernel already used by the
-     * corresponding unclipped renderer. Measured on the corpus, the
-     * color-math clipped traffic is dominated by this degenerate
-     * case (99.5% of clipped-Add calls in one heavy title-screen
-     * user, 96.6% of clipped-SubS1_2 in another). Flipped and
-     * genuinely-partial tiles stay on the scalar fallback below. */
-    if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
-    {
-        const unsigned  z1  = GFX.Z1;
-        const unsigned  z2  = GFX.Z2;
-        const uint16_t *pal = GFX.ScreenColors;
-        uint8_t        *db  = GFX.DB;
-        uint16_t       *sc  = GFX.S;
-        const uint32_t  ppl = S9xCurRenderRegs->PPL;
-        bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
-        {
-            tile_draw_row_maths12_add_n1x1(
-                db + Offset, sc + Offset, bp,
-                0, z1, z2, pal,
-                GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
-                GFX.FixedColour, GFX.ClipColors, 0x1f);
-        }
-        return;
-    }
-#endif
-
     if (!(Tile & (V_FLIP | H_FLIP)))
     {
         bp = pCache + (StartLine);
@@ -6385,44 +6250,14 @@ static void DrawClippedTile16AddS1_2Brightness_Normal1x1 (uint32_t Tile, uint32_
 {
     uint8_t *pCache, *bp, Pix;
     int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
+    uint32_t endpix, TileNumber, TileAddr;
+    TILE_WHOLE_1X1(8)
+    FIND_CACHED_TILE();
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
     endpix = StartPixel + Width;
     if (endpix > 8) endpix = 8;
-
-#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
-    /* Full-row fast path, same shape as the NOMATH clipped renderer:
-     * when the clip degenerates to a complete 8-pixel row with no
-     * H/V flip, delegate to the SIMD row kernel already used by the
-     * corresponding unclipped renderer. Measured on the corpus, the
-     * color-math clipped traffic is dominated by this degenerate
-     * case (99.5% of clipped-Add calls in one heavy title-screen
-     * user, 96.6% of clipped-SubS1_2 in another). Flipped and
-     * genuinely-partial tiles stay on the scalar fallback below. */
-    if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
-    {
-        const unsigned  z1  = GFX.Z1;
-        const unsigned  z2  = GFX.Z2;
-        const uint16_t *pal = GFX.ScreenColors;
-        uint8_t        *db  = GFX.DB;
-        uint16_t       *sc  = GFX.S;
-        const uint32_t  ppl = S9xCurRenderRegs->PPL;
-        bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
-        {
-            tile_draw_row_maths12_add_n1x1(
-                db + Offset, sc + Offset, bp,
-                0, z1, z2, pal,
-                GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
-                GFX.FixedColour, GFX.ClipColors, brightness_cap[63]);
-        }
-        return;
-    }
-#endif
-
     if (!(Tile & (V_FLIP | H_FLIP)))
     {
         bp = pCache + (StartLine);
@@ -6471,44 +6306,14 @@ static void DrawClippedTile16Sub_Normal1x1 (uint32_t Tile, uint32_t Offset, uint
 {
     uint8_t *pCache, *bp, Pix;
     int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
+    uint32_t endpix, TileNumber, TileAddr;
+    TILE_WHOLE_1X1(4)
+    FIND_CACHED_TILE();
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
     endpix = StartPixel + Width;
     if (endpix > 8) endpix = 8;
-
-#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
-    /* Full-row fast path, same shape as the NOMATH clipped renderer:
-     * when the clip degenerates to a complete 8-pixel row with no
-     * H/V flip, delegate to the SIMD row kernel already used by the
-     * corresponding unclipped renderer. Measured on the corpus, the
-     * color-math clipped traffic is dominated by this degenerate
-     * case (99.5% of clipped-Add calls in one heavy title-screen
-     * user, 96.6% of clipped-SubS1_2 in another). Flipped and
-     * genuinely-partial tiles stay on the scalar fallback below. */
-    if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
-    {
-        const unsigned  z1  = GFX.Z1;
-        const unsigned  z2  = GFX.Z2;
-        const uint16_t *pal = GFX.ScreenColors;
-        uint8_t        *db  = GFX.DB;
-        uint16_t       *sc  = GFX.S;
-        const uint32_t  ppl = S9xCurRenderRegs->PPL;
-        bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
-        {
-            tile_draw_row_regmath_sub_n1x1(
-                db + Offset, sc + Offset, bp,
-                0, z1, z2, pal,
-                GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
-                GFX.FixedColour);
-        }
-        return;
-    }
-#endif
-
     if (!(Tile & (V_FLIP | H_FLIP)))
     {
         bp = pCache + (StartLine);
@@ -6557,43 +6362,14 @@ static void DrawClippedTile16SubF1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, 
 {
     uint8_t *pCache, *bp, Pix;
     int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
+    uint32_t endpix, TileNumber, TileAddr;
+    TILE_WHOLE_1X1(5)
+    FIND_CACHED_TILE();
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
     endpix = StartPixel + Width;
     if (endpix > 8) endpix = 8;
-
-#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
-    /* Full-row fast path, same shape as the NOMATH clipped renderer:
-     * when the clip degenerates to a complete 8-pixel row with no
-     * H/V flip, delegate to the SIMD row kernel already used by the
-     * corresponding unclipped renderer. Measured on the corpus, the
-     * color-math clipped traffic is dominated by this degenerate
-     * case (99.5% of clipped-Add calls in one heavy title-screen
-     * user, 96.6% of clipped-SubS1_2 in another). Flipped and
-     * genuinely-partial tiles stay on the scalar fallback below. */
-    if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
-    {
-        const unsigned  z1  = GFX.Z1;
-        const unsigned  z2  = GFX.Z2;
-        const uint16_t *pal = GFX.ScreenColors;
-        uint8_t        *db  = GFX.DB;
-        uint16_t       *sc  = GFX.S;
-        const uint32_t  ppl = S9xCurRenderRegs->PPL;
-        bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
-        {
-            tile_draw_row_mathf12_sub_n1x1(
-                db + Offset, sc + Offset, bp,
-                0, z1, z2, pal,
-                GFX.FixedColour, GFX.ClipColors);
-        }
-        return;
-    }
-#endif
-
     if (!(Tile & (V_FLIP | H_FLIP)))
     {
         bp = pCache + (StartLine);
@@ -6642,44 +6418,14 @@ static void DrawClippedTile16SubS1_2_Normal1x1 (uint32_t Tile, uint32_t Offset, 
 {
     uint8_t *pCache, *bp, Pix;
     int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
+    uint32_t endpix, TileNumber, TileAddr;
+    TILE_WHOLE_1X1(6)
+    FIND_CACHED_TILE();
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
     endpix = StartPixel + Width;
     if (endpix > 8) endpix = 8;
-
-#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
-    /* Full-row fast path, same shape as the NOMATH clipped renderer:
-     * when the clip degenerates to a complete 8-pixel row with no
-     * H/V flip, delegate to the SIMD row kernel already used by the
-     * corresponding unclipped renderer. Measured on the corpus, the
-     * color-math clipped traffic is dominated by this degenerate
-     * case (99.5% of clipped-Add calls in one heavy title-screen
-     * user, 96.6% of clipped-SubS1_2 in another). Flipped and
-     * genuinely-partial tiles stay on the scalar fallback below. */
-    if (StartPixel == 0 && endpix == 8 && !(Tile & (V_FLIP | H_FLIP)))
-    {
-        const unsigned  z1  = GFX.Z1;
-        const unsigned  z2  = GFX.Z2;
-        const uint16_t *pal = GFX.ScreenColors;
-        uint8_t        *db  = GFX.DB;
-        uint16_t       *sc  = GFX.S;
-        const uint32_t  ppl = S9xCurRenderRegs->PPL;
-        bp = pCache + StartLine;
-        for (l = LineCount; l > 0; l--, bp += 8, Offset += ppl)
-        {
-            tile_draw_row_maths12_sub_n1x1(
-                db + Offset, sc + Offset, bp,
-                0, z1, z2, pal,
-                GFX.SubZBuffer + Offset, GFX.SubScreen + Offset,
-                GFX.FixedColour, GFX.ClipColors);
-        }
-        return;
-    }
-#endif
-
     if (!(Tile & (V_FLIP | H_FLIP)))
     {
         bp = pCache + (StartLine);
@@ -37338,8 +37084,9 @@ static void (*Renderers_DrawMode7BG2BL1XNormal1x1[9]) (uint32_t, uint32_t, int) 
  * What the newer sets bring is the palette.  A 2bpp or 4bpp pixel picks
  * one of at most 16 colours, which is a table a register holds: PSHUFB
  * or VPERMW look up the whole row where SSE2 extracts eight indexes and
- * inserts eight loads.  An 8bpp tile has 256 colours and goes to the
- * SSE2 function.
+ * inserts eight loads.  An 8bpp tile has 256 colours, which are loaded
+ * one by one, in a renderer of its own; double width goes to the SSE2
+ * function for those.
  *
  * TILE_SIMD_MAX caps the tier a build may pick, 0 to 4, to run one tier
  * on a CPU that has better. */
@@ -37394,27 +37141,17 @@ static const uint8_t tile_order_even[16] =
 /* Everything a renderer reads once per tile.  A 2bpp palette can start
  * in the last four entries of ScreenColors, so only what the depth can
  * index is loaded. */
-#define TILE_X86_BEGIN(BASE) \
+#define TILE_X86_VARS \
 	uint8_t         *pCache, *bp, *db; \
 	uint16_t        *sc; \
 	const uint16_t  *pal; \
 	uint32_t         ppl; \
 	int32_t          l; \
-	int              step, flip; \
-	unsigned         z1, z2; \
-	__m128i          pal0, pal1; \
-	GET_CACHED_TILE(); \
-	if (IS_BLANK_TILE()) \
-		return; \
-	if (BG.TileShift > 5) \
-	{ \
-		BASE(Tile, Offset, StartLine, LineCount); \
-		return; \
-	} \
+	int              step, flip
+
+#define TILE_X86_ROWS \
 	SELECT_PALETTE(); \
 	flip = (Tile & H_FLIP) != 0; \
-	z1   = GFX.Z1; \
-	z2   = GFX.Z2; \
 	pal  = GFX.ScreenColors; \
 	db   = GFX.DB; \
 	sc   = GFX.S; \
@@ -37428,7 +37165,23 @@ static const uint8_t tile_order_even[16] =
 	{ \
 		bp   = pCache + 56 - StartLine; \
 		step = -8; \
+	}
+
+#define TILE_X86_BEGIN(BASE) \
+	TILE_X86_VARS; \
+	unsigned         z1, z2; \
+	__m128i          pal0, pal1; \
+	GET_CACHED_TILE(); \
+	if (IS_BLANK_TILE()) \
+		return; \
+	if (BG.TileShift > 5) \
+	{ \
+		BASE(Tile, Offset, StartLine, LineCount); \
+		return; \
 	} \
+	TILE_X86_ROWS \
+	z1   = GFX.Z1; \
+	z2   = GFX.Z2; \
 	if (BG.TileShift == 4) \
 	{ \
 		pal0 = _mm_loadl_epi64((const __m128i *) pal); \
@@ -37464,12 +37217,17 @@ static const uint8_t tile_order_even[16] =
 #define TILE_M_ADDF12(C)   (GFX.ClipColors ? tile_color_add_sse2(C, TILE_FIX) : tile_color_add_half_sse2(C, TILE_FIX))
 #define TILE_M_SUB(C)      tile_color_sub_sse2(C, TILE_REGOP)
 #define TILE_M_SUBF12(C)   (GFX.ClipColors ? tile_color_sub_sse2(C, TILE_FIX) : tile_color_sub_half_sse2(C, TILE_FIX))
+/* Where the subscreen drew, a bit for each pixel.  It is all of a row or
+ * nothing more often than not, and then one of the two will do. */
+#define TILE_IN_SUB        (_mm_movemask_epi8(_mm_slli_epi16(TILE_SD, 2)) & 0xff)
+#define TILE_M_HALF(HALF, FULL) \
+	((in_sub = TILE_IN_SUB) == 0 ? (FULL) : in_sub == 0xff ? (HALF) : tile_x86_pick_sse2(TILE_SD, HALF, FULL))
 #define TILE_M_ADDS12(C)   (GFX.ClipColors ? TILE_M_ADD(C) : \
-	tile_x86_pick_sse2(TILE_SD, tile_color_add_half_sse2(C, TILE_SUBS), tile_color_add_sse2(C, TILE_FIX)))
+	TILE_M_HALF(tile_color_add_half_sse2(C, TILE_SUBS), tile_color_add_sse2(C, TILE_FIX)))
 #define TILE_M_ADDS12B(C)  (GFX.ClipColors ? TILE_M_ADDB(C) : \
-	tile_x86_pick_sse2(TILE_SD, tile_color_add_half_sse2(C, TILE_SUBS), tile_color_add_cap_sse2(C, TILE_FIX, TILE_BRT)))
+	TILE_M_HALF(tile_color_add_half_sse2(C, TILE_SUBS), tile_color_add_cap_sse2(C, TILE_FIX, TILE_BRT)))
 #define TILE_M_SUBS12(C)   (GFX.ClipColors ? TILE_M_SUB(C) : \
-	tile_x86_pick_sse2(TILE_SD, tile_color_sub_half_sse2(C, TILE_SUBS), tile_color_sub_sse2(C, TILE_FIX)))
+	TILE_M_HALF(tile_color_sub_half_sse2(C, TILE_SUBS), tile_color_sub_sse2(C, TILE_FIX)))
 
 /* Per pixel: A where the subscreen drew, B where the fixed colour shows. */
 static INLINE __m128i tile_x86_pick_sse2(__m128i sd, __m128i a, __m128i b)
@@ -37477,15 +37235,63 @@ static INLINE __m128i tile_x86_pick_sse2(__m128i sd, __m128i a, __m128i b)
 	return tile_select_sub_or_fixed_sse2(sd, a, b);
 }
 
+/* Eight colours of 256. */
+#define TILE_GATHER(N0, N1, N2, N3, N4, N5, N6, N7) \
+	col = _mm_cvtsi32_si128(pal[bp[N0]]); \
+	col = _mm_insert_epi16(col, pal[bp[N1]], 1); \
+	col = _mm_insert_epi16(col, pal[bp[N2]], 2); \
+	col = _mm_insert_epi16(col, pal[bp[N3]], 3); \
+	col = _mm_insert_epi16(col, pal[bp[N4]], 4); \
+	col = _mm_insert_epi16(col, pal[bp[N5]], 5); \
+	col = _mm_insert_epi16(col, pal[bp[N6]], 6); \
+	col = _mm_insert_epi16(col, pal[bp[N7]], 7)
+
 /* --- SSSE3 and SSE4.1 ------------------------------------------------ */
 
 /* A pixel is drawn when it is not transparent and z1 is above the depth
  * there: MIN(pix, z1 -sat- db) is zero exactly where it is not. */
-#define TILE_N1X1_XMM(NAME, BASE, TARGET, MATH, BLEND) \
+#define TILE_N1X1_XMM(NAME, TARGET, MATH, BLEND) \
+static TARGET void NAME##_8bpp (TILE_ARGS) \
+{ \
+	__m128i order, vz1, vz2, zero, pix, col, old, keep; \
+	int     in_sub = 0; \
+	TILE_X86_VARS; \
+	GET_CACHED_TILE(); \
+	if (IS_BLANK_TILE()) \
+		return; \
+	TILE_X86_ROWS \
+	order = _mm_loadu_si128((const __m128i *) tile_order_1x[flip]); \
+	vz1   = _mm_set1_epi8((char) GFX.Z1); \
+	vz2   = _mm_set1_epi8((char) GFX.Z2); \
+	zero  = _mm_setzero_si128(); \
+	TILE_X86_EACH_ROW \
+	{ \
+		pix  = _mm_shuffle_epi8(_mm_loadl_epi64((const __m128i *) bp), order); \
+		old  = _mm_loadl_epi64((const __m128i *) (db + Offset)); \
+		keep = _mm_cmpeq_epi8(_mm_min_epu8(pix, _mm_subs_epu8(vz1, old)), zero); \
+		if (_mm_movemask_epi8(keep) == 0xffff) \
+			continue; \
+		if (flip) \
+		{ \
+			TILE_GATHER(7, 6, 5, 4, 3, 2, 1, 0); \
+		} \
+		else \
+		{ \
+			TILE_GATHER(0, 1, 2, 3, 4, 5, 6, 7); \
+		} \
+		col  = MATH(col); \
+		_mm_storel_epi64((__m128i *) (db + Offset), BLEND(vz2, old, keep)); \
+		keep = _mm_unpacklo_epi8(keep, keep); \
+		old  = _mm_loadu_si128((const __m128i *) (sc + Offset)); \
+		_mm_storeu_si128((__m128i *) (sc + Offset), BLEND(col, old, keep)); \
+	} \
+	(void) in_sub; \
+} \
 static TARGET void NAME (TILE_ARGS) \
 { \
 	__m128i lo, hi, order, vz1, vz2, zero, pix, col, old, keep; \
-	TILE_X86_BEGIN(BASE) \
+	int     in_sub = 0; \
+	TILE_X86_BEGIN(NAME##_8bpp) \
 	TILE_PAL_BYTES(lo, hi); \
 	order = _mm_loadu_si128((const __m128i *) tile_order_1x[flip]); \
 	vz1   = _mm_set1_epi8((char) z1); \
@@ -37503,6 +37309,7 @@ static TARGET void NAME (TILE_ARGS) \
 		old  = _mm_loadu_si128((const __m128i *) (sc + Offset)); \
 		_mm_storeu_si128((__m128i *) (sc + Offset), BLEND(col, old, keep)); \
 	} \
+	(void) in_sub; \
 }
 
 /* Double width.  Hires starts one output cell to the right, and every
@@ -37563,15 +37370,15 @@ static TARGET void NAME (TILE_ARGS) \
 #define TILE_BLEND_SSE41(NEW, OLD, KEEP) _mm_blendv_epi8(NEW, OLD, KEEP)
 
 #define TILE_XMM_FAMILY(SFX, TARGET, BLEND) \
-TILE_N1X1_XMM(DrawTile16_Normal1x1_##SFX,                  DrawTile16_Normal1x1,                  TARGET, TILE_M_NONE,    BLEND) \
-TILE_N1X1_XMM(DrawTile16Add_Normal1x1_##SFX,               DrawTile16Add_Normal1x1,               TARGET, TILE_M_ADD,     BLEND) \
-TILE_N1X1_XMM(DrawTile16AddF1_2_Normal1x1_##SFX,           DrawTile16AddF1_2_Normal1x1,           TARGET, TILE_M_ADDF12,  BLEND) \
-TILE_N1X1_XMM(DrawTile16AddS1_2_Normal1x1_##SFX,           DrawTile16AddS1_2_Normal1x1,           TARGET, TILE_M_ADDS12,  BLEND) \
-TILE_N1X1_XMM(DrawTile16Sub_Normal1x1_##SFX,               DrawTile16Sub_Normal1x1,               TARGET, TILE_M_SUB,     BLEND) \
-TILE_N1X1_XMM(DrawTile16SubF1_2_Normal1x1_##SFX,           DrawTile16SubF1_2_Normal1x1,           TARGET, TILE_M_SUBF12,  BLEND) \
-TILE_N1X1_XMM(DrawTile16SubS1_2_Normal1x1_##SFX,           DrawTile16SubS1_2_Normal1x1,           TARGET, TILE_M_SUBS12,  BLEND) \
-TILE_N1X1_XMM(DrawTile16AddBrightness_Normal1x1_##SFX,     DrawTile16AddBrightness_Normal1x1,     TARGET, TILE_M_ADDB,    BLEND) \
-TILE_N1X1_XMM(DrawTile16AddS1_2Brightness_Normal1x1_##SFX, DrawTile16AddS1_2Brightness_Normal1x1, TARGET, TILE_M_ADDS12B, BLEND) \
+TILE_N1X1_XMM(DrawTile16_Normal1x1_##SFX,                  TARGET, TILE_M_NONE,    BLEND) \
+TILE_N1X1_XMM(DrawTile16Add_Normal1x1_##SFX,               TARGET, TILE_M_ADD,     BLEND) \
+TILE_N1X1_XMM(DrawTile16AddF1_2_Normal1x1_##SFX,           TARGET, TILE_M_ADDF12,  BLEND) \
+TILE_N1X1_XMM(DrawTile16AddS1_2_Normal1x1_##SFX,           TARGET, TILE_M_ADDS12,  BLEND) \
+TILE_N1X1_XMM(DrawTile16Sub_Normal1x1_##SFX,               TARGET, TILE_M_SUB,     BLEND) \
+TILE_N1X1_XMM(DrawTile16SubF1_2_Normal1x1_##SFX,           TARGET, TILE_M_SUBF12,  BLEND) \
+TILE_N1X1_XMM(DrawTile16SubS1_2_Normal1x1_##SFX,           TARGET, TILE_M_SUBS12,  BLEND) \
+TILE_N1X1_XMM(DrawTile16AddBrightness_Normal1x1_##SFX,     TARGET, TILE_M_ADDB,    BLEND) \
+TILE_N1X1_XMM(DrawTile16AddS1_2Brightness_Normal1x1_##SFX, TARGET, TILE_M_ADDS12B, BLEND) \
 TILE_N2X1_XMM(DrawTile16_Normal2x1_##SFX, DrawTile16_Normal2x1, TARGET, BLEND, 0) \
 TILE_N2X1_XMM(DrawTile16_Hires_##SFX,     DrawTile16_Hires,     TARGET, BLEND, 1)
 
@@ -37639,6 +37446,7 @@ static TILE_AVX512 void NAME (TILE_ARGS) \
 	__m256i pal16; \
 	__m128i order, vz1, vz2, pix, col; \
 	__mmask8 draw; \
+	int     in_sub = 0; \
 	TILE_X86_BEGIN(BASE) \
 	pal16 = _mm256_inserti128_si256(_mm256_castsi128_si256(pal0), pal1, 1); \
 	order = _mm_loadu_si128((const __m128i *) tile_order_1x[flip]); \
@@ -37654,6 +37462,7 @@ static TILE_AVX512 void NAME (TILE_ARGS) \
 		_mm_mask_storeu_epi8(db + Offset, draw, vz2); \
 		_mm_mask_storeu_epi16(sc + Offset, draw, col); \
 	} \
+	(void) in_sub; \
 }
 
 #define TILE_N2X1_512(NAME, BASE, HIRES) \
@@ -37693,15 +37502,15 @@ static TILE_AVX512 void NAME (TILE_ARGS) \
 	} \
 }
 
-TILE_N1X1_512(DrawTile16_Normal1x1_avx512,                  DrawTile16_Normal1x1,                  TILE_M_NONE)
-TILE_N1X1_512(DrawTile16Add_Normal1x1_avx512,               DrawTile16Add_Normal1x1,               TILE_M_ADD)
-TILE_N1X1_512(DrawTile16AddF1_2_Normal1x1_avx512,           DrawTile16AddF1_2_Normal1x1,           TILE_M_ADDF12)
-TILE_N1X1_512(DrawTile16AddS1_2_Normal1x1_avx512,           DrawTile16AddS1_2_Normal1x1,           TILE_M_ADDS12)
-TILE_N1X1_512(DrawTile16Sub_Normal1x1_avx512,               DrawTile16Sub_Normal1x1,               TILE_M_SUB)
-TILE_N1X1_512(DrawTile16SubF1_2_Normal1x1_avx512,           DrawTile16SubF1_2_Normal1x1,           TILE_M_SUBF12)
-TILE_N1X1_512(DrawTile16SubS1_2_Normal1x1_avx512,           DrawTile16SubS1_2_Normal1x1,           TILE_M_SUBS12)
-TILE_N1X1_512(DrawTile16AddBrightness_Normal1x1_avx512,     DrawTile16AddBrightness_Normal1x1,     TILE_M_ADDB)
-TILE_N1X1_512(DrawTile16AddS1_2Brightness_Normal1x1_avx512, DrawTile16AddS1_2Brightness_Normal1x1, TILE_M_ADDS12B)
+TILE_N1X1_512(DrawTile16_Normal1x1_avx512,                  DrawTile16_Normal1x1_sse41_8bpp,                  TILE_M_NONE)
+TILE_N1X1_512(DrawTile16Add_Normal1x1_avx512,               DrawTile16Add_Normal1x1_sse41_8bpp,               TILE_M_ADD)
+TILE_N1X1_512(DrawTile16AddF1_2_Normal1x1_avx512,           DrawTile16AddF1_2_Normal1x1_sse41_8bpp,           TILE_M_ADDF12)
+TILE_N1X1_512(DrawTile16AddS1_2_Normal1x1_avx512,           DrawTile16AddS1_2_Normal1x1_sse41_8bpp,           TILE_M_ADDS12)
+TILE_N1X1_512(DrawTile16Sub_Normal1x1_avx512,               DrawTile16Sub_Normal1x1_sse41_8bpp,               TILE_M_SUB)
+TILE_N1X1_512(DrawTile16SubF1_2_Normal1x1_avx512,           DrawTile16SubF1_2_Normal1x1_sse41_8bpp,           TILE_M_SUBF12)
+TILE_N1X1_512(DrawTile16SubS1_2_Normal1x1_avx512,           DrawTile16SubS1_2_Normal1x1_sse41_8bpp,           TILE_M_SUBS12)
+TILE_N1X1_512(DrawTile16AddBrightness_Normal1x1_avx512,     DrawTile16AddBrightness_Normal1x1_sse41_8bpp,     TILE_M_ADDB)
+TILE_N1X1_512(DrawTile16AddS1_2Brightness_Normal1x1_avx512, DrawTile16AddS1_2Brightness_Normal1x1_sse41_8bpp, TILE_M_ADDS12B)
 TILE_N2X1_512(DrawTile16_Normal2x1_avx512, DrawTile16_Normal2x1, 0)
 TILE_N2X1_512(DrawTile16_Hires_avx512,     DrawTile16_Hires,     1)
 

@@ -2,7 +2,8 @@
  *
  * The hires backdrop and the 256 pixel one, on SSE2 and on NEON, against a
  * pixel at a time; then a hires tile with nothing in one half of its pixels, which
- * must not hide the other; then a wide mosaic block at the end of a line; then the run-time selected tile renderers.
+ * must not hide the other; then a wide mosaic block at the end of a line; then a
+ * whole tile against its two halves; then the run-time selected tile renderers.
  *
  * On x86 the core carries tile renderers for SSSE3, SSE4.1, AVX2 and
  * AVX-512 and picks one set when it starts (S9xInstallTileRenderers in
@@ -381,6 +382,75 @@ static int test_mosaic_edge(void)
    return 0;
 }
 
+/* A tile in two parts, a pixel at a time, is the one that is drawn whole. */
+static int test_clipped(uint16_t *palette)
+{
+   static uint16_t halves[0x10000];
+   unsigned round, i, k;
+
+   /* What subtracting half looks up, as S9xGraphicsInit makes it. */
+   for (i = 0; i < 0x10000; i++)
+   {
+      const uint32_t r = i >> 11, g = (i >> 5) & MAX_GREEN, b = i & 0x1f;
+
+      halves[i] = (uint16_t) BUILD_PIXEL2((r & 0x10) ? r & 0x0f : 0,
+            (g & GREEN_HI_BIT) ? g & ~GREEN_HI_BIT : 0, (b & 0x10) ? b & 0x0f : 0);
+   }
+   GFX.ZERO          = halves;
+   S9xInstallTileRenderers();
+   BG.Buffer         = cache[0];
+   BG.BufferFlip     = cache[1];
+   BG.Buffered       = cached[0];
+   BG.BufferedFlip   = cached[1];
+   memset(cached, 1, sizeof(cached));
+
+   for (round = 0; round < T_ROUNDS; round++)
+   {
+      const uint32_t colours = (round % 3) == 0 ? 4 : (round % 3) == 1 ? 16 : 256;
+      const uint32_t tile    = (rnd() % T_TILES) | ((rnd() & 1) ? H_FLIP : 0) | ((rnd() & 1) ? V_FLIP : 0);
+      const uint32_t offset  = T_PPL * 2 + 8 + rnd() % 240;
+      const uint32_t lines   = 1 + rnd() % 8;
+      const uint32_t start   = (rnd() % (9 - lines)) * 8;
+      const uint32_t cut     = 1 + rnd() % 7;
+
+      if ((round % 64) == 0)
+      {
+         for (i = 0; i < 256; i++)
+            palette[i] = (uint16_t) rnd();
+         k = rnd() & 0x1f;
+         for (i = 0; i < 64; i++)
+            brightness_cap[i] = (uint8_t) (i < k ? i : k);
+      }
+      BG.TileShift    = 4 + round % 3;
+      BG.PaletteShift = 10;
+      BG.PaletteMask  = 0;
+      BG.StartPalette = (rnd() % (256 / colours)) * colours;
+      for (i = 0; i < 64; i++)
+         cache[0][(tile & 0x3ff) * 64 + i] = (uint8_t) ((rnd() & 3) ? rnd() % colours : 0);
+      GFX.Z1          = (uint8_t) ((rnd() & 3) ? rnd() & 0x2f : rnd());
+      GFX.Z2          = (uint8_t) rnd();
+      GFX.ClipColors  = (uint8_t) (rnd() & 1);
+      GFX.FixedColour = (uint16_t) (rnd() & ~0x0020);
+      k               = rnd() % 9;
+
+      target(1);
+      Renderers_DrawClippedTile16Normal1x1[k](tile, offset, 0, cut, start, lines);
+      Renderers_DrawClippedTile16Normal1x1[k](tile, offset, cut, 8 - cut, start, lines);
+      target(2);
+      Renderers_DrawClippedTile16Normal1x1[k](tile, offset, 0, 8, start, lines);
+
+      if (differ())
+      {
+         printf("clipped FAIL: kind %u, round %u, tile %04x, shift %u, clip %u\n",
+               k, round, (unsigned) tile, (unsigned) BG.TileShift, (unsigned) GFX.ClipColors);
+         return 1;
+      }
+   }
+
+   printf("clipped ok, %u tiles\n", (unsigned) T_ROUNDS);
+   return 0;
+}
+
 int main(void)
 {
    uint16_t *palette;
@@ -407,6 +477,11 @@ int main(void)
       subs[i]      = (uint16_t) rnd();
    }
 
+   /* Rows with the subscreen everywhere or nowhere, and some with both. */
+   for (i = 0; i < T_CELLS; i++)
+      if ((i >> 6) % 3)
+         subz[i] = (uint8_t) ((subz[i] & ~0x20) | ((i >> 6) % 3 == 1 ? 0x20 : 0));
+
    for (i = 0; i < 256; i++)
       palette[i] = (uint16_t) rnd();
 
@@ -417,6 +492,8 @@ int main(void)
       failed = test_blank_half();
    if (!failed)
       failed = test_mosaic_edge();
+   if (!failed)
+      failed = test_clipped(palette);
 #if defined(TILE_HAVE_X86_TIERS)
    if (!failed)
       failed = test_tiers(palette);
