@@ -1731,11 +1731,7 @@ static void DrawBackgroundOffsetMosaic (int bg, uint8_t Zh, uint8_t Zl, int VOff
 static INLINE void DrawBackgroundMode7 (int bg, void (*DrawMath) (uint32_t, uint32_t, int), void (*DrawNomath) (uint32_t, uint32_t, int), int D)
 {
 	int clip;
-	/* Refresh the de-interleaved Mode 7 tilemap/graphics planes from
-	 * current VRAM before sampling. VRAM is VBlank-stable across a frame's
-	 * Mode 7 rendering, so this snapshot is valid for every clip segment
-	 * below; rebuilding here (rather than on every VRAM write) keeps the
-	 * write path untouched. */
+	/* What has been written of the map and its tiles since the last time. */
 	S9xMode7DeinterleaveVRAM();
 	for ( clip = 0; clip < GFX.Clip[bg].Count; clip++)
 	{
@@ -3671,6 +3667,7 @@ static INLINE void REGISTER_2118 (uint8_t Byte)
 	IPPU.TileCached[TILE_2BIT][address >> 4] = FALSE;
 	IPPU.TileCached[TILE_4BIT][address >> 5] = FALSE;
 	IPPU.TileCached[TILE_8BIT][address >> 6] = FALSE;
+	S9xMode7Stale[address >> 10] = TRUE;
 	IPPU.TileCached[TILE_2BIT_EVEN][address >> 4] = FALSE;
 	IPPU.TileCached[TILE_2BIT_EVEN][((address >> 4) - 1) & (MAX_2BIT_TILES - 1)] = FALSE;
 	IPPU.TileCached[TILE_2BIT_ODD] [address >> 4] = FALSE;
@@ -3706,6 +3703,7 @@ static INLINE void REGISTER_2119 (uint8_t Byte)
 	IPPU.TileCached[TILE_2BIT][address >> 4] = FALSE;
 	IPPU.TileCached[TILE_4BIT][address >> 5] = FALSE;
 	IPPU.TileCached[TILE_8BIT][address >> 6] = FALSE;
+	S9xMode7Stale[address >> 10] = TRUE;
 	IPPU.TileCached[TILE_2BIT_EVEN][address >> 4] = FALSE;
 	IPPU.TileCached[TILE_2BIT_EVEN][((address >> 4) - 1) & (MAX_2BIT_TILES - 1)] = FALSE;
 	IPPU.TileCached[TILE_2BIT_ODD] [address >> 4] = FALSE;
@@ -6132,6 +6130,7 @@ void S9xForgetTiles (void)
 	memset(IPPU.TileCached[TILE_2BIT_ODD], 0,  MAX_2BIT_TILES);
 	memset(IPPU.TileCached[TILE_4BIT_EVEN], 0, MAX_4BIT_TILES);
 	memset(IPPU.TileCached[TILE_4BIT_ODD], 0,  MAX_4BIT_TILES);
+	memset(S9xMode7Stale, TRUE, sizeof(S9xMode7Stale));
 }
 
 /* Replaces VRAM, and forgets only the tiles that this changes.  An even or
@@ -6152,6 +6151,7 @@ void S9xUpdateVRAM (const uint8_t *vram)
 				continue;
 
 			memcpy(Memory.VRAM + at, vram + at, 64);
+			S9xMode7Stale[at >> 10] = TRUE;
 
 			IPPU.TileCached[TILE_8BIT][at >> 6] = FALSE;
 			for (i = 0; i < 2; i++)

@@ -187,6 +187,7 @@
 #include "srtc.h"
 #include "snapshot.h"
 #include "cheats.h"
+#include "tile.h"
 
 static void S9xSoftResetCPU (void)
 {
@@ -283,6 +284,7 @@ void S9xReset (void)
 {
 	memset(Memory.RAM, 0x55, 0x20000);
 	memset(Memory.VRAM, 0x00, 0x10000);
+	memset(S9xMode7Stale, TRUE, sizeof(S9xMode7Stale));
 	memset(Memory.FillRAM, 0, 0x8000);
 
 	if (Settings.BS)

@@ -13953,27 +13953,60 @@ static INLINE int m7hr_blend_stable(uint8_t p_tl, uint8_t p_tr, uint8_t p_bl, ui
 /* Mode 7 stores its tilemap in the even VRAM bytes and the character
  * graphics in the odd bytes, so the two per-pixel gathers stride by 2
  * and every 64-byte cache line they pull is 50% wasted on the other
- * plane.  De-interleave VRAM into two contiguous planes once per Mode 7
- * frame: the tilemap gather then streams a packed 16 KB plane and each
+ * plane.  De-interleave VRAM into two contiguous planes as they
+ * change: the tilemap gather then streams a packed 16 KB plane and each
  * character's 64 graphics bytes become one contiguous cache line instead
  * of straddling two.
  *
- * Planes are rebuilt from authoritative VRAM at the top of every
- * DrawBackgroundMode7 (S9xMode7DeinterleaveVRAM).  VRAM is only safely
- * written during VBlank/forced-blank, so it is stable across a frame's
- * Mode 7 rendering and the snapshot can never be stale within a rendered
- * region.  No VRAM-write hooks; ~3 us per rebuild. */
-static uint8_t Mode7TileMap[0x8000];
-static uint8_t Mode7Gfx[0x8000];
+ * They are the first half of VRAM, and what of that has been written is
+ * noted in S9xMode7Stale, a flag for each KB.  DrawBackgroundMode7 brings
+ * those up to date.  VRAM is only written after S9xRenderDrain, so neither
+ * it nor the flags change under the render thread. */
+#define M7_PLANE	0x4000
+#define M7_BLOCK	(1024 / 2)
+
+uint8_t	S9xMode7Stale[64];
+static uint8_t Mode7TileMap[M7_PLANE];
+static uint8_t Mode7Gfx[M7_PLANE];
 
 void S9xMode7DeinterleaveVRAM (void)
 {
-	const uint8_t *v = Memory.VRAM;
-	int i;
-	for (i = 0; i < 0x8000; i++)
+	uint32_t	block, i;
+
+	for (block = 0; block < M7_PLANE / M7_BLOCK; block++)
 	{
-		Mode7TileMap[i] = v[(i << 1)];
-		Mode7Gfx[i]     = v[(i << 1) + 1];
+		const uint8_t	*v   = Memory.VRAM + block * M7_BLOCK * 2;
+		uint8_t	*map = Mode7TileMap + block * M7_BLOCK;
+		uint8_t	*gfx = Mode7Gfx + block * M7_BLOCK;
+
+		if (!S9xMode7Stale[block])
+			continue;
+		S9xMode7Stale[block] = FALSE;
+		i = 0;
+#if defined(TILE_HAVE_SSE2)
+		for (; i < M7_BLOCK; i += 16)
+		{
+			const __m128i	low = _mm_set1_epi16(0xff);
+			const __m128i	a = _mm_loadu_si128((const __m128i *) (v + i * 2));
+			const __m128i	b = _mm_loadu_si128((const __m128i *) (v + i * 2 + 16));
+
+			_mm_storeu_si128((__m128i *) (map + i), _mm_packus_epi16(_mm_and_si128(a, low), _mm_and_si128(b, low)));
+			_mm_storeu_si128((__m128i *) (gfx + i), _mm_packus_epi16(_mm_srli_epi16(a, 8), _mm_srli_epi16(b, 8)));
+		}
+#elif defined(TILE_HAVE_NEON)
+		for (; i < M7_BLOCK; i += 16)
+		{
+			const uint8x16x2_t	both = vld2q_u8(v + i * 2);
+
+			vst1q_u8(map + i, both.val[0]);
+			vst1q_u8(gfx + i, both.val[1]);
+		}
+#endif
+		for (; i < M7_BLOCK; i++)
+		{
+			map[i] = v[i * 2];
+			gfx[i] = v[i * 2 + 1];
+		}
 	}
 }
 
@@ -13987,733 +14020,248 @@ void S9xMode7DeinterleaveVRAM (void)
  *          fill = Mode7Gfx[((Y&7)<<3)+(X&7)]; */
 
 /* DrawMode7BG1 NAME2 = Normal1x1: 7 math variants. */
+/* The nine kinds of colour math, as the tables of renderers have them. */
+enum
+{
+	M7_NONE, M7_ADD, M7_ADDF12, M7_ADDS12, M7_SUB, M7_SUBF12, M7_SUBS12, M7_ADDB, M7_ADDS12B
+};
+
+/* The pixels of a stretch that is inside of the map, or goes round it.  a and c
+ * are the place there, 10.8, and da and dc the way from one pixel to the next. */
+static INLINE void tile_mode7_fetch (uint8_t *pix, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc)
+{
+	uint32_t	i;
+
+	if (!dc)
+	{
+		/* it is not turned, and stays in one row */
+		const uint8_t	*map = &Mode7TileMap[(c >> 4) & 0x3f80];
+		const uint8_t	*gfx = &Mode7Gfx[(c >> 5) & 0x38];
+
+		for (i = 0; i < n; i++, a += da)
+			pix[i] = gfx[((uint32_t) map[(a >> 11) & 0x7f] << 6) | ((a >> 8) & 7)];
+		return;
+	}
+	for (i = 0; i < n; i++, a += da, c += dc)
+	{
+		const uint32_t	tile = Mode7TileMap[((c >> 4) & 0x3f80) | ((a >> 11) & 0x7f)];
+
+		pix[i] = Mode7Gfx[(tile << 6) | ((c >> 5) & 0x38) | ((a >> 8) & 7)];
+	}
+}
+
+/* Of the pixels from *from up to *to, leaves those where a place that begins at
+ * at and goes on by step is in the map. */
+static void tile_mode7_inside (int32_t at, int32_t step, int32_t *from, int32_t *to)
+{
+	const int32_t	size = 1024 << 8;
+	int32_t	first, end;
+
+	if (!step)
+	{
+		if (at < 0 || at >= size)
+			*from = *to = 0;
+		return;
+	}
+	if (step < 0)
+	{
+		/* the same from the other side */
+		at   = size - 1 - at;
+		step = -step;
+	}
+	first = (at < 0) ? (-at + step - 1) / step : 0;
+	end   = (at < size) ? (size - at + step - 1) / step : 0;
+	if (*from < first)
+		*from = first;
+	if (*to > end)
+		*to = end;
+	if (*from >= *to)
+		*from = *to = 0;
+}
+
+/* What is outside of a map that has its first tile there. */
+static void tile_mode7_fill (uint8_t *pix, int32_t from, int32_t to, int32_t a, int32_t c, int32_t da, int32_t dc)
+{
+	a += from * da;
+	c += from * dc;
+	for (; from < to; from++, a += da, c += dc)
+		pix[from] = Mode7Gfx[((c >> 5) & 0x38) | ((a >> 8) & 7)];
+}
+
+/* Draws a line of those, from Left up to Right. */
+static S9X_ALWAYS_INLINE void tile_mode7_draw (const uint8_t *pix, uint32_t Left, uint32_t Right, uint32_t Offset, unsigned z, const int math)
+{
+	uint32_t	x;
+#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
+	/* Eight at a time from a multiple of eight.  What pix has outside of Left
+	   and Right is transparent. */
+	const uint16_t	*pal  = GFX.ScreenColors;
+	const uint16_t	fixed = GFX.FixedColour;
+	const int	clip = GFX.ClipColors;
+	const uint16_t	cap  = (math >= M7_ADDB) ? brightness_cap[63] : 0x1f;
+
+	for (x = Left & ~7u; x < Right; x += 8)
+	{
+		uint8_t	*db = GFX.DB + Offset + x;
+		uint16_t	*sc = GFX.S + Offset + x;
+		const uint8_t	*sd = GFX.SubZBuffer + Offset + x;
+		const uint16_t	*sub = GFX.SubScreen + Offset + x;
+		uint32_t	any[2];
+
+		memcpy(any, pix + x, 8);
+		if (!(any[0] | any[1]))
+			continue;
+		switch (math)
+		{
+			case M7_NONE:
+				tile_draw_row_nomath_n1x1(db, sc, pix + x, 0, z, z, pal);
+				break;
+			case M7_ADD:
+			case M7_ADDB:
+				tile_draw_row_regmath_add_n1x1(db, sc, pix + x, 0, z, z, pal, sd, sub, fixed, cap);
+				break;
+			case M7_ADDF12:
+				tile_draw_row_mathf12_add_n1x1(db, sc, pix + x, 0, z, z, pal, fixed, clip);
+				break;
+			case M7_ADDS12:
+			case M7_ADDS12B:
+				tile_draw_row_maths12_add_n1x1(db, sc, pix + x, 0, z, z, pal, sd, sub, fixed, clip, cap);
+				break;
+			case M7_SUB:
+				tile_draw_row_regmath_sub_n1x1(db, sc, pix + x, 0, z, z, pal, sd, sub, fixed);
+				break;
+			case M7_SUBF12:
+				tile_draw_row_mathf12_sub_n1x1(db, sc, pix + x, 0, z, z, pal, fixed, clip);
+				break;
+			default:
+				tile_draw_row_maths12_sub_n1x1(db, sc, pix + x, 0, z, z, pal, sd, sub, fixed, clip);
+				break;
+		}
+	}
+#else
+	for (x = Left; x < Right; x++)
+	{
+		const uint8_t	Pix = pix[x];
+
+		switch (math)
+		{
+			case M7_NONE:    M7N_PIXEL_N1x1(x, Pix, NOMATH,   ADD, z) break;
+			case M7_ADD:     M7N_PIXEL_N1x1(x, Pix, REGMATH,  ADD, z) break;
+			case M7_ADDF12:  M7N_PIXEL_N1x1(x, Pix, MATHF1_2, ADD, z) break;
+			case M7_ADDS12:  M7N_PIXEL_N1x1(x, Pix, MATHS1_2, ADD, z) break;
+			case M7_SUB:     M7N_PIXEL_N1x1(x, Pix, REGMATH,  SUB, z) break;
+			case M7_SUBF12:  M7N_PIXEL_N1x1(x, Pix, MATHF1_2, SUB, z) break;
+			case M7_SUBS12:  M7N_PIXEL_N1x1(x, Pix, MATHS1_2, SUB, z) break;
+			case M7_ADDB:    M7N_PIXEL_N1x1(x, Pix, REGMATH,  ADD_BRIGHTNESS, z) break;
+			default:         M7N_PIXEL_N1x1(x, Pix, MATHS1_2, ADD_BRIGHTNESS, z) break;
+		}
+	}
+#endif
+}
+
+static S9X_ALWAYS_INLINE void tile_mode7_bg1 (uint32_t Left, uint32_t Right, int D, const int math)
+{
+	const struct SLineMatrixData	*l = &LineMatrixData[S9xCurRenderRegs->StartY];
+	uint32_t	Line, Offset = S9xCurRenderRegs->StartY * S9xCurRenderRegs->PPL;
+	const int32_t	n = (int32_t) Right - (int32_t) Left;
+	uint8_t	pix[8 + 256 + 8];
+
+	if (n <= 0)
+		return;
+	GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
+	if ((S9xRenderFillRAM(0x2130) & 1))
+	{
+		if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
+			S9xBuildDirectColourMaps();
+		GFX.RealScreenColors = DirectColourMaps[0];
+	}
+	GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
+	for (Line = S9xCurRenderRegs->StartY; Line <= S9xCurRenderRegs->EndY; Line++, Offset += S9xCurRenderRegs->PPL, l++)
+	{
+		const int32_t	CentreX = M7_SEXT_13(l->CentreX);
+		const int32_t	CentreY = M7_SEXT_13(l->CentreY);
+		const int	flip    = S9xCurRenderRegs->Mode7HFlip;
+		const uint8_t	starty  = (uint8_t) ((Line + 1) ^ (S9xCurRenderRegs->Mode7VFlip ? 0xff : 0));
+		const int	startx  = flip ? (int) Right - 1 : (int) Left;
+		int	xx = M7_SEXT_13(l->M7HOFS) - CentreX;
+		int	yy = M7_SEXT_13(l->M7VOFS) - CentreY;
+		const int	da = flip ? -l->MatrixA : l->MatrixA;
+		const int	dc = flip ? -l->MatrixC : l->MatrixC;
+		int32_t	a, c, from = 0, to = n;
+		uint8_t	*line = pix + 8 + Left;
+
+		xx = CLIP_10_BIT_SIGNED(xx);
+		yy = CLIP_10_BIT_SIGNED(yy);
+		a  = l->MatrixA * startx + ((l->MatrixA * xx) & ~63)
+			+ ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
+		c  = l->MatrixC * startx + ((l->MatrixC * xx) & ~63)
+			+ ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
+
+		if (S9xCurRenderRegs->Mode7Repeat)
+		{
+			tile_mode7_inside(a, da, &from, &to);
+			tile_mode7_inside(c, dc, &from, &to);
+		}
+		tile_mode7_fetch(line + from, (uint32_t) (to - from), a + from * da, c + from * dc, da, dc);
+		if (S9xCurRenderRegs->Mode7Repeat == 3)
+		{
+			tile_mode7_fill(line, 0, from, a, c, da, dc);
+			tile_mode7_fill(line, to, n, a, c, da, dc);
+			from = 0;
+			to   = n;
+		}
+		if (from == to)
+			continue;
+		/* transparent, up to where the drawing begins and ends */
+		memset(line + from - 8, 0, 8);
+		memset(line + to, 0, 8);
+		tile_mode7_draw(pix + 8, Left + from, Left + to, Offset, (unsigned) (D + 7), math);
+	}
+}
+
 static void DrawMode7BG1_Normal1x1 (uint32_t Left, uint32_t Right, int D)
 {
-    struct SLineMatrixData *l;
-    uint32_t x, Line, Offset;
-    int aa, cc, startx;
-    GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
-    if ((S9xRenderFillRAM(0x2130) & 1))
-    {
-        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
-            S9xBuildDirectColourMaps();
-        GFX.RealScreenColors = DirectColourMaps[0];
-    }
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    Offset = S9xCurRenderRegs->StartY * S9xCurRenderRegs->PPL;
-    l = &LineMatrixData[S9xCurRenderRegs->StartY];
-    for ( Line = S9xCurRenderRegs->StartY; Line <= S9xCurRenderRegs->EndY; Line++, Offset += S9xCurRenderRegs->PPL, l++)
-    {
-        int AA, BB, CC, DD, xx, yy;
-        int32_t HOffset = M7_SEXT_13(l->M7HOFS);
-        int32_t VOffset = M7_SEXT_13(l->M7VOFS);
-        int32_t CentreX = M7_SEXT_13(l->CentreX);
-        int32_t CentreY = M7_SEXT_13(l->CentreY);
-        uint8_t Pix;
-        uint8_t starty = Line + 1;
-        if (S9xCurRenderRegs->Mode7VFlip)
-            starty ^= 0xff;
-        yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
-        if (S9xCurRenderRegs->Mode7HFlip)
-        {
-            startx = Right - 1;
-            aa = -l->MatrixA;
-            cc = -l->MatrixC;
-        }
-        else
-        {
-            startx = Left;
-            aa = l->MatrixA;
-            cc = l->MatrixC;
-        }
-        xx = CLIP_10_BIT_SIGNED(HOffset - CentreX);
-        AA = l->MatrixA * startx + ((l->MatrixA * xx) & ~63);
-        CC = l->MatrixC * startx + ((l->MatrixC * xx) & ~63);
-        if (!S9xCurRenderRegs->Mode7Repeat)
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8) & 0x3ff;
-                Y = ((CC + DD) >> 8) & 0x3ff;
-                M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), NOMATH, ADD, ((D + 7)))
-            }
-        }
-        else
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8);
-                Y = ((CC + DD) >> 8);
-                if (((X | Y) & ~0x3ff) == 0)
-                {
-                    M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                    b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                }
-                else
-                if (S9xCurRenderRegs->Mode7Repeat == 3)
-                    b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
-                else
-                    continue;
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), NOMATH, ADD, ((D + 7)))
-            }
-        }
-    }
+	tile_mode7_bg1(Left, Right, D, M7_NONE);
 }
 
 static void DrawMode7BG1Add_Normal1x1 (uint32_t Left, uint32_t Right, int D)
 {
-    struct SLineMatrixData *l;
-    uint32_t x, Line, Offset;
-    int aa, cc, startx;
-    GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
-    if ((S9xRenderFillRAM(0x2130) & 1))
-    {
-        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
-            S9xBuildDirectColourMaps();
-        GFX.RealScreenColors = DirectColourMaps[0];
-    }
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    Offset = S9xCurRenderRegs->StartY * S9xCurRenderRegs->PPL;
-    l = &LineMatrixData[S9xCurRenderRegs->StartY];
-    for ( Line = S9xCurRenderRegs->StartY; Line <= S9xCurRenderRegs->EndY; Line++, Offset += S9xCurRenderRegs->PPL, l++)
-    {
-        int AA, BB, CC, DD, xx, yy;
-        int32_t HOffset = M7_SEXT_13(l->M7HOFS);
-        int32_t VOffset = M7_SEXT_13(l->M7VOFS);
-        int32_t CentreX = M7_SEXT_13(l->CentreX);
-        int32_t CentreY = M7_SEXT_13(l->CentreY);
-        uint8_t Pix;
-        uint8_t starty = Line + 1;
-        if (S9xCurRenderRegs->Mode7VFlip)
-            starty ^= 0xff;
-        yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
-        if (S9xCurRenderRegs->Mode7HFlip)
-        {
-            startx = Right - 1;
-            aa = -l->MatrixA;
-            cc = -l->MatrixC;
-        }
-        else
-        {
-            startx = Left;
-            aa = l->MatrixA;
-            cc = l->MatrixC;
-        }
-        xx = CLIP_10_BIT_SIGNED(HOffset - CentreX);
-        AA = l->MatrixA * startx + ((l->MatrixA * xx) & ~63);
-        CC = l->MatrixC * startx + ((l->MatrixC * xx) & ~63);
-        if (!S9xCurRenderRegs->Mode7Repeat)
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8) & 0x3ff;
-                Y = ((CC + DD) >> 8) & 0x3ff;
-                M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), REGMATH, ADD, ((D + 7)))
-            }
-        }
-        else
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8);
-                Y = ((CC + DD) >> 8);
-                if (((X | Y) & ~0x3ff) == 0)
-                {
-                    M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                    b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                }
-                else
-                if (S9xCurRenderRegs->Mode7Repeat == 3)
-                    b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
-                else
-                    continue;
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), REGMATH, ADD, ((D + 7)))
-            }
-        }
-    }
-}
-
-static void DrawMode7BG1AddBrightness_Normal1x1 (uint32_t Left, uint32_t Right, int D)
-{
-    struct SLineMatrixData *l;
-    uint32_t x, Line, Offset;
-    int aa, cc, startx;
-    GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
-    if ((S9xRenderFillRAM(0x2130) & 1))
-    {
-        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
-            S9xBuildDirectColourMaps();
-        GFX.RealScreenColors = DirectColourMaps[0];
-    }
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    Offset = S9xCurRenderRegs->StartY * S9xCurRenderRegs->PPL;
-    l = &LineMatrixData[S9xCurRenderRegs->StartY];
-    for ( Line = S9xCurRenderRegs->StartY; Line <= S9xCurRenderRegs->EndY; Line++, Offset += S9xCurRenderRegs->PPL, l++)
-    {
-        int AA, BB, CC, DD, xx, yy;
-        int32_t HOffset = M7_SEXT_13(l->M7HOFS);
-        int32_t VOffset = M7_SEXT_13(l->M7VOFS);
-        int32_t CentreX = M7_SEXT_13(l->CentreX);
-        int32_t CentreY = M7_SEXT_13(l->CentreY);
-        uint8_t Pix;
-        uint8_t starty = Line + 1;
-        if (S9xCurRenderRegs->Mode7VFlip)
-            starty ^= 0xff;
-        yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
-        if (S9xCurRenderRegs->Mode7HFlip)
-        {
-            startx = Right - 1;
-            aa = -l->MatrixA;
-            cc = -l->MatrixC;
-        }
-        else
-        {
-            startx = Left;
-            aa = l->MatrixA;
-            cc = l->MatrixC;
-        }
-        xx = CLIP_10_BIT_SIGNED(HOffset - CentreX);
-        AA = l->MatrixA * startx + ((l->MatrixA * xx) & ~63);
-        CC = l->MatrixC * startx + ((l->MatrixC * xx) & ~63);
-        if (!S9xCurRenderRegs->Mode7Repeat)
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8) & 0x3ff;
-                Y = ((CC + DD) >> 8) & 0x3ff;
-                M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), REGMATH, ADD_BRIGHTNESS, ((D + 7)))
-            }
-        }
-        else
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8);
-                Y = ((CC + DD) >> 8);
-                if (((X | Y) & ~0x3ff) == 0)
-                {
-                    M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                    b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                }
-                else
-                if (S9xCurRenderRegs->Mode7Repeat == 3)
-                    b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
-                else
-                    continue;
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), REGMATH, ADD_BRIGHTNESS, ((D + 7)))
-            }
-        }
-    }
+	tile_mode7_bg1(Left, Right, D, M7_ADD);
 }
 
 static void DrawMode7BG1AddF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
 {
-    struct SLineMatrixData *l;
-    uint32_t x, Line, Offset;
-    int aa, cc, startx;
-    GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
-    if ((S9xRenderFillRAM(0x2130) & 1))
-    {
-        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
-            S9xBuildDirectColourMaps();
-        GFX.RealScreenColors = DirectColourMaps[0];
-    }
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    Offset = S9xCurRenderRegs->StartY * S9xCurRenderRegs->PPL;
-    l = &LineMatrixData[S9xCurRenderRegs->StartY];
-    for ( Line = S9xCurRenderRegs->StartY; Line <= S9xCurRenderRegs->EndY; Line++, Offset += S9xCurRenderRegs->PPL, l++)
-    {
-        int AA, BB, CC, DD, xx, yy;
-        int32_t HOffset = M7_SEXT_13(l->M7HOFS);
-        int32_t VOffset = M7_SEXT_13(l->M7VOFS);
-        int32_t CentreX = M7_SEXT_13(l->CentreX);
-        int32_t CentreY = M7_SEXT_13(l->CentreY);
-        uint8_t Pix;
-        uint8_t starty = Line + 1;
-        if (S9xCurRenderRegs->Mode7VFlip)
-            starty ^= 0xff;
-        yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
-        if (S9xCurRenderRegs->Mode7HFlip)
-        {
-            startx = Right - 1;
-            aa = -l->MatrixA;
-            cc = -l->MatrixC;
-        }
-        else
-        {
-            startx = Left;
-            aa = l->MatrixA;
-            cc = l->MatrixC;
-        }
-        xx = CLIP_10_BIT_SIGNED(HOffset - CentreX);
-        AA = l->MatrixA * startx + ((l->MatrixA * xx) & ~63);
-        CC = l->MatrixC * startx + ((l->MatrixC * xx) & ~63);
-        if (!S9xCurRenderRegs->Mode7Repeat)
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8) & 0x3ff;
-                Y = ((CC + DD) >> 8) & 0x3ff;
-                M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), MATHF1_2, ADD, ((D + 7)))
-            }
-        }
-        else
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8);
-                Y = ((CC + DD) >> 8);
-                if (((X | Y) & ~0x3ff) == 0)
-                {
-                    M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                    b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                }
-                else
-                if (S9xCurRenderRegs->Mode7Repeat == 3)
-                    b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
-                else
-                    continue;
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), MATHF1_2, ADD, ((D + 7)))
-            }
-        }
-    }
+	tile_mode7_bg1(Left, Right, D, M7_ADDF12);
 }
 
 static void DrawMode7BG1AddS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
 {
-    struct SLineMatrixData *l;
-    uint32_t x, Line, Offset;
-    int aa, cc, startx;
-    GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
-    if ((S9xRenderFillRAM(0x2130) & 1))
-    {
-        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
-            S9xBuildDirectColourMaps();
-        GFX.RealScreenColors = DirectColourMaps[0];
-    }
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    Offset = S9xCurRenderRegs->StartY * S9xCurRenderRegs->PPL;
-    l = &LineMatrixData[S9xCurRenderRegs->StartY];
-    for ( Line = S9xCurRenderRegs->StartY; Line <= S9xCurRenderRegs->EndY; Line++, Offset += S9xCurRenderRegs->PPL, l++)
-    {
-        int AA, BB, CC, DD, xx, yy;
-        int32_t HOffset = M7_SEXT_13(l->M7HOFS);
-        int32_t VOffset = M7_SEXT_13(l->M7VOFS);
-        int32_t CentreX = M7_SEXT_13(l->CentreX);
-        int32_t CentreY = M7_SEXT_13(l->CentreY);
-        uint8_t Pix;
-        uint8_t starty = Line + 1;
-        if (S9xCurRenderRegs->Mode7VFlip)
-            starty ^= 0xff;
-        yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
-        if (S9xCurRenderRegs->Mode7HFlip)
-        {
-            startx = Right - 1;
-            aa = -l->MatrixA;
-            cc = -l->MatrixC;
-        }
-        else
-        {
-            startx = Left;
-            aa = l->MatrixA;
-            cc = l->MatrixC;
-        }
-        xx = CLIP_10_BIT_SIGNED(HOffset - CentreX);
-        AA = l->MatrixA * startx + ((l->MatrixA * xx) & ~63);
-        CC = l->MatrixC * startx + ((l->MatrixC * xx) & ~63);
-        if (!S9xCurRenderRegs->Mode7Repeat)
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8) & 0x3ff;
-                Y = ((CC + DD) >> 8) & 0x3ff;
-                M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), MATHS1_2, ADD, ((D + 7)))
-            }
-        }
-        else
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8);
-                Y = ((CC + DD) >> 8);
-                if (((X | Y) & ~0x3ff) == 0)
-                {
-                    M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                    b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                }
-                else
-                if (S9xCurRenderRegs->Mode7Repeat == 3)
-                    b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
-                else
-                    continue;
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), MATHS1_2, ADD, ((D + 7)))
-            }
-        }
-    }
-}
-
-static void DrawMode7BG1AddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t Right, int D)
-{
-    struct SLineMatrixData *l;
-    uint32_t x, Line, Offset;
-    int aa, cc, startx;
-    GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
-    if ((S9xRenderFillRAM(0x2130) & 1))
-    {
-        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
-            S9xBuildDirectColourMaps();
-        GFX.RealScreenColors = DirectColourMaps[0];
-    }
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    Offset = S9xCurRenderRegs->StartY * S9xCurRenderRegs->PPL;
-    l = &LineMatrixData[S9xCurRenderRegs->StartY];
-    for ( Line = S9xCurRenderRegs->StartY; Line <= S9xCurRenderRegs->EndY; Line++, Offset += S9xCurRenderRegs->PPL, l++)
-    {
-        int AA, BB, CC, DD, xx, yy;
-        int32_t HOffset = M7_SEXT_13(l->M7HOFS);
-        int32_t VOffset = M7_SEXT_13(l->M7VOFS);
-        int32_t CentreX = M7_SEXT_13(l->CentreX);
-        int32_t CentreY = M7_SEXT_13(l->CentreY);
-        uint8_t Pix;
-        uint8_t starty = Line + 1;
-        if (S9xCurRenderRegs->Mode7VFlip)
-            starty ^= 0xff;
-        yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
-        if (S9xCurRenderRegs->Mode7HFlip)
-        {
-            startx = Right - 1;
-            aa = -l->MatrixA;
-            cc = -l->MatrixC;
-        }
-        else
-        {
-            startx = Left;
-            aa = l->MatrixA;
-            cc = l->MatrixC;
-        }
-        xx = CLIP_10_BIT_SIGNED(HOffset - CentreX);
-        AA = l->MatrixA * startx + ((l->MatrixA * xx) & ~63);
-        CC = l->MatrixC * startx + ((l->MatrixC * xx) & ~63);
-        if (!S9xCurRenderRegs->Mode7Repeat)
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8) & 0x3ff;
-                Y = ((CC + DD) >> 8) & 0x3ff;
-                M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), MATHS1_2, ADD_BRIGHTNESS, ((D + 7)))
-            }
-        }
-        else
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8);
-                Y = ((CC + DD) >> 8);
-                if (((X | Y) & ~0x3ff) == 0)
-                {
-                    M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                    b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                }
-                else
-                if (S9xCurRenderRegs->Mode7Repeat == 3)
-                    b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
-                else
-                    continue;
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), MATHS1_2, ADD_BRIGHTNESS, ((D + 7)))
-            }
-        }
-    }
+	tile_mode7_bg1(Left, Right, D, M7_ADDS12);
 }
 
 static void DrawMode7BG1Sub_Normal1x1 (uint32_t Left, uint32_t Right, int D)
 {
-    struct SLineMatrixData *l;
-    uint32_t x, Line, Offset;
-    int aa, cc, startx;
-    GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
-    if ((S9xRenderFillRAM(0x2130) & 1))
-    {
-        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
-            S9xBuildDirectColourMaps();
-        GFX.RealScreenColors = DirectColourMaps[0];
-    }
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    Offset = S9xCurRenderRegs->StartY * S9xCurRenderRegs->PPL;
-    l = &LineMatrixData[S9xCurRenderRegs->StartY];
-    for ( Line = S9xCurRenderRegs->StartY; Line <= S9xCurRenderRegs->EndY; Line++, Offset += S9xCurRenderRegs->PPL, l++)
-    {
-        int AA, BB, CC, DD, xx, yy;
-        int32_t HOffset = M7_SEXT_13(l->M7HOFS);
-        int32_t VOffset = M7_SEXT_13(l->M7VOFS);
-        int32_t CentreX = M7_SEXT_13(l->CentreX);
-        int32_t CentreY = M7_SEXT_13(l->CentreY);
-        uint8_t Pix;
-        uint8_t starty = Line + 1;
-        if (S9xCurRenderRegs->Mode7VFlip)
-            starty ^= 0xff;
-        yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
-        if (S9xCurRenderRegs->Mode7HFlip)
-        {
-            startx = Right - 1;
-            aa = -l->MatrixA;
-            cc = -l->MatrixC;
-        }
-        else
-        {
-            startx = Left;
-            aa = l->MatrixA;
-            cc = l->MatrixC;
-        }
-        xx = CLIP_10_BIT_SIGNED(HOffset - CentreX);
-        AA = l->MatrixA * startx + ((l->MatrixA * xx) & ~63);
-        CC = l->MatrixC * startx + ((l->MatrixC * xx) & ~63);
-        if (!S9xCurRenderRegs->Mode7Repeat)
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8) & 0x3ff;
-                Y = ((CC + DD) >> 8) & 0x3ff;
-                M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), REGMATH, SUB, ((D + 7)))
-            }
-        }
-        else
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8);
-                Y = ((CC + DD) >> 8);
-                if (((X | Y) & ~0x3ff) == 0)
-                {
-                    M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                    b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                }
-                else
-                if (S9xCurRenderRegs->Mode7Repeat == 3)
-                    b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
-                else
-                    continue;
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), REGMATH, SUB, ((D + 7)))
-            }
-        }
-    }
+	tile_mode7_bg1(Left, Right, D, M7_SUB);
 }
 
 static void DrawMode7BG1SubF1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
 {
-    struct SLineMatrixData *l;
-    uint32_t x, Line, Offset;
-    int aa, cc, startx;
-    GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
-    if ((S9xRenderFillRAM(0x2130) & 1))
-    {
-        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
-            S9xBuildDirectColourMaps();
-        GFX.RealScreenColors = DirectColourMaps[0];
-    }
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    Offset = S9xCurRenderRegs->StartY * S9xCurRenderRegs->PPL;
-    l = &LineMatrixData[S9xCurRenderRegs->StartY];
-    for ( Line = S9xCurRenderRegs->StartY; Line <= S9xCurRenderRegs->EndY; Line++, Offset += S9xCurRenderRegs->PPL, l++)
-    {
-        int AA, BB, CC, DD, xx, yy;
-        int32_t HOffset = M7_SEXT_13(l->M7HOFS);
-        int32_t VOffset = M7_SEXT_13(l->M7VOFS);
-        int32_t CentreX = M7_SEXT_13(l->CentreX);
-        int32_t CentreY = M7_SEXT_13(l->CentreY);
-        uint8_t Pix;
-        uint8_t starty = Line + 1;
-        if (S9xCurRenderRegs->Mode7VFlip)
-            starty ^= 0xff;
-        yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
-        if (S9xCurRenderRegs->Mode7HFlip)
-        {
-            startx = Right - 1;
-            aa = -l->MatrixA;
-            cc = -l->MatrixC;
-        }
-        else
-        {
-            startx = Left;
-            aa = l->MatrixA;
-            cc = l->MatrixC;
-        }
-        xx = CLIP_10_BIT_SIGNED(HOffset - CentreX);
-        AA = l->MatrixA * startx + ((l->MatrixA * xx) & ~63);
-        CC = l->MatrixC * startx + ((l->MatrixC * xx) & ~63);
-        if (!S9xCurRenderRegs->Mode7Repeat)
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8) & 0x3ff;
-                Y = ((CC + DD) >> 8) & 0x3ff;
-                M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), MATHF1_2, SUB, ((D + 7)))
-            }
-        }
-        else
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8);
-                Y = ((CC + DD) >> 8);
-                if (((X | Y) & ~0x3ff) == 0)
-                {
-                    M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                    b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                }
-                else
-                if (S9xCurRenderRegs->Mode7Repeat == 3)
-                    b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
-                else
-                    continue;
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), MATHF1_2, SUB, ((D + 7)))
-            }
-        }
-    }
+	tile_mode7_bg1(Left, Right, D, M7_SUBF12);
 }
 
 static void DrawMode7BG1SubS1_2_Normal1x1 (uint32_t Left, uint32_t Right, int D)
 {
-    struct SLineMatrixData *l;
-    uint32_t x, Line, Offset;
-    int aa, cc, startx;
-    GFX.RealScreenColors = S9xCurRenderRegs->ScreenColors;
-    if ((S9xRenderFillRAM(0x2130) & 1))
-    {
-        if (DirectColourBrightness != S9xCurRenderRegs->Brightness)
-            S9xBuildDirectColourMaps();
-        GFX.RealScreenColors = DirectColourMaps[0];
-    }
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    Offset = S9xCurRenderRegs->StartY * S9xCurRenderRegs->PPL;
-    l = &LineMatrixData[S9xCurRenderRegs->StartY];
-    for ( Line = S9xCurRenderRegs->StartY; Line <= S9xCurRenderRegs->EndY; Line++, Offset += S9xCurRenderRegs->PPL, l++)
-    {
-        int AA, BB, CC, DD, xx, yy;
-        int32_t HOffset = M7_SEXT_13(l->M7HOFS);
-        int32_t VOffset = M7_SEXT_13(l->M7VOFS);
-        int32_t CentreX = M7_SEXT_13(l->CentreX);
-        int32_t CentreY = M7_SEXT_13(l->CentreY);
-        uint8_t Pix;
-        uint8_t starty = Line + 1;
-        if (S9xCurRenderRegs->Mode7VFlip)
-            starty ^= 0xff;
-        yy = CLIP_10_BIT_SIGNED(VOffset - CentreY);
-        BB = ((l->MatrixB * starty) & ~63) + ((l->MatrixB * yy) & ~63) + (CentreX * 256);
-        DD = ((l->MatrixD * starty) & ~63) + ((l->MatrixD * yy) & ~63) + (CentreY * 256);
-        if (S9xCurRenderRegs->Mode7HFlip)
-        {
-            startx = Right - 1;
-            aa = -l->MatrixA;
-            cc = -l->MatrixC;
-        }
-        else
-        {
-            startx = Left;
-            aa = l->MatrixA;
-            cc = l->MatrixC;
-        }
-        xx = CLIP_10_BIT_SIGNED(HOffset - CentreX);
-        AA = l->MatrixA * startx + ((l->MatrixA * xx) & ~63);
-        CC = l->MatrixC * startx + ((l->MatrixC * xx) & ~63);
-        if (!S9xCurRenderRegs->Mode7Repeat)
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8) & 0x3ff;
-                Y = ((CC + DD) >> 8) & 0x3ff;
-                M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), MATHS1_2, SUB, ((D + 7)))
-            }
-        }
-        else
-        {
-            for ( x = Left; x < Right; x++, AA += aa, CC += cc)
-            {
-                int X, Y;
-                uint8_t b; uint32_t M7tn;
-                X = ((AA + BB) >> 8);
-                Y = ((CC + DD) >> 8);
-                if (((X | Y) & ~0x3ff) == 0)
-                {
-                    M7tn = Mode7TileMap[((Y & ~7) << 4) + (X >> 3)];
-                    b = Mode7Gfx[(M7tn << 6) + ((Y & 7) << 3) + (X & 7)];
-                }
-                else
-                if (S9xCurRenderRegs->Mode7Repeat == 3)
-                    b = Mode7Gfx[((Y & 7) << 3) + (X & 7)];
-                else
-                    continue;
-                M7N_PIXEL_N1x1(x, Pix = (b & 0xff), MATHS1_2, SUB, ((D + 7)))
-            }
-        }
-    }
+	tile_mode7_bg1(Left, Right, D, M7_SUBS12);
+}
+
+static void DrawMode7BG1AddBrightness_Normal1x1 (uint32_t Left, uint32_t Right, int D)
+{
+	tile_mode7_bg1(Left, Right, D, M7_ADDB);
+}
+
+static void DrawMode7BG1AddS1_2Brightness_Normal1x1 (uint32_t Left, uint32_t Right, int D)
+{
+	tile_mode7_bg1(Left, Right, D, M7_ADDS12B);
 }
 
 static void (*Renderers_DrawMode7BG1Normal1x1[9]) (uint32_t, uint32_t, int) =

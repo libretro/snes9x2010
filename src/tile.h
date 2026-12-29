@@ -188,6 +188,8 @@ void S9xSelectTileConverter (int, uint8_t, uint8_t, uint8_t);
 void S9xSelectTileConverter_Depth8 (void);
 void S9xSelectTileConverter_Depth4 (void);
 void S9xSelectTileConverter_Depth2 (void);
+/* A flag for each KB of VRAM that is written, for this to look at. */
+extern uint8_t	S9xMode7Stale[64];
 void S9xMode7DeinterleaveVRAM (void);
 
 #endif

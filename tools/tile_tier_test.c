@@ -3,7 +3,7 @@
  * The hires backdrop and the 256 pixel one, on SSE2 and on NEON, against a
  * pixel at a time; then a hires tile with nothing in one half of its pixels, which
  * must not hide the other; then a wide mosaic block at the end of a line; then a
- * whole tile against its two halves; then the run-time selected tile renderers.
+ * whole tile against its two halves; then Mode 7 against a pixel at a time; then the run-time selected tile renderers.
  *
  * On x86 the core carries tile renderers for SSSE3, SSE4.1, AVX2 and
  * AVX-512 and picks one set when it starts (S9xInstallTileRenderers in
@@ -451,6 +451,175 @@ static int test_clipped(uint16_t *palette)
    return 0;
 }
 
+/* The colour math of a pixel, by the number the tables of renderers have. */
+static uint16_t blend(unsigned kind, uint16_t c, uint16_t sub, uint8_t sd)
+{
+   const uint16_t fixed = GFX.FixedColour, other = (sd & 0x20) ? sub : fixed;
+
+   /* clipped to black nothing is halved, and neither is it with the fixed
+    * colour where the subscreen would be */
+   if (GFX.ClipColors)
+      kind = kind == 2 ? 9 : kind == 5 ? 10 : kind == 3 ? 1 : kind == 6 ? 4 : kind == 8 ? 7 : kind;
+   else if (!(sd & 0x20))
+      kind = kind == 3 ? 9 : kind == 6 ? 10 : kind == 8 ? 7 : kind;
+   switch (kind)
+   {
+      case 0:  return c;
+      case 1:  return COLOR_ADD(c, other);
+      case 2:  return COLOR_ADD1_2(c, fixed);
+      case 3:
+      case 8:  return COLOR_ADD1_2(c, sub);
+      case 4:  return COLOR_SUB(c, other);
+      case 5:  return COLOR_SUB1_2(c, fixed);
+      case 6:  return COLOR_SUB1_2(c, sub);
+      case 7:  return COLOR_ADD_BRIGHTNESS(c, other);
+      case 9:  return COLOR_ADD(c, fixed);
+      default: return COLOR_SUB(c, fixed);
+   }
+}
+
+/* Mode 7 by the rules, a pixel at a time and out of VRAM. */
+static void mode7_reference(uint32_t left, uint32_t right, int depths, unsigned kind)
+{
+   uint32_t line, x, Offset = regs.StartY * regs.PPL;
+
+   for (line = regs.StartY; line <= regs.EndY; line++, Offset += regs.PPL)
+   {
+      const struct SLineMatrixData *l = &LineMatrixData[line];
+      const int cx = M7_SEXT_13(l->CentreX), cy = M7_SEXT_13(l->CentreY);
+      const int y  = (regs.Mode7VFlip ? 255 - (int) (line + 1) : (int) (line + 1)) & 0xff;
+      int xx = M7_SEXT_13(l->M7HOFS) - cx, yy = M7_SEXT_13(l->M7VOFS) - cy;
+
+      xx = CLIP_10_BIT_SIGNED(xx);
+      yy = CLIP_10_BIT_SIGNED(yy);
+      for (x = left; x < right; x++)
+      {
+         /* flipped, the window is gone through from its other end */
+         const int at = regs.Mode7HFlip ? (int) (right - 1 - (x - left)) : (int) x;
+         int a = (l->MatrixA * at + ((l->MatrixA * xx) & ~63) + ((l->MatrixB * y) & ~63)
+               + ((l->MatrixB * yy) & ~63) + cx * 256) >> 8;
+         int c = (l->MatrixC * at + ((l->MatrixC * xx) & ~63) + ((l->MatrixD * y) & ~63)
+               + ((l->MatrixD * yy) & ~63) + cy * 256) >> 8;
+         const int outside = ((a | c) & ~0x3ff) != 0;
+         const int z = depths + 7;
+         unsigned tile;
+         uint8_t Pix;
+
+         if (outside && regs.Mode7Repeat && regs.Mode7Repeat != 3)
+            continue;
+         a   &= 0x3ff;
+         c   &= 0x3ff;
+         tile = (outside && regs.Mode7Repeat) ? 0 : Memory.VRAM[((c >> 3) * 128 + (a >> 3)) * 2];
+         Pix  = Memory.VRAM[(tile * 64 + (c & 7) * 8 + (a & 7)) * 2 + 1];
+         if (Pix && z > GFX.DB[Offset + x])
+         {
+            GFX.S[Offset + x]  = blend(kind, GFX.ScreenColors[Pix], subs[Offset + x], subz[Offset + x]);
+            GFX.DB[Offset + x] = (uint8_t) z;
+         }
+      }
+   }
+}
+
+/* The matrix is anything, or like a floor's or a turned picture's, so that lines
+ * are in the map, pass through a corner of it, or miss it on either side.  VRAM
+ * is written to in between, as the game would. */
+static int test_mode7(uint16_t *palette)
+{
+   static uint8_t vram[0x10000];
+   unsigned round, i, k;
+
+   Memory.VRAM = vram;
+   memset(S9xMode7Stale, TRUE, sizeof(S9xMode7Stale));
+   for (round = 0; round < T_ROUNDS / 2; round++)
+   {
+      const uint32_t left = (rnd() & 1) ? 0 : rnd() % 256;
+      const uint32_t right = (rnd() & 1) ? 256 : left + rnd() % (257 - left);
+      const int depths = (rnd() & 1) ? 32 : 0;
+      const int range = 1 << (4 + rnd() % 12);
+
+      if ((round % 64) == 0)
+      {
+         for (i = 0; i < 256; i++)
+            palette[i] = (uint16_t) rnd();
+         k = rnd() & 0x1f;
+         for (i = 0; i < 64; i++)
+            brightness_cap[i] = (uint8_t) (i < k ? i : k);
+         k = rnd() & 3;
+         for (i = 0; i < 0x10000; i++)
+            vram[i] = (uint8_t) ((rnd() & 3) < k ? 0 : rnd());
+         memset(S9xMode7Stale, TRUE, sizeof(S9xMode7Stale));
+      }
+      for (i = rnd() % 20; i; i--)
+      {
+         k       = rnd() & 0xffff;
+         vram[k] = (uint8_t) rnd();
+         S9xMode7Stale[k >> 10] = TRUE;
+      }
+
+      regs.StartY      = rnd() % 4;
+      regs.EndY        = regs.StartY + rnd() % 4;
+      regs.Mode7HFlip  = rnd() & 1;
+      regs.Mode7VFlip  = rnd() & 1;
+      regs.Mode7Repeat = rnd() & 3;
+      for (i = 0; i < 8; i++)
+      {
+         struct SLineMatrixData *l = &LineMatrixData[i];
+
+         l->MatrixA = (short) (rnd() % (2 * range) - range);
+         l->MatrixB = (short) (rnd() % (2 * range) - range);
+         l->MatrixC = (short) ((rnd() & 1) ? 0 : rnd() % (2 * range) - range);
+         l->MatrixD = (short) (rnd() % (2 * range) - range);
+         if (!(rnd() & 7))
+            l->MatrixA = 0;
+         /* by whole pixels, so that one is at the very edge of the map */
+         if (!(rnd() & 3))
+         {
+            l->MatrixA &= ~255;
+            l->MatrixB &= ~255;
+            l->MatrixC &= ~255;
+            l->MatrixD &= ~255;
+         }
+         l->CentreX = (short) rnd();
+         l->CentreY = (short) rnd();
+         /* and all of a line in one column, by the edges */
+         if (!(rnd() & 15))
+         {
+            l->MatrixA = l->MatrixB = 0;
+            l->CentreX = (short) ((rnd() & 1) * 1024 - (rnd() & 1));
+         }
+         l->M7HOFS  = (short) ((rnd() & 1) ? rnd() : l->CentreX + rnd() % 1024);
+         l->M7VOFS  = (short) ((rnd() & 1) ? rnd() : l->CentreY + rnd() % 1024);
+      }
+      GFX.ClipColors   = 0;
+      GFX.ScreenColors = palette;
+      GFX.FixedColour  = (uint16_t) (rnd() & ~0x0020);
+      k                = rnd() % 9;
+      if (!(rnd() & 3))
+      {
+         GFX.ClipColors   = 1;
+         GFX.ScreenColors = BlackColourMap;
+      }
+
+      target(1);
+      mode7_reference(left, right, depths, k);
+      target(2);
+      S9xMode7DeinterleaveVRAM();
+      Renderers_DrawMode7BG1Normal1x1[k](left, right, depths);
+
+      if (differ())
+      {
+         printf("mode 7 FAIL: kind %u, round %u, %u to %u, repeat %u, flips %u %u\n", k, round,
+               (unsigned) left, (unsigned) right, (unsigned) regs.Mode7Repeat,
+               (unsigned) regs.Mode7HFlip, (unsigned) regs.Mode7VFlip);
+         return 1;
+      }
+   }
+
+   regs.StartY = regs.EndY = 0;
+   printf("mode 7 ok, %u pictures\n", (unsigned) T_ROUNDS / 2);
+   return 0;
+}
+
 int main(void)
 {
    uint16_t *palette;
@@ -494,6 +663,8 @@ int main(void)
       failed = test_mosaic_edge();
    if (!failed)
       failed = test_clipped(palette);
+   if (!failed)
+      failed = test_mode7(palette);
 #if defined(TILE_HAVE_X86_TIERS)
    if (!failed)
       failed = test_tiers(palette);
