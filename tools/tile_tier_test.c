@@ -807,6 +807,51 @@ static void mode7_reference(const struct m7_family *f, uint32_t left, uint32_t r
    }
 }
 
+/* What the smooth filter divides by the weight that is there, for every weight and
+ * the values on either side of where the quotient changes. */
+static int test_mode7_quotient(void)
+{
+#if defined(TILE_HAVE_SIMD)
+   uint32_t w, k, i;
+
+   for (w = 1; w <= 65536; w++)
+      for (k = 0; k < 32; k += 4)
+      {
+         uint16_t top[8], bot[8], out[8];
+         uint32_t v[8];
+
+         for (i = 0; i < 8; i++)
+         {
+            v[i]   = (k + i / 2) * w;
+            v[i]  -= (v[i] && (i & 1)) ? 1 : 0;
+            top[i] = (uint16_t) (v[i] >> 8);
+            bot[i] = (uint16_t) (v[i] & 0xff);
+         }
+         {
+#if defined(TILE_HAVE_SSE2)
+            const __m128 over = _mm_div_ps(_mm_set1_ps(1.0f), _mm_set1_ps((float) w));
+
+            _mm_storeu_si128((__m128i *) out, tile_mode7_part_sse2(_mm_loadu_si128((const __m128i *) top),
+                  _mm_loadu_si128((const __m128i *) bot), _mm_set1_epi16(256), _mm_set1_epi16(1), over, over));
+#else
+            const uint32x4_t by = vdupq_n_u32(w);
+            const float32x4_t over = vrecpeq_f32(vcvtq_f32_u32(by));
+
+            vst1q_u16(out, tile_mode7_part_neon(vld1q_u16(top), vld1q_u16(bot), vdupq_n_u16(256), vdupq_n_u16(1), by, by, over, over));
+#endif
+         }
+         for (i = 0; i < 8; i++)
+            if (out[i] != v[i] / w)
+            {
+               printf("mode 7 quotient FAIL: %u by %u is %u\n", (unsigned) v[i], (unsigned) w, (unsigned) out[i]);
+               return 1;
+            }
+      }
+   printf("mode 7 quotient ok\n");
+#endif
+   return 0;
+}
+
 /* The matrix is anything, or like a floor's or a turned picture's, so that lines
  * are in the map, pass through a corner of it, or miss it on either side.  VRAM
  * is written to in between, as the game would. */
@@ -963,6 +1008,8 @@ int main(void)
       failed = test_wide(palette);
    if (!failed)
       failed = test_mode7(palette);
+   if (!failed)
+      failed = test_mode7_quotient();
 #if defined(TILE_HAVE_X86_TIERS)
    if (!failed)
       failed = test_tiers(palette);

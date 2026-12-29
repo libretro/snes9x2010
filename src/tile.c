@@ -7682,6 +7682,24 @@ static void tile_mode7_fill4 (struct tile_mode7_corners *q, uint32_t at, int32_t
 }
 
 #if defined(TILE_HAVE_SSE2)
+/* The colours of eight pairs of pixels, the left ones and the right ones.  When the
+ * map is enlarged they are often the same pair. */
+static INLINE void tile_mode7_gather2_sse2 (const uint16_t *pal, __m128i pairs, __m128i *left, __m128i *right)
+{
+	const __m128i	first = _mm_shuffle_epi32(_mm_shufflelo_epi16(pairs, 0), 0);
+
+	if (_mm_movemask_epi8(_mm_cmpeq_epi8(pairs, first)) == 0xffff)
+	{
+		const unsigned	p = (unsigned) _mm_cvtsi128_si32(pairs);
+
+		*left  = _mm_set1_epi16((short) pal[p & 0xff]);
+		*right = _mm_set1_epi16((short) pal[(p >> 8) & 0xff]);
+		return;
+	}
+	*left  = tile_gather_sse2(pal, _mm_and_si128(pairs, _mm_set1_epi16(0xff)));
+	*right = tile_gather_sse2(pal, _mm_srli_epi16(pairs, 8));
+}
+
 /* l * (256 - f) + r * f in each channel, which stays below 1 << 13 */
 static INLINE void tile_mode7_mix_sse2 (__m128i out[3], const __m128i l[3], const __m128i r[3], __m128i f)
 {
@@ -7709,14 +7727,17 @@ static INLINE __m128i tile_mode7_far_sse2 (__m128i a, __m128i b)
 	return _mm_sub_epi16(_mm_max_epi16(a, b), _mm_min_epi16(a, b));
 }
 
-/* The same over sum, where some of the weight is of nothing.  All of these are exact
- * as floats, and no quotient is near enough to the next whole number to be rounded
- * to it. */
-static INLINE __m128i tile_mode7_part_sse2 (__m128i top, __m128i bot, __m128i f0, __m128i f, __m128 lo, __m128 hi)
+/* The same over sum, where some of the weight is of nothing, by one over it.  That
+ * and the product are rounded, by less than 1 / 262144 for a quotient of at most 31.
+ * One that is not whole is at least 1 / 65536 below the next that is, so that half
+ * of that sets it right whichever way it is off. */
+static INLINE __m128i tile_mode7_part_sse2 (__m128i top, __m128i bot, __m128i f0, __m128i f, __m128 over_lo, __m128 over_hi)
 {
+	const __m128	up = _mm_set1_ps(1.0f / 131072.0f);
+
 	return _mm_packs_epi32(
-		_mm_cvttps_epi32(_mm_div_ps(_mm_cvtepi32_ps(_mm_madd_epi16(_mm_unpacklo_epi16(top, bot), _mm_unpacklo_epi16(f0, f))), lo)),
-		_mm_cvttps_epi32(_mm_div_ps(_mm_cvtepi32_ps(_mm_madd_epi16(_mm_unpackhi_epi16(top, bot), _mm_unpackhi_epi16(f0, f))), hi)));
+		_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(_mm_madd_epi16(_mm_unpacklo_epi16(top, bot), _mm_unpacklo_epi16(f0, f))), over_lo), up)),
+		_mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(_mm_cvtepi32_ps(_mm_madd_epi16(_mm_unpackhi_epi16(top, bot), _mm_unpackhi_epi16(f0, f))), over_hi), up)));
 }
 
 /* (top * (256 - f) + bot * f) >> 16 */
@@ -7727,6 +7748,25 @@ static INLINE __m128i tile_mode7_rows_sse2 (__m128i top, __m128i bot, __m128i f0
 		_mm_srli_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(top, bot), _mm_unpackhi_epi16(f0, f)), 16));
 }
 #elif defined(TILE_HAVE_NEON)
+/* The colours of eight pairs of pixels, the left ones and the right ones.  When the
+ * map is enlarged they are often the same pair. */
+static INLINE uint16x8x2_t tile_mode7_gather2_neon (const uint16_t *pal, uint8x8_t left, uint8x8_t right)
+{
+	uint16x8x2_t	c;
+
+	if (!tile_any_neon(vorr_u8(veor_u8(left, vdup_lane_u8(left, 0)), veor_u8(right, vdup_lane_u8(right, 0)))))
+	{
+		c.val[0] = vdupq_n_u16(pal[vget_lane_u8(left, 0)]);
+		c.val[1] = vdupq_n_u16(pal[vget_lane_u8(right, 0)]);
+	}
+	else
+	{
+		c.val[0] = tile_gather_neon(pal, left);
+		c.val[1] = tile_gather_neon(pal, right);
+	}
+	return c;
+}
+
 static INLINE uint16x8x3_t tile_mode7_split_neon (uint16x8_t c)
 {
 	const uint16x8_t	k1f = vdupq_n_u16(0x1f);
@@ -7807,7 +7847,8 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 		__m128i	d = _mm_add_epi16(kz, _mm_srli_epi16(_mm_and_si128(raw, kprio), 4));
 		const __m128i	level = _mm_cmpeq_epi16(tl, tr);
 		const __m128i	same  = _mm_cmpeq_epi8(t, b);
-		__m128i	out;
+		__m128i	out, tl0, tr0, xf, flat;
+		int	upper = TRUE;
 
 		if (_mm_movemask_epi8(_mm_and_si128(level, same)) == 0xffff)
 		{
@@ -7817,81 +7858,99 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 			_mm_storeu_si128((__m128i *) &col[x], tile_gather_sse2(pal, tl));
 			continue;
 		}
+		tl0 = _mm_cmpeq_epi16(tl, none);
+		tr0 = _mm_cmpeq_epi16(tr, none);
+		xf  = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *) &q->xf[x]), none);
 		if (smooth)
 		{
-			const __m128i	bl  = _mm_and_si128(b, klow), br = _mm_srli_epi16(b, 8);
-			const __m128i	tl0 = _mm_cmpeq_epi16(tl, none), tr0 = _mm_cmpeq_epi16(tr, none);
-			const __m128i	bl0 = _mm_cmpeq_epi16(bl, none), br0 = _mm_cmpeq_epi16(br, none);
+			const __m128i	yf  = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *) &q->yf[x]), none);
+			const __m128i	bl0 = _mm_cmpeq_epi16(_mm_and_si128(b, klow), none), br0 = _mm_cmpeq_epi16(_mm_srli_epi16(b, 8), none);
 			const __m128i	mixed = _mm_or_si128(_mm_or_si128(tl0, tr0), _mm_or_si128(bl0, br0));
-			const __m128i	xf   = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *) &q->xf[x]), none);
-			const __m128i	yf   = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *) &q->yf[x]), none);
-			const __m128i	yf0  = _mm_sub_epi16(k256, yf);
-			const __m128i	ctl  = tile_gather_sse2(pal, tl);
-			__m128i	vtl[3], vtr[3], vbl[3], vbr[3], top[3], bot[3], far, flat;
+			const int	some  = _mm_movemask_epi8(mixed);
 
-			/* what is transparent is black here */
-			tile_mode7_split_sse2(vtl, _mm_andnot_si128(tl0, ctl));
-			tile_mode7_split_sse2(vtr, _mm_andnot_si128(tr0, tile_gather_sse2(pal, tr)));
-			tile_mode7_split_sse2(vbl, _mm_andnot_si128(bl0, tile_gather_sse2(pal, bl)));
-			tile_mode7_split_sse2(vbr, _mm_andnot_si128(br0, tile_gather_sse2(pal, br)));
-			far = _mm_add_epi16(
-				_mm_add_epi16(_mm_add_epi16(tile_mode7_far_sse2(vtl[0], vbl[0]), tile_mode7_far_sse2(vtl[1], vbl[1])), tile_mode7_far_sse2(vtl[2], vbl[2])),
-				_mm_add_epi16(_mm_add_epi16(tile_mode7_far_sse2(vtr[0], vbr[0]), tile_mode7_far_sse2(vtr[1], vbr[1])), tile_mode7_far_sse2(vtr[2], vbr[2])));
-			far = _mm_cmpgt_epi16(far, kfar);
-			tile_mode7_mix_sse2(top, vtl, vtr, xf);
-			tile_mode7_mix_sse2(bot, vbl, vbr, xf);
-			out = tile_pick_sse2(far,
-				tile_mode7_join_sse2(_mm_srli_epi16(top[0], 8), _mm_srli_epi16(top[1], 8), _mm_srli_epi16(top[2], 8)),
-				tile_mode7_join_sse2(tile_mode7_rows_sse2(top[0], bot[0], yf0, yf), tile_mode7_rows_sse2(top[1], bot[1], yf0, yf),
-					tile_mode7_rows_sse2(top[2], bot[2], yf0, yf)));
-			flat = _mm_andnot_si128(mixed, _mm_and_si128(level, _mm_or_si128(far, _mm_cmpeq_epi16(same, _mm_set1_epi16(-1)))));
-			out  = tile_pick_sse2(flat, ctl, out);
-			if (_mm_movemask_epi8(mixed))
+			/* the same twice in both of the rows */
+			flat = _mm_and_si128(level, _mm_cmpeq_epi16(same, _mm_set1_epi16(-1)));
+			/* Right on the upper row that is all there is, as in the
+			   stable filter.  Only for one that is the same twice there
+			   and not below does it matter how far apart they are. */
+			upper = _mm_movemask_epi8(_mm_or_si128(_mm_cmpgt_epi16(yf, none), _mm_andnot_si128(_mm_or_si128(flat, mixed), level))) == 0;
+			if (!upper)
 			{
-				/* by the weight of those that are there */
-				const __m128i	xf0 = _mm_sub_epi16(k256, xf);
-				const __m128i	wt  = _mm_add_epi16(_mm_andnot_si128(tl0, xf0), _mm_andnot_si128(tr0, xf));
-				const __m128i	wb  = _mm_add_epi16(_mm_andnot_si128(bl0, xf0), _mm_andnot_si128(br0, xf));
-				const __m128i	wlo = _mm_madd_epi16(_mm_unpacklo_epi16(wt, wb), _mm_unpacklo_epi16(yf0, yf));
-				const __m128i	whi = _mm_madd_epi16(_mm_unpackhi_epi16(wt, wb), _mm_unpackhi_epi16(yf0, yf));
-				/* with 1 for none, as it is not drawn then */
-				const __m128i	zlo = _mm_cmpeq_epi32(wlo, none), zhi = _mm_cmpeq_epi32(whi, none);
-				const __m128	lo  = _mm_cvtepi32_ps(_mm_sub_epi32(wlo, zlo)), hi = _mm_cvtepi32_ps(_mm_sub_epi32(whi, zhi));
+				const __m128i	yf0 = _mm_sub_epi16(k256, yf);
+				__m128i	ctl, ctr, cbl, cbr, vtl[3], vtr[3], vbl[3], vbr[3], top[3], bot[3];
 
-				out = tile_pick_sse2(mixed, tile_mode7_join_sse2(tile_mode7_part_sse2(top[0], bot[0], yf0, yf, lo, hi),
-					tile_mode7_part_sse2(top[1], bot[1], yf0, yf, lo, hi), tile_mode7_part_sse2(top[2], bot[2], yf0, yf, lo, hi)), out);
-				d   = _mm_andnot_si128(_mm_packs_epi32(zlo, zhi), d);
+				/* what is transparent is black here */
+				tile_mode7_gather2_sse2(pal, t, &ctl, &ctr);
+				tile_mode7_gather2_sse2(pal, b, &cbl, &cbr);
+				tile_mode7_split_sse2(vtl, _mm_andnot_si128(tl0, ctl));
+				tile_mode7_split_sse2(vtr, _mm_andnot_si128(tr0, ctr));
+				tile_mode7_split_sse2(vbl, _mm_andnot_si128(bl0, cbl));
+				tile_mode7_split_sse2(vbr, _mm_andnot_si128(br0, cbr));
+				tile_mode7_mix_sse2(top, vtl, vtr, xf);
+				tile_mode7_mix_sse2(bot, vbl, vbr, xf);
+				out = none;
+				if (some != 0xffff)
+				{
+					__m128i	far = _mm_add_epi16(
+						_mm_add_epi16(_mm_add_epi16(tile_mode7_far_sse2(vtl[0], vbl[0]), tile_mode7_far_sse2(vtl[1], vbl[1])), tile_mode7_far_sse2(vtl[2], vbl[2])),
+						_mm_add_epi16(_mm_add_epi16(tile_mode7_far_sse2(vtr[0], vbr[0]), tile_mode7_far_sse2(vtr[1], vbr[1])), tile_mode7_far_sse2(vtr[2], vbr[2])));
+
+					far = _mm_cmpgt_epi16(far, kfar);
+					out = tile_pick_sse2(far,
+						tile_mode7_join_sse2(_mm_srli_epi16(top[0], 8), _mm_srli_epi16(top[1], 8), _mm_srli_epi16(top[2], 8)),
+						tile_mode7_join_sse2(tile_mode7_rows_sse2(top[0], bot[0], yf0, yf), tile_mode7_rows_sse2(top[1], bot[1], yf0, yf),
+							tile_mode7_rows_sse2(top[2], bot[2], yf0, yf)));
+					out = tile_pick_sse2(_mm_or_si128(flat, _mm_and_si128(level, far)), ctl, out);
+				}
+				if (some)
+				{
+					/* by the weight of those that are there */
+					const __m128i	xf0 = _mm_sub_epi16(k256, xf);
+					const __m128i	wt  = _mm_add_epi16(_mm_andnot_si128(tl0, xf0), _mm_andnot_si128(tr0, xf));
+					const __m128i	wb  = _mm_add_epi16(_mm_andnot_si128(bl0, xf0), _mm_andnot_si128(br0, xf));
+					const __m128i	wlo = _mm_madd_epi16(_mm_unpacklo_epi16(wt, wb), _mm_unpacklo_epi16(yf0, yf));
+					const __m128i	whi = _mm_madd_epi16(_mm_unpackhi_epi16(wt, wb), _mm_unpackhi_epi16(yf0, yf));
+					/* with 1 for none, as it is not drawn then */
+					const __m128i	zlo = _mm_cmpeq_epi32(wlo, none), zhi = _mm_cmpeq_epi32(whi, none);
+					const __m128	one = _mm_set1_ps(1.0f);
+					const __m128	lo  = _mm_div_ps(one, _mm_cvtepi32_ps(_mm_sub_epi32(wlo, zlo))), hi = _mm_div_ps(one, _mm_cvtepi32_ps(_mm_sub_epi32(whi, zhi)));
+
+					out = tile_pick_sse2(mixed, tile_mode7_join_sse2(tile_mode7_part_sse2(top[0], bot[0], yf0, yf, lo, hi),
+						tile_mode7_part_sse2(top[1], bot[1], yf0, yf, lo, hi), tile_mode7_part_sse2(top[2], bot[2], yf0, yf, lo, hi)), out);
+					d   = _mm_andnot_si128(_mm_packs_epi32(zlo, zhi), d);
+				}
 			}
-			_mm_storel_epi64((__m128i *) &dep[x], _mm_packus_epi16(d, d));
-			_mm_storeu_si128((__m128i *) &col[x], out);
 		}
 		else
+			flat = _mm_and_si128(level, _mm_cmpeq_epi16(_mm_cmpeq_epi8(b, none), none));
+		if (upper)
 		{
 			/* one that is transparent has the colour of the other, as only
 			   that counts, and there has to be some of it */
-			const __m128i	tl0 = _mm_cmpeq_epi16(tl, none), tr0 = _mm_cmpeq_epi16(tr, none);
-			const __m128i	il  = _mm_or_si128(tl, _mm_and_si128(tl0, tr));
-			const __m128i	ir  = _mm_or_si128(tr, _mm_and_si128(tr0, tl));
-			const __m128i	xf  = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *) &q->xf[x]), none);
-			const __m128i	cl  = tile_gather_sse2(pal, il);
-			const __m128i	flat = _mm_and_si128(level, _mm_cmpeq_epi16(_mm_cmpeq_epi8(b, none), none));
+			const __m128i	il = _mm_or_si128(tl, _mm_and_si128(tl0, tr));
+			const __m128i	ir = _mm_or_si128(tr, _mm_and_si128(tr0, tl));
+			__m128i	cl, cr;
 
 			if (_mm_movemask_epi8(_mm_cmpeq_epi16(il, ir)) == 0xffff)
+			{
+				cl  = tile_gather_sse2(pal, il);
 				out = _mm_and_si128(cl, _mm_set1_epi16((short) ~0x20));
+			}
 			else
 			{
 				__m128i	l[3], r[3];
 
+				tile_mode7_gather2_sse2(pal, _mm_or_si128(il, _mm_slli_epi16(ir, 8)), &cl, &cr);
 				tile_mode7_split_sse2(l, cl);
-				tile_mode7_split_sse2(r, tile_gather_sse2(pal, ir));
+				tile_mode7_split_sse2(r, cr);
 				tile_mode7_mix_sse2(l, l, r, xf);
 				out = tile_mode7_join_sse2(_mm_srli_epi16(l[0], 8), _mm_srli_epi16(l[1], 8), _mm_srli_epi16(l[2], 8));
 			}
 			out = tile_pick_sse2(flat, cl, out);
 			d   = _mm_andnot_si128(_mm_and_si128(tl0, _mm_or_si128(tr0, _mm_cmpeq_epi16(xf, none))), d);
-			_mm_storel_epi64((__m128i *) &dep[x], _mm_packus_epi16(d, d));
-			_mm_storeu_si128((__m128i *) &col[x], out);
 		}
+		_mm_storel_epi64((__m128i *) &dep[x], _mm_packus_epi16(d, d));
+		_mm_storeu_si128((__m128i *) &col[x], out);
 	}
 #elif defined(TILE_HAVE_NEON)
 	const uint8x8_t	kmask = vdup_n_u8(mask), none = vdup_n_u8(0);
@@ -7907,8 +7966,9 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 		const uint8x8_t	same  = vand_u8(vceq_u8(tl, bl), vceq_u8(tr, br));
 		/* a depth of 3 or 7, and 8 more by the top bit of the pixel */
 		uint8x8_t	d = vadd_u8(kz, vshr_n_u8(vand_u8(t.val[0], kprio), 4));
-		uint8x8_t	flat;
+		uint8x8_t	flat, tl0, tr0, part;
 		uint16x8_t	out;
+		int	upper = TRUE;
 
 		if (!tile_any_neon(vmvn_u8(vand_u8(level, same))))
 		{
@@ -7917,75 +7977,91 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 			vst1q_u16(&col[x], tile_gather_neon(pal, tl));
 			continue;
 		}
+		tl0  = vceq_u8(tl, none);
+		tr0  = vceq_u8(tr, none);
+		part = vld1_u8(&q->xf[x]);
 		if (smooth)
 		{
-			const uint16x8_t	tl0 = tile_wide_neon(vceq_u8(tl, none)), tr0 = tile_wide_neon(vceq_u8(tr, none));
-			const uint16x8_t	bl0 = tile_wide_neon(vceq_u8(bl, none)), br0 = tile_wide_neon(vceq_u8(br, none));
+			const uint8x8_t	below = vld1_u8(&q->yf[x]);
 			const uint8x8_t	mixed = vceq_u8(vmin_u8(vmin_u8(tl, tr), vmin_u8(bl, br)), none);
-			const uint16x8_t	xf  = vmovl_u8(vld1_u8(&q->xf[x])), yf = vmovl_u8(vld1_u8(&q->yf[x]));
-			const uint16x8_t	yf0 = vsubq_u16(vdupq_n_u16(256), yf);
-			const uint16x8_t	ctl = tile_gather_neon(pal, tl);
-			/* what is transparent is black here */
-			const uint16x8x3_t	vtl = tile_mode7_split_neon(vbicq_u16(ctl, tl0));
-			const uint16x8x3_t	vtr = tile_mode7_split_neon(vbicq_u16(tile_gather_neon(pal, tr), tr0));
-			const uint16x8x3_t	vbl = tile_mode7_split_neon(vbicq_u16(tile_gather_neon(pal, bl), bl0));
-			const uint16x8x3_t	vbr = tile_mode7_split_neon(vbicq_u16(tile_gather_neon(pal, br), br0));
-			const uint16x8x3_t	top = tile_mode7_mix_neon(vtl, vtr, xf);
-			const uint16x8x3_t	bot = tile_mode7_mix_neon(vbl, vbr, xf);
-			uint16x8_t	far;
 
-			far = vabdq_u16(vtl.val[0], vbl.val[0]);
-			far = vabaq_u16(far, vtl.val[1], vbl.val[1]);
-			far = vabaq_u16(far, vtl.val[2], vbl.val[2]);
-			far = vabaq_u16(far, vtr.val[0], vbr.val[0]);
-			far = vabaq_u16(far, vtr.val[1], vbr.val[1]);
-			far = vabaq_u16(far, vtr.val[2], vbr.val[2]);
-			far = vcgtq_u16(far, vdupq_n_u16(M7HR_VROW_THRESHOLD));
-			out = vbslq_u16(far,
-				tile_mode7_join_neon(vshrq_n_u16(top.val[0], 8), vshrq_n_u16(top.val[1], 8), vshrq_n_u16(top.val[2], 8)),
-				tile_mode7_join_neon(tile_mode7_rows_neon(top.val[0], bot.val[0], yf0, yf), tile_mode7_rows_neon(top.val[1], bot.val[1], yf0, yf),
-					tile_mode7_rows_neon(top.val[2], bot.val[2], yf0, yf)));
-			flat = vbic_u8(vand_u8(level, vorr_u8(same, vmovn_u16(far))), mixed);
-			out  = vbslq_u16(tile_wide_neon(flat), ctl, out);
-			if (tile_any_neon(mixed))
+			/* the same twice in both of the rows */
+			flat = vand_u8(level, same);
+			/* Right on the upper row that is all there is, as in the
+			   stable filter.  Only for one that is the same twice there
+			   and not below does it matter how far apart they are. */
+			upper = !tile_any_neon(vorr_u8(below, vbic_u8(level, vorr_u8(flat, mixed))));
+			if (!upper)
 			{
-				/* by the weight of those that are there */
-				const uint16x8_t	xf0 = vsubq_u16(vdupq_n_u16(256), xf);
-				const uint16x8_t	wt  = vaddq_u16(vbicq_u16(xf0, tl0), vbicq_u16(xf, tr0));
-				const uint16x8_t	wb  = vaddq_u16(vbicq_u16(xf0, bl0), vbicq_u16(xf, br0));
-				uint32x4_t	lo = vmlal_u16(vmull_u16(vget_low_u16(wt), vget_low_u16(yf0)), vget_low_u16(wb), vget_low_u16(yf));
-				uint32x4_t	hi = vmlal_u16(vmull_u16(vget_high_u16(wt), vget_high_u16(yf0)), vget_high_u16(wb), vget_high_u16(yf));
-				/* with 1 for none, as it is not drawn then */
-				const uint32x4_t	zlo = vceqq_u32(lo, vdupq_n_u32(0)), zhi = vceqq_u32(hi, vdupq_n_u32(0));
-				float32x4_t	olo, ohi;
+				const uint16x8_t	tl1 = tile_wide_neon(vmvn_u8(tl0)), tr1 = tile_wide_neon(vmvn_u8(tr0));
+				const uint16x8_t	bl1 = tile_wide_neon(vtst_u8(bl, bl)), br1 = tile_wide_neon(vtst_u8(br, br));
+				const uint16x8_t	xf  = vmovl_u8(part), yf = vmovl_u8(below);
+				const uint16x8_t	yf0 = vsubq_u16(vdupq_n_u16(256), yf);
+				const uint16x8x2_t	ct  = tile_mode7_gather2_neon(pal, tl, tr), cb = tile_mode7_gather2_neon(pal, bl, br);
+				/* what is transparent is black here */
+				const uint16x8x3_t	vtl = tile_mode7_split_neon(vandq_u16(ct.val[0], tl1));
+				const uint16x8x3_t	vtr = tile_mode7_split_neon(vandq_u16(ct.val[1], tr1));
+				const uint16x8x3_t	vbl = tile_mode7_split_neon(vandq_u16(cb.val[0], bl1));
+				const uint16x8x3_t	vbr = tile_mode7_split_neon(vandq_u16(cb.val[1], br1));
+				const uint16x8x3_t	top = tile_mode7_mix_neon(vtl, vtr, xf);
+				const uint16x8x3_t	bot = tile_mode7_mix_neon(vbl, vbr, xf);
 
-				lo  = vsubq_u32(lo, zlo);
-				hi  = vsubq_u32(hi, zhi);
-				olo = vrecpeq_f32(vcvtq_f32_u32(lo));
-				ohi = vrecpeq_f32(vcvtq_f32_u32(hi));
-				out = vbslq_u16(tile_wide_neon(mixed), tile_mode7_join_neon(tile_mode7_part_neon(top.val[0], bot.val[0], yf0, yf, lo, hi, olo, ohi),
-					tile_mode7_part_neon(top.val[1], bot.val[1], yf0, yf, lo, hi, olo, ohi),
-					tile_mode7_part_neon(top.val[2], bot.val[2], yf0, yf, lo, hi, olo, ohi)), out);
-				d   = vbic_u8(d, vmovn_u16(vcombine_u16(vmovn_u32(zlo), vmovn_u32(zhi))));
+				out = vdupq_n_u16(0);
+				if (tile_any_neon(vmvn_u8(mixed)))
+				{
+					uint16x8_t	far;
+
+					far = vabdq_u16(vtl.val[0], vbl.val[0]);
+					far = vabaq_u16(far, vtl.val[1], vbl.val[1]);
+					far = vabaq_u16(far, vtl.val[2], vbl.val[2]);
+					far = vabaq_u16(far, vtr.val[0], vbr.val[0]);
+					far = vabaq_u16(far, vtr.val[1], vbr.val[1]);
+					far = vabaq_u16(far, vtr.val[2], vbr.val[2]);
+					far = vcgtq_u16(far, vdupq_n_u16(M7HR_VROW_THRESHOLD));
+					out = vbslq_u16(far,
+						tile_mode7_join_neon(vshrq_n_u16(top.val[0], 8), vshrq_n_u16(top.val[1], 8), vshrq_n_u16(top.val[2], 8)),
+						tile_mode7_join_neon(tile_mode7_rows_neon(top.val[0], bot.val[0], yf0, yf), tile_mode7_rows_neon(top.val[1], bot.val[1], yf0, yf),
+							tile_mode7_rows_neon(top.val[2], bot.val[2], yf0, yf)));
+					out = vbslq_u16(tile_wide_neon(vorr_u8(flat, vand_u8(level, vmovn_u16(far)))), ct.val[0], out);
+				}
+				if (tile_any_neon(mixed))
+				{
+					/* by the weight of those that are there */
+					const uint16x8_t	xf0 = vsubq_u16(vdupq_n_u16(256), xf);
+					const uint16x8_t	wt  = vaddq_u16(vandq_u16(xf0, tl1), vandq_u16(xf, tr1));
+					const uint16x8_t	wb  = vaddq_u16(vandq_u16(xf0, bl1), vandq_u16(xf, br1));
+					uint32x4_t	lo = vmlal_u16(vmull_u16(vget_low_u16(wt), vget_low_u16(yf0)), vget_low_u16(wb), vget_low_u16(yf));
+					uint32x4_t	hi = vmlal_u16(vmull_u16(vget_high_u16(wt), vget_high_u16(yf0)), vget_high_u16(wb), vget_high_u16(yf));
+					/* with 1 for none, as it is not drawn then */
+					const uint32x4_t	zlo = vceqq_u32(lo, vdupq_n_u32(0)), zhi = vceqq_u32(hi, vdupq_n_u32(0));
+					float32x4_t	olo, ohi;
+
+					lo  = vsubq_u32(lo, zlo);
+					hi  = vsubq_u32(hi, zhi);
+					olo = vrecpeq_f32(vcvtq_f32_u32(lo));
+					ohi = vrecpeq_f32(vcvtq_f32_u32(hi));
+					out = vbslq_u16(tile_wide_neon(mixed), tile_mode7_join_neon(tile_mode7_part_neon(top.val[0], bot.val[0], yf0, yf, lo, hi, olo, ohi),
+						tile_mode7_part_neon(top.val[1], bot.val[1], yf0, yf, lo, hi, olo, ohi),
+						tile_mode7_part_neon(top.val[2], bot.val[2], yf0, yf, lo, hi, olo, ohi)), out);
+					d   = vbic_u8(d, vmovn_u16(vcombine_u16(vmovn_u32(zlo), vmovn_u32(zhi))));
+				}
 			}
-			vst1_u8(&dep[x], d);
-			vst1q_u16(&col[x], out);
 		}
 		else
+			flat = vbic_u8(level, vceq_u8(vmin_u8(bl, br), none));
+		if (upper)
 		{
 			/* one that is transparent has the colour of the other, as only
 			   that counts, and there has to be some of it */
-			const uint8x8_t	tl0 = vceq_u8(tl, none), tr0 = vceq_u8(tr, none);
-			const uint8x8_t	xf  = vld1_u8(&q->xf[x]);
-			const uint16x8_t	cl  = tile_gather_neon(pal, vorr_u8(tl, vand_u8(tl0, tr)));
-			const uint16x8_t	cr  = tile_gather_neon(pal, vorr_u8(tr, vand_u8(tr0, tl)));
-			const uint16x8x3_t	v   = tile_mode7_mix_neon(tile_mode7_split_neon(cl), tile_mode7_split_neon(cr), vmovl_u8(xf));
+			const uint16x8x2_t	c = tile_mode7_gather2_neon(pal, vorr_u8(tl, vand_u8(tl0, tr)), vorr_u8(tr, vand_u8(tr0, tl)));
+			const uint16x8x3_t	v = tile_mode7_mix_neon(tile_mode7_split_neon(c.val[0]), tile_mode7_split_neon(c.val[1]), vmovl_u8(part));
 
-			out  = tile_mode7_join_neon(vshrq_n_u16(v.val[0], 8), vshrq_n_u16(v.val[1], 8), vshrq_n_u16(v.val[2], 8));
-			flat = vbic_u8(level, vceq_u8(vmin_u8(bl, br), none));
-			vst1_u8(&dep[x], vbic_u8(d, vand_u8(tl0, vorr_u8(tr0, vceq_u8(xf, none)))));
-			vst1q_u16(&col[x], vbslq_u16(tile_wide_neon(flat), cl, out));
+			out = tile_mode7_join_neon(vshrq_n_u16(v.val[0], 8), vshrq_n_u16(v.val[1], 8), vshrq_n_u16(v.val[2], 8));
+			out = vbslq_u16(tile_wide_neon(flat), c.val[0], out);
+			d   = vbic_u8(d, vand_u8(tl0, vorr_u8(tr0, vceq_u8(part, none))));
 		}
+		vst1_u8(&dep[x], d);
+		vst1q_u16(&col[x], out);
 	}
 #else
 	for (x = Left; x < Right; x++)
