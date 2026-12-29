@@ -331,6 +331,14 @@ S9X_ACCESS_INLINE void s9x_write_3word (void *s, uint32_t d)
 #define S9X_NOINLINE
 #endif
 
+/* The same for what does run often: it is not made small, and neither is what
+ * calls it */
+#if defined(__GNUC__)
+#define S9X_NOINLINE_HOT	__attribute__((noinline))
+#else
+#define S9X_NOINLINE_HOT	S9X_NOINLINE
+#endif
+
 /* For a few instructions that GCC would rather call than repeat */
 #if defined(__GNUC__)
 #define S9X_ALWAYS_INLINE	INLINE __attribute__((always_inline))

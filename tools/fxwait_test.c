@@ -1,7 +1,8 @@
 /* The SuperFX goes round a loop that waits for the CPU only once or twice, and
  * takes the time for the others off.  Here are loops of any instructions, most
  * of which only look at RAM, and some that write to it or count: each is run
- * with and without that, for any length of time, and has to end the same.
+ * with and without that, for any length of time, and has to end the same.  Some
+ * count the rounds in a register, and others fill RAM.
  *
  * It also waits when an instruction needs the ROM or the RAM while the SNES has
  * it.  Which do is found out here by running each with something else in there.
@@ -108,6 +109,68 @@ static int put_count (uint8_t *at)
 	return 13;
 }
 
+/* Waits for either of two places in RAM and counts, or nearly so. */
+static int put_wait (uint8_t *at)
+{
+	const uint32_t	r = rnd(12);
+	int	n = 0, k;
+
+	for (k = 1 + rnd(2); k; k--)
+	{
+		const uint32_t	to = rnd(12);
+
+		if (rnd(3))
+			at[n++] = 0xd0 | (rnd(16) ? r : rnd(12));
+		at[n++] = 0x3d;
+		at[n++] = (rnd(2) ? 0xf0 : 0xa0) | to;
+		at[n++] = (uint8_t) (rnd(8) * 2);
+		if ((at[n - 2] & 0xf0) == 0xf0)
+			at[n++] = 0x10;
+		if (rnd(8))
+			at[n++] = 0x20 | (rnd(16) ? to : rnd(12));
+		at[n++] = 0xb0 | (rnd(16) ? to : rnd(12));
+		if (rnd(3) == 0)
+			at[n++] = 0xd0 | r;
+		if (k > 1)
+		{
+			at[n++] = 0x06 + rnd(10);
+			at[n++] = (uint8_t) rnd(3);
+			at[n++] = 0x01;
+		}
+	}
+	return n;
+}
+
+/* stw (rn); inc rn; loop; inc rn, or nearly so, from any of the four. */
+static void fill (void)
+{
+	const uint32_t	r = 1 + rnd(10);
+	const uint32_t	at = rnd(200);
+
+	memset(code, 0x01, 256);
+	code[at]     = 0x30 | r;
+	code[at + 1] = 0xd0 | r;
+	code[at + 2] = 0x3c;
+	code[at + 3] = 0xd0 | r;
+	if (!rnd(6))
+		code[at + rnd(4)] = rnd(2) ? 0xd0 | rnd(12) : 0x30 | rnd(12);
+	R13 = at;
+	R12 = rnd(4) ? rnd(300) : rnd(0x10000);
+	R15 = at + rnd(5);
+	if (rnd(2))
+		R0 = rnd(256) * 0x101;
+	if (rnd(8))
+		GSU.avReg[r] &= ~1;
+	if (!rnd(8))
+		GSU.vStatusReg |= 0x100 << rnd(2);
+	if (!rnd(8))
+		GSU.vStatusReg |= FLG_B;
+	if (!rnd(8))
+		GSU.pvSreg = &GSU.avReg[rnd(12)];
+	if (!rnd(8))
+		GSU.pvDreg = &GSU.avReg[rnd(12)];
+}
+
 static void plain (int32_t left, const uint8_t *cycles)
 {
 	uint32_t	idx, status;
@@ -197,8 +260,8 @@ int main (int argc, char **argv)
 {
 	const int	programs = argc > 1 ? atoi(argv[1]) : 200000;
 	static struct FxRegs_s	start, end;
-	uint32_t	skipped = 0;
-	int	i, k, n, from;
+	uint32_t	skipped = 0, counted = 0, filled = 0;
+	int	i, k, n, from, fills;
 
 	fx_initCycleTable();
 	GSU.pvRegisters = registers;
@@ -235,6 +298,8 @@ int main (int argc, char **argv)
 		   further on, with one more behind it */
 		memset(code, 0x01, 256);
 		n = rnd(8) ? 0 : put_count(code);
+		if (!n && !rnd(3))
+			n = put_wait(code);
 		for (k = n ? 0 : 1 + rnd(7); k; k--)
 			n += put(code + n);
 		from     = rnd(4) ? 0 : rnd(n);
@@ -245,10 +310,17 @@ int main (int argc, char **argv)
 		GSU = start;
 		GSU.pvSreg = GSU.pvDreg = &R0;
 		for (k = 0; k < 15; k++)
+		{
+			/* or a place that is read, or soon another sign when counted */
 			GSU.avReg[k] = rnd(3) ? rnd(0x10000) : 0x1000 + rnd(16);
+			if (!rnd(3))
+				GSU.avReg[k] = (rnd(2) ? 0x8000 : 0x10000) - 1 - rnd(60);
+		}
 		R15            = rnd(n);
-		GSU.vPipe      = code[R15];
 		GSU.vStatusReg = FLG_G;
+		if ((fills = !rnd(4)))
+			fill();
+		GSU.vPipe      = code[R15];
 		GSU.vZero      = rnd(2);
 		GSU.vSign      = rnd(2) << 15;
 		GSU.vCarry     = rnd(2);
@@ -267,8 +339,15 @@ int main (int argc, char **argv)
 			memcpy(ram,  ram_kept,  sizeof(ram));
 			memcpy(code, code_kept, 256);
 
-			left     = fx_skipWait(time, cycles);
-			skipped += time - left > 200;
+			for (k = 0; k < 14 && end.avReg[k] == was.avReg[k]; k++)
+				;
+			left     = fx_skipRounds(time, cycles);
+			if (time - left > 200)
+			{
+				skipped++;
+				counted += !fills && k < 14;
+				filled  += fills;
+			}
 			while (left > 0 && ((status = GSU.vStatusReg) & FLG_G))
 				FX_STEP(status);
 
@@ -282,11 +361,11 @@ int main (int argc, char **argv)
 			}
 		}
 	}
-	if (skipped < (uint32_t) programs / 100)
+	if (skipped < (uint32_t) programs / 100 || counted < (uint32_t) programs / 200 || filled < (uint32_t) programs / 100)
 	{
-		printf("FAIL only %u of them waited\n", (unsigned) skipped);
+		printf("FAIL only %u of them waited, %u and counted, %u filled\n", (unsigned) skipped, (unsigned) counted, (unsigned) filled);
 		return 1;
 	}
-	printf("ok: %d programs, %u waited\n", programs, (unsigned) skipped);
+	printf("ok: %d programs, %u waited or filled, %u of them counted, %u filled\n", programs, (unsigned) skipped, (unsigned) counted, (unsigned) filled);
 	return 0;
 }

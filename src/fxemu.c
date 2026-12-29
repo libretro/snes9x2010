@@ -4881,19 +4881,67 @@ static int fx_onlyReads (uint32_t idx)
 }
 
 #define FX_WAIT_STEPS 16
+#define FX_WAIT_B     0x400     /* with the B flag, next to the opcode's index */
+
+/* Is counting in this register all that these instructions do with it?  They
+ * are one round of a loop.  Returns 0 if not, 1 if the flags of the last INC
+ * are gone at the end of the round, or 2 if they are still there. */
+static int fx_onlyCounts (const uint16_t *steps, int n, uint32_t reg)
+{
+	int	i, flags = FALSE;
+
+	/* twice, for what one round leaves to the next */
+	for (i = 0; i < n * 2; i++)
+	{
+		const uint32_t	step = steps[i < n ? i : i - n];
+		const uint32_t	op = step & 0xff, r = op & 15;
+
+		if (op == 0xd0 + reg)                               /* inc */
+		{
+			flags = TRUE;
+			continue;
+		}
+		if (op == 0x01 || (op >= 0x3d && op <= 0x3f))       /* nop, alt */
+			continue;
+		if (op >= 0x05 && op <= 0x0f)                       /* branches */
+		{
+			if (flags && op >= 0x06 && op <= 0x0b)          /* on S or Z */
+				return 0;
+			continue;
+		}
+		if (r == reg || r >= 14)
+			return 0;
+		switch (op >> 4)
+		{
+			case 0x1:                                       /* to, move */
+			case 0x2:                                       /* with */
+			case 0xa:                                       /* ibt, lms */
+			case 0xf:                                       /* iwt, lm */
+				break;
+			case 0xb:                                       /* from, moves */
+				if (step & FX_WAIT_B)
+					flags = FALSE;
+				break;
+			default:
+				return 0;
+		}
+	}
+	return flags ? 2 : 1;
+}
 
 /* A program that waits for the CPU goes round a few instructions that look at
  * RAM, and until the CPU has its turn nothing in there changes.  If one round
  * leaves everything as it was, so do the others that there is time for, and
- * they only take time. */
+ * they only take time.  It may count the rounds in a register. */
 static int32_t fx_skipWait (int32_t left, const uint8_t *cycles)
 {
 	const size_t	bytes = offsetof(struct FxRegs_s, vErrorCode);
 	uint8_t	before[offsetof(struct FxRegs_s, vErrorCode)];
+	uint16_t	steps[FX_WAIT_STEPS];
 	const uint32_t	pc = R15;
-	uint32_t	idx;
-	int32_t	round;
-	int	i;
+	uint32_t	idx, sign, zero, reg, was, now;
+	int32_t	round, rounds;
+	int	i, n, counts = 0, same;
 
 	for (i = 0; i < FX_WAIT_STEPS && left > 0 && TF(G); i++)
 	{
@@ -4905,21 +4953,116 @@ static int32_t fx_skipWait (int32_t left, const uint8_t *cycles)
 		return left;
 
 	memcpy(before, &GSU, bytes);
+	sign  = GSU.vSign;
+	zero  = GSU.vZero;
 	round = left;
-	for (i = 0; i < FX_WAIT_STEPS && left > 0 && TF(G); i++)
+	for (n = 0; n < FX_WAIT_STEPS && left > 0 && TF(G); )
 	{
 		const int	reads = fx_onlyReads((GSU.vStatusReg & 0x300) | (uint32_t) PIPE);
 
+		steps[n] = TF(B) ? FX_WAIT_B : 0;
 		FX_STEP(GSU.vStatusReg);
+		steps[n++] |= (uint16_t) idx;
 		if (!reads)
 			return left;
 		if (R15 == pc)
 			break;
 	}
 	round -= left;
-	if (R15 == pc && left > 0 && !memcmp(before, &GSU, bytes))
-		left -= (left - 1) / round * round;
+	if (R15 != pc || left <= 0)
+		return left;
+
+	rounds = (left - 1) / round;
+	if (!memcmp(before, &GSU, bytes))
+		return left - rounds * round;
+
+	/* The first register that is another one now: if it is the counter, all
+	   the rest is as it was. */
+	for (reg = 0; reg < 14; reg++)
+	{
+		memcpy(&was, before + reg * sizeof(GSU.avReg[0]), sizeof(was));
+		if (was != GSU.avReg[reg])
+			break;
+	}
+	if (reg == 14 || !(counts = fx_onlyCounts(steps, n, reg)))
+		return left;
+
+	now = GSU.avReg[reg];
+	GSU.avReg[reg] = was;
+	if (counts == 2)
+	{
+		GSU.vSign = sign;
+		GSU.vZero = zero;
+	}
+	same = !memcmp(before, &GSU, bytes);
+	if (same)
+	{
+		left -= rounds * round;
+		now  += (now - was) * (uint32_t) rounds;
+	}
+	GSU.avReg[reg] = now;
+	if (counts == 2)
+		GSU.vSign = GSU.vZero = now;
 	return left;
+}
+
+/* Is this where the loop that fills RAM with R0 begins?
+ *
+ *	stw (rn); inc rn; loop; inc rn */
+static int fx_isFill (void)
+{
+	const uint32_t	op = PRGBANK(R13), r = op & 15;
+
+	return op >= 0x31 && op <= 0x3a && PRGBANK(R13 + 1) == 0xd0 + r
+		&& PRGBANK(R13 + 2) == 0x3c && PRGBANK(R13 + 3) == 0xd0 + r;
+}
+
+/* Do all the rounds of it but the last that there is time for. */
+static int32_t fx_skipFill (int32_t left, const uint8_t *cycles)
+{
+	uint32_t	idx, at, r, rounds, i;
+	uint8_t	low, high;
+	int32_t	round;
+
+	/* to the STW */
+	for (i = 0; i < 3 && left > 0 && TF(G) && R15 != R13 + 1; i++)
+		FX_STEP(GSU.vStatusReg);
+	if (left <= 0 || !TF(G) || R15 != R13 + 1 || PIPE != PRGBANK(R13)
+			|| (GSU.vStatusReg & (FLG_ALT1 | FLG_ALT2 | FLG_B)) || GSU.pvSreg != &R0 || GSU.pvDreg != &R0)
+		return left;
+
+	r      = PIPE & 15;
+	round  = cycles[PIPE] + 2 * cycles[0xd0 + r] + cycles[0x3c];
+	rounds = (uint32_t) (left - 1) / (uint32_t) round;
+	if (rounds > USEX16(R12 - 1))
+		rounds = USEX16(R12 - 1);
+	if (!rounds)
+		return left;
+
+	at   = GSU.avReg[r];
+	low  = (uint8_t) R0;
+	high = (uint8_t) (R0 >> 8);
+	if (low == high && !(at & 1) && USEX16(at) + rounds * 2 <= 0x10000)
+		memset(&RAM(at), low, rounds * 2);
+	else
+		for (i = 0; i < rounds; i++)
+		{
+			RAM(at + i * 2)       = low;
+			RAM((at + i * 2) ^ 1) = high;
+		}
+	/* The last address is the one of the STW that comes now. */
+	GSU.avReg[r] = GSU.vSign = GSU.vZero = at + rounds * 2;
+	R12         -= rounds;
+	return left - (int32_t) rounds * round;
+}
+
+/* What of the time that is left can be done without going round. */
+static S9X_NOINLINE_HOT int32_t fx_skipRounds (int32_t left, const uint8_t *cycles)
+{
+	/* A program in RAM could be written over. */
+	if (USEX16(R15 - R13) <= 3 && GSU.vPrgBankReg < 0x60 && fx_isFill())
+		return fx_skipFill(left, cycles);
+	return fx_skipWait(left, cycles);
 }
 
 #define FX_HAS_BUS (0x10 | 0x08)	/* SCMR: RON and RAN */
@@ -5060,7 +5203,7 @@ void S9xSuperFXExec (void)
 
 		if (all_bus)
 		{
-			left = fx_skipWait(left, cycles);
+			left = fx_skipRounds(left, cycles);
 			while (left > 0 && ((status = GSU.vStatusReg) & FLG_G))
 				FX_STEP(status);
 		}

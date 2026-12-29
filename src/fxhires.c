@@ -15,15 +15,6 @@
 #include "fxinst.h"
 #include "fxhires.h"
 
-/* Not S9X_NOINLINE: what this is for is not rare enough to be made small. */
-#if defined(__GNUC__)
-#define FH_NOINLINE	__attribute__((noinline))
-#elif defined(_MSC_VER) && _MSC_VER >= 1300
-#define FH_NOINLINE	__declspec(noinline)
-#else
-#define FH_NOINLINE
-#endif
-
 #define FH_RAM_TILES   4096   /* 128K, in 32-byte tiles */
 #define FH_VRAM_TILES  2048
 /* Every table entry may hold a tile of its own, and a saved state's too. */
@@ -2626,12 +2617,12 @@ static S9X_ALWAYS_INLINE void fh_plot_native (uint32_t x, uint32_t y, uint8_t *t
 	}
 }
 
-static FH_NOINLINE void fh_plot_4 (uint32_t x, uint32_t y, uint8_t *tile)
+static S9X_NOINLINE_HOT void fh_plot_4 (uint32_t x, uint32_t y, uint8_t *tile)
 {
 	fh_plot_native(x, y, tile, fh_plot(x, y, tile), FALSE);
 }
 
-static FH_NOINLINE void fh_plot_8 (uint32_t x, uint32_t y, uint8_t *tile)
+static S9X_NOINLINE_HOT void fh_plot_8 (uint32_t x, uint32_t y, uint8_t *tile)
 {
 	fh_plot_native(x, y, tile, fh_plot(x, y, tile), TRUE);
 }
