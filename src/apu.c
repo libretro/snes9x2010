@@ -917,24 +917,37 @@ static INLINE void dsp_run_envelope( dsp_voice_t* v, int adsr0 )
 
 /* BRR Decoding */
 
-/* Decodes a group of four samples.  brr is its position in the voice's
+/* Decodes groups of four samples.  Each is its position in the voice's
  * buffer, its block's header, and its nybbles in 0xABCD order. */
-static void dsp_decode_brr( dsp_voice_t* v, uint32_t brr )
+static void dsp_decode_brr( dsp_voice_t* v, const uint32_t *groups, int count )
 {
-	int16_t *pos = &v->buf [brr >> 24];
-	int left  = (brr >> 20) & 0x0F;       /* Shift sample based on header */
-	int right = 28;
-	int filter = (brr >> 18) & 3;
-	int p1    = pos [BRR_BUF_SIZE - 1];
-	int p2    = pos [BRR_BUF_SIZE - 2] >> 1;
+	int p1 = 0, p2 = 0;     /* the last two samples, the older one halved */
+	uint32_t next = BRR_BUF_SIZE;
 	int i;
 
-	if ( left >= 0xD ) /* invalid range: only the sign is left */
+	do
 	{
-		left  = 12;
-		right = 31;
-	}
-	brr <<= 16;
+		uint32_t brr   = *groups++;
+		const uint32_t at = brr >> 24;
+		int16_t *const pos = &v->buf [at];
+		const int filter = (brr >> 18) & 3;
+		int left  = (brr >> 20) & 0x0F;       /* Shift sample based on header */
+		int right = 28;
+
+		/* The first, and where a KON began the buffer again */
+		if ( at != next )
+		{
+			p1 = pos [BRR_BUF_SIZE - 1];
+			p2 = pos [BRR_BUF_SIZE - 2] >> 1;
+		}
+		next = (at + 4 == BRR_BUF_SIZE) ? 0 : at + 4;
+
+		if ( left >= 0xD ) /* invalid range: only the sign is left */
+		{
+			left  = 12;
+			right = 31;
+		}
+		brr <<= 16;
 
 /* Extracts a nybble, sign-extends and scales it, runs filter on it, and
  * writes it twice, which simplifies wrap-around.  Left-shifting a negative
@@ -952,22 +965,23 @@ static void dsp_decode_brr( dsp_voice_t* v, uint32_t brr )
 		pos [BRR_BUF_SIZE + i] = pos [i] = (int16_t) s; \
 	}
 
-	switch ( filter )
-	{
-		case 0:
-			DECODE_GROUP( (void) 0 )
-			break;
-		case 1: /* s += p1 * 0.46875 */
-			DECODE_GROUP( s += (p1 >> 1) + ((-p1) >> 5) )
-			break;
-		case 2: /* s += p1 * 0.953125 - p2 * 0.46875 */
-			DECODE_GROUP( s += p1 - p2 + (p2 >> 4) + ((p1 * -3) >> 6) )
-			break;
-		default: /* s += p1 * 0.8984375 - p2 * 0.40625 */
-			DECODE_GROUP( s += p1 - p2 + ((p1 * -13) >> 7) + ((p2 * 3) >> 4) )
-			break;
-	}
+		switch ( filter )
+		{
+			case 0:
+				DECODE_GROUP( (void) 0 )
+				break;
+			case 1: /* s += p1 * 0.46875 */
+				DECODE_GROUP( s += (p1 >> 1) + ((-p1) >> 5) )
+				break;
+			case 2: /* s += p1 * 0.953125 - p2 * 0.46875 */
+				DECODE_GROUP( s += p1 - p2 + (p2 >> 4) + ((p1 * -3) >> 6) )
+				break;
+			default: /* s += p1 * 0.8984375 - p2 * 0.40625 */
+				DECODE_GROUP( s += p1 - p2 + ((p1 * -13) >> 7) + ((p2 * 3) >> 4) )
+				break;
+		}
 #undef DECODE_GROUP
+	} while ( --count );
 }
 
 #define BRR_FILTER( brr )   ((brr) & 0x0C0000)
@@ -986,8 +1000,7 @@ static void dsp_settle_brr( dsp_voice_t* v )
 	if ( i < v->owed_kon )
 		i = 0;
 
-	for ( ; i < owed; i++ )
-		dsp_decode_brr( v, v->owed_brr [i] );
+	dsp_decode_brr( v, &v->owed_brr [i], owed - i );
 
 	v->owed     = 0;
 	v->owed_kon = 0;
@@ -1013,10 +1026,33 @@ typedef struct
 	int brr_byte;
 } dsp_fetch_t;
 
+/* Where in the directory each voice's sample is.  The address is worked out
+ * two voices ahead on the hardware, so the first two after voice 0 have theirs
+ * from the sample before this one. */
+typedef struct
+{
+	int page;       /* the directory */
+	int first;      /* for voice 1 */
+	int second;     /* for voice 2 */
+} dsp_dir_t;
+
+/* Reads the start of a voice's sample, or its loop.  Only a few of the voices
+ * need it at a time, and nothing writes to RAM before the last of them is
+ * done, so it is read when it is needed. */
+static INLINE int dsp_dir_read( const dsp_voice_t *v, const dsp_dir_t *dir, int loop )
+{
+	int addr = dir->page + v->regs [V_SRCN] * 4;
+	if ( v->vbit <= 4 )
+		addr = v->vbit == 2 ? dir->first : dir->second;
+	return GET_LE16( &dsp_m.ram [(addr & 0xFFFF) + loop] );
+}
+
 #define DSP_VOICE_PITCH( v ) \
 	((v)->regs [V_PITCHL] | ((v)->regs [V_PITCHH] & 0x3F) << 8)
 
-/* What a voice reads from RAM before its sample. */
+/* What voice 0 reads from RAM before its sample: the echo is written between
+ * that and the rest of it.  The others have dir instead, and read their
+ * header here and what else they need on the way. */
 #define DSP_VOICE_FETCH( f, v, dir_addr ) \
 { \
 	const uint8_t *entry_ = &dsp_m.ram [(dir_addr) & 0xFFFF]; \
@@ -1035,14 +1071,18 @@ typedef struct
  *
  * Returns the voice's bit if it went on to another block from the end of
  * its sample. */
-static INLINE int dsp_voice_advance( dsp_voice_t* v, const dsp_fetch_t *f, int silent )
+static S9X_ALWAYS_INLINE int dsp_voice_advance( dsp_voice_t* v, dsp_fetch_t *f, const dsp_dir_t *dir, int loop, int silent )
 {
 	int looped     = 0;
 	int interp_pos = v->interp_pos;
 
 	if ( interp_pos >= 0x4000 )
 	{
-		uint32_t brr = (uint32_t) v->buf_pos << 24 | (uint32_t) f->header << 16 |
+		uint32_t brr;
+
+		if ( dir )
+			f->brr_byte = dsp_m.ram [(v->brr_addr + v->brr_offset) & 0xFFFF];
+		brr = (uint32_t) v->buf_pos << 24 | (uint32_t) f->header << 16 |
 			(uint32_t) f->brr_byte << 8 |
 			dsp_m.ram [(v->brr_addr + v->brr_offset + 1) & 0xFFFF];
 
@@ -1051,12 +1091,23 @@ static INLINE int dsp_voice_advance( dsp_voice_t* v, const dsp_fetch_t *f, int s
 
 		if ( silent )
 		{
-			v->owed_brr [v->owed] = brr;
-			if ( ++v->owed == BRR_OWED_MAX )
+			uint32_t *const last = &v->owed_brr [v->owed++];
+
+			*last = brr;
+			/* As in dsp_settle_brr: what came before is not needed. */
+			if ( v->owed - 3 >= v->owed_kon && !BRR_FILTER( last [-2] ) )
+			{
+				v->owed_brr [0] = last [-2];
+				v->owed_brr [1] = last [-1];
+				v->owed_brr [2] = brr;
+				v->owed         = 3;
+				v->owed_kon     = 0;
+			}
+			else if ( v->owed == BRR_OWED_MAX )
 				dsp_settle_brr( v );
 		}
 		else
-			dsp_decode_brr( v, brr );
+			dsp_decode_brr( v, &brr, 1 );
 
 		if ( (v->brr_offset += 2) >= BRR_BLOCK_SIZE )
 		{
@@ -1064,7 +1115,7 @@ static INLINE int dsp_voice_advance( dsp_voice_t* v, const dsp_fetch_t *f, int s
 			v->brr_addr = (v->brr_addr + BRR_BLOCK_SIZE) & 0xFFFF;
 			if ( f->header & 1 )
 			{
-				v->brr_addr = f->next_addr;
+				v->brr_addr = dir ? dsp_dir_read( v, dir, loop ) : f->next_addr;
 				looped      = v->vbit;
 			}
 			v->brr_offset = 1;
@@ -1079,11 +1130,12 @@ static INLINE int dsp_voice_advance( dsp_voice_t* v, const dsp_fetch_t *f, int s
 
 /* Runs a voice for a sample.  Returns its output, and sets looped to its
  * bit if it went on to another block from the end of its sample. */
-static INLINE int dsp_voice_run( dsp_voice_t* v, dsp_fetch_t *f, int prev_output, int *looped )
+static S9X_ALWAYS_INLINE int dsp_voice_run( dsp_voice_t* v, dsp_fetch_t *f, const dsp_dir_t *dir, int prev_output, int *looped )
 {
 	int output, silent;
 	int env       = v->env;
 	int kon_delay = v->kon_delay;
+	const int loop = kon_delay ? 0 : 2;
 	const int vbit = v->vbit;
 
 	/* Pitch modulation using previous voice's output */
@@ -1095,7 +1147,7 @@ static INLINE int dsp_voice_run( dsp_voice_t* v, dsp_fetch_t *f, int prev_output
 		/* Get ready to start BRR decoding on next sample */
 		if ( kon_delay == 5 )
 		{
-			v->brr_addr    = f->next_addr;
+			v->brr_addr    = dir ? dsp_dir_read( v, dir, loop ) : f->next_addr;
 			v->brr_offset  = 1;
 			v->buf_pos     = 0;
 			f->header      = 0; /* header is ignored on this sample */
@@ -1172,7 +1224,7 @@ static INLINE int dsp_voice_run( dsp_voice_t* v, dsp_fetch_t *f, int prev_output
 			dsp_run_envelope( v, f->adsr0 );
 	}
 
-	*looped = dsp_voice_advance( v, f, silent );
+	*looped = dsp_voice_advance( v, f, dir, loop, silent );
 	return output;
 }
 
@@ -1180,6 +1232,87 @@ static INLINE int dsp_voice_run( dsp_voice_t* v, dsp_fetch_t *f, int prev_output
  * KON, and only moves on through its sample. */
 #define DSP_VOICE_IDLE( v, kon ) \
 	(!((v)->env | (v)->kon_delay | (v)->env_mode) && !((kon) & (v)->vbit))
+
+/* The output and the echo of all voices but the first, left and right of
+ * each.  A voice never fills sixteen bits, so that adding with saturation is
+ * the clamp after each one. */
+#if defined(__SSE2__)
+typedef __m128i dsp_mix_t;
+
+#define DSP_MIX_LOAD( mix, ml, mr, el, er ) \
+	(mix) = _mm_unpacklo_epi32( _mm_cvtsi32_si128( (int) ((uint32_t) (mr) << 16 | (uint16_t) (ml)) ), \
+			_mm_cvtsi32_si128( (int) ((uint32_t) (er) << 16 | (uint16_t) (el)) ) )
+
+#define DSP_MIX_STORE( mix, ml, mr, el, er ) \
+{ \
+	int lr_ = _mm_cvtsi128_si32( mix ); \
+	ml  = (int16_t) lr_; \
+	mr  = lr_ >> 16; \
+	lr_ = _mm_cvtsi128_si32( _mm_srli_si128( mix, 4 ) ); \
+	el  = (int16_t) lr_; \
+	er  = lr_ >> 16; \
+}
+
+static S9X_ALWAYS_INLINE __m128i dsp_mix_add( __m128i mix, const dsp_voice_t *v, int output )
+{
+	/* sign-extended, and the echo only if it is on */
+	__m128i vol = _mm_cvtsi32_si128( v->regs [V_VOLL] << 8 | (int) ((uint32_t) v->regs [V_VOLR] << 24) );
+	__m128i out = _mm_shufflelo_epi16( _mm_cvtsi32_si128( output ), 0 );
+	__m128i lo, hi;
+
+	vol = _mm_srai_epi16( vol, 8 );
+	if ( dsp_m.t_eon & v->vbit )
+		vol = _mm_unpacklo_epi32( vol, vol );
+	lo  = _mm_mullo_epi16( out, vol );
+	hi  = _mm_mulhi_epi16( out, vol );
+	return _mm_adds_epi16( mix, _mm_or_si128( _mm_srli_epi16( lo, 7 ), _mm_slli_epi16( hi, 9 ) ) );
+}
+#define DSP_MIX_ADD( mix, v, output )	(mix) = dsp_mix_add( mix, v, output )
+
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+typedef int16x4_t dsp_mix_t;
+
+#define DSP_MIX_LOAD( mix, ml, mr, el, er ) \
+{ \
+	(mix) = vdup_n_s16( (int16_t) (ml) ); \
+	(mix) = vset_lane_s16( (int16_t) (mr), mix, 1 ); \
+	(mix) = vset_lane_s16( (int16_t) (el), mix, 2 ); \
+	(mix) = vset_lane_s16( (int16_t) (er), mix, 3 ); \
+}
+
+#define DSP_MIX_STORE( mix, ml, mr, el, er ) \
+{ \
+	ml = vget_lane_s16( mix, 0 ); \
+	mr = vget_lane_s16( mix, 1 ); \
+	el = vget_lane_s16( mix, 2 ); \
+	er = vget_lane_s16( mix, 3 ); \
+}
+
+static S9X_ALWAYS_INLINE int16x4_t dsp_mix_add( int16x4_t mix, const dsp_voice_t *v, int output )
+{
+	const uint32_t lr = (uint16_t) (int8_t) v->regs [V_VOLL] | (uint32_t) (int8_t) v->regs [V_VOLR] << 16;
+	int16x4_t vol = vreinterpret_s16_u32( vset_lane_u32( (dsp_m.t_eon & v->vbit) ? lr : 0, vdup_n_u32( lr ), 1 ) );
+
+	return vqadd_s16( mix, vshrn_n_s32( vmull_n_s16( vol, (int16_t) output ), 7 ) );
+}
+#define DSP_MIX_ADD( mix, v, output )	(mix) = dsp_mix_add( mix, v, output )
+
+#else
+typedef struct
+{
+	int ml, mr, el, er;
+} dsp_mix_t;
+
+#define DSP_MIX_LOAD( mix, l, r, l_, r_ ) \
+	((mix).ml = (l), (mix).mr = (r), (mix).el = (l_), (mix).er = (r_))
+#define DSP_MIX_STORE( mix, l, r, l_, r_ ) \
+	((l) = (mix).ml, (r) = (mix).mr, (l_) = (mix).el, (r_) = (mix).er)
+#define DSP_MIX_ADD( mix, v, output ) \
+{ \
+	DSP_VOICE_OUTPUT( v, 0, output, (mix).ml, (mix).el ); \
+	DSP_VOICE_OUTPUT( v, 1, output, (mix).mr, (mix).er ); \
+}
+#endif
 
 /* Applies a voice's volume on one side, and adds it to the output and to
  * the echo. */
@@ -1313,6 +1446,8 @@ static void dsp_run( int samples )
 	int output, looped, endx;
 	int in_l, in_r, echo_addr;
 	int dir_addr, srcn; /* read two voices ahead, and used one ahead */
+	dsp_dir_t dir;
+	dsp_mix_t mix;
 	short *out;
 	dsp_voice_t *const v0 = &dsp_m.voices [0];
 
@@ -1334,7 +1469,6 @@ static void dsp_run( int samples )
 	{
 		int i;
 		int16_t (*hist) [2];
-		const int dir = dsp_m.t_dir * 0x100;
 		const int flg = dsp_m.regs [R_FLG];
 		const int kon = dsp_m.every_other_sample ? dsp_m.kon : 0;
 
@@ -1346,26 +1480,27 @@ static void dsp_run( int samples )
 		v0->regs [V_OUTX] = (uint8_t) (output >> 8);
 		v0->regs [V_ENVX] = v0->t_envx_out;
 
+		dir.page   = dsp_m.t_dir * 0x100;
+		dir.first  = dir_addr;
+		dir.second = dir.page + srcn * 4;
+		DSP_MIX_LOAD( mix, main_l, main_r, echo_l, echo_r );
+
 		for ( i = 1; i < VOICE_COUNT; i++ )
 		{
 			dsp_voice_t *const v = &dsp_m.voices [i];
+			dsp_fetch_t g; /* by itself, it stays in registers */
 
-			const int dir_addr_ = dir_addr;
-
-			dir_addr = dir + srcn * 4;
-			srcn     = dsp_m.regs [((i + 2) & 7) * 0x10 + V_SRCN];
+			g.pitch = DSP_VOICE_PITCH( v );
 
 			if ( DSP_VOICE_IDLE( v, kon ) )
 			{
-				dsp_fetch_t g; /* by itself, it stays in registers */
 				uint8_t *const regs = v->regs;
 
-				g.pitch = DSP_VOICE_PITCH( v );
 				if ( dsp_m.t_pmon & v->vbit )
 					g.pitch += ((output >> 5) * g.pitch) >> 10;
 				if ( v->interp_pos >= 0x4000 )
-					DSP_VOICE_FETCH( g, v, dir_addr_ );
-				endx |= dsp_voice_advance( v, &g, 1 );
+					g.header = dsp_m.ram [v->brr_addr];
+				endx |= dsp_voice_advance( v, &g, &dir, 2, 1 );
 				output         = 0;
 				v->t_envx_out  = 0;
 				regs [V_OUTX]  = 0;
@@ -1373,14 +1508,11 @@ static void dsp_run( int samples )
 				continue;
 			}
 
-			f.pitch = DSP_VOICE_PITCH( v );
-			DSP_VOICE_FETCH( f, v, dir_addr_ );
-			output = dsp_voice_run( v, &f, output, &looped );
+			g.header = dsp_m.ram [v->brr_addr];
+			g.adsr0  = v->regs [V_ADSR0];
+			output   = dsp_voice_run( v, &g, &dir, output, &looped );
 			if ( output )
-			{
-				DSP_VOICE_OUTPUT( v, 0, output, main_l, echo_l );
-				DSP_VOICE_OUTPUT( v, 1, output, main_r, echo_r );
-			}
+				DSP_MIX_ADD( mix, v, output );
 
 			endx |= looped;
 			if ( v->kon_delay == 5 )
@@ -1388,9 +1520,10 @@ static void dsp_run( int samples )
 			v->regs [V_OUTX] = (uint8_t) (output >> 8);
 			v->regs [V_ENVX] = v->t_envx_out;
 		}
+		DSP_MIX_STORE( mix, main_l, main_r, echo_l, echo_r );
 		dsp_m.regs [R_ENDX] = (uint8_t) endx;
 
-		DSP_VOICE_FETCH( f, v0, dir_addr );
+		DSP_VOICE_FETCH( f, v0, dir.page + v0->regs [V_SRCN] * 4 );
 		f.pitch = DSP_VOICE_PITCH( v0 );
 		srcn = dsp_m.regs [0x10 + V_SRCN];
 
@@ -1465,7 +1598,7 @@ static void dsp_run( int samples )
 		}
 
 		/* Voice 0 of the next sample, up to its left side */
-		output = dsp_voice_run( v0, &f, 0, &looped );
+		output = dsp_voice_run( v0, &f, NULL, 0, &looped );
 		DSP_VOICE_OUTPUT( v0, 0, output, main_l, echo_l );
 		dir_addr = dsp_m.t_dir * 0x100 + srcn * 4;
 		srcn     = dsp_m.regs [0x20 + V_SRCN];

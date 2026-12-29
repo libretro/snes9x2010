@@ -254,7 +254,7 @@ typedef void (*dsp_copy_func_t)( unsigned char** io, void* state, size_t );
 #define ENV_SUSTAIN	3
 
 /* BRR groups a silent voice can owe before they are decoded */
-#define BRR_OWED_MAX		32
+#define BRR_OWED_MAX		64
 
 typedef struct
 {
