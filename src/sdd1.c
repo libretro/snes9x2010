@@ -260,17 +260,6 @@ void S9xSDD1PostLoadState (void)
 		S9xSetSDD1MemoryMap(i, Memory.FillRAM[0x4804 + i]);
 }
 
-static int valid_bits;
-static uint16_t in_stream;
-static uint8_t *in_buf;
-static uint8_t bit_ctr[8];
-static uint8_t context_states[32];
-static int context_MPS[32];
-static int bitplane_type;
-static int high_context_bits;
-static int low_context_bits;
-static uint32_t prev_bits[8];	/* a shift history: bits fall off the top */
-
 static const struct
 {
 	uint8_t code_size;
@@ -324,186 +313,151 @@ static const uint8_t run_table[128] = {
     113,  49,  81,  17,  97,  33,  65,   1
 };
 
-static INLINE uint8_t GetCodeword(int bits)
+/* The states with the more likely bit in them, twice the state plus that bit: what
+ * a bit of the output needs from the table above.  Filled in once. */
+static struct
 {
-	uint8_t tmp;
+	uint8_t	code_size;
+	uint8_t	next [2];	/* after a run without the other bit, and after the other */
+} sdd1_states [2 * 33];
 
-	if(!valid_bits)
+static void sdd1_init (void)
+{
+	int	i;
+
+	for (i = 0; i < 2 * 33; i++)
 	{
-		in_stream|=*(in_buf++);
-		valid_bits=8;
+		const int	state = i >> 1, likely = i & 1;
+
+		sdd1_states[i].code_size = sdd1_evolution_table[state].code_size;
+		sdd1_states[i].next[0]   = (uint8_t) (2 * sdd1_evolution_table[state].MPS_next + likely);
+		/* the first two change which bit is the likely one */
+		sdd1_states[i].next[1]   = (uint8_t) (2 * sdd1_evolution_table[state].LPS_next + (state < 2 ? !likely : likely));
 	}
-
-	in_stream <<= 1;
-	valid_bits--;
-	in_stream^=0x8000;
-
-	if(in_stream&0x8000)
-		return 0x80+(1<<bits);
-
-	tmp=(in_stream>>8) | (0x7f>>bits);
-	in_stream<<=bits;
-	valid_bits-=bits;
-
-	if(valid_bits<0)
-	{
-		in_stream |= (*(in_buf++))<<(-valid_bits);
-		valid_bits+=8;
-	}
-
-	return run_table[tmp];
 }
 
-static INLINE uint8_t GolombGetBit(int code_size)
+typedef struct
 {
-	if(!bit_ctr[code_size])
-		bit_ctr[code_size]=GetCodeword(code_size);
-	bit_ctr[code_size]--;
-	if(bit_ctr[code_size] == 0x80)
-	{
-		bit_ctr[code_size] = 0;
-		return 2; /* secret code for 'last zero'. ones are always last. */
-	}
-	return (bit_ctr[code_size] == 0) ? 1 : 0;
+	const uint8_t	*in;
+	uint32_t	at;		/* in bits */
+	/* What is left of the run of each code size, twice the number of bits.  The
+	 * last one is the unlikely bit, unless there is 1 more: then it is a run of
+	 * all that the code can have, and is only the end of it. */
+	uint32_t	run [8];
+	uint8_t	context [32];		/* in sdd1_states */
+} sdd1_decoder_t;
+
+/* The next run of a code size.  The first bit of its code says whether it is a
+ * run of all that there can be, and the others are only there if it is not.  That
+ * is as good as random, so there is no branch on it. */
+static INLINE uint32_t sdd1_codeword (sdd1_decoder_t *d, uint32_t bits, uint32_t left)
+{
+	const uint8_t	*in = d->in + (d->at >> 3);
+	const uint32_t	word  = (((uint32_t) in[0] << 8) | in[1]) << (d->at & 7);
+	const uint32_t	part  = 0 - ((word >> 15) & 1);
+	const uint32_t	whole = (2u << bits) + 1;
+
+	const uint32_t	need  = 0 - (uint32_t) (left == 0);
+
+	d->at += (1 + (bits & part)) & need;
+	return left | ((whole ^ ((whole ^ (2u * run_table[((word >> 8) & 0x7f) | (0x7fu >> bits)])) & part)) & need);
 }
 
-static INLINE uint8_t ProbGetBit(uint8_t context)
+/* A bit where a run begins or ends, or both.  Again without a branch on which. */
+static S9X_ALWAYS_INLINE uint32_t sdd1_run_edge (sdd1_decoder_t *d, uint8_t *context, uint32_t *left)
 {
-	uint8_t state=context_states[context];
-	uint8_t bit=GolombGetBit(sdd1_evolution_table[state].code_size);
+	const uint32_t	state = *context;
+	const uint32_t	run   = sdd1_codeword(d, sdd1_states[state].code_size, *left);
+	const uint32_t	other = !(run & 1);
+	const uint32_t	more  = 0 - (uint32_t) (run >= 4);
 
-	if(bit&1)
-	{
-		context_states[context] = sdd1_evolution_table[state].LPS_next;
-		if(state < 2)
-		{
-			context_MPS[context]^=1;
-			return context_MPS[context]; /* just inverted, so just return it */
-		}
-		else
-			return context_MPS[context]^1; /* we know bit is 1, so use a constant */
-	}
-	else if(bit)
-		context_states[context] = sdd1_evolution_table[state].MPS_next;	/* zero here, zero there, no difference so drop through. */
-	return context_MPS[context]; /* we know bit is 0, so don't bother xoring */
+	*left    = (run - 2) & more;
+	*context = (uint8_t) ((state & more) | (sdd1_states[state].next[other] & ~more));
+	return (state ^ (other & ~more)) & 1;
 }
 
-static INLINE uint8_t GetBit(uint8_t cur_bitplane)
-{
-	uint8_t bit = ProbGetBit(((cur_bitplane&1)<<4)
-			| ((prev_bits[cur_bitplane]&high_context_bits)>>5)
-			| (prev_bits[cur_bitplane]&low_context_bits));
-
-	prev_bits[cur_bitplane] <<= 1;
-	prev_bits[cur_bitplane] |= bit;
-	return bit;
+/* Takes a bit into the history of a plane.  The context is some of the bits before
+ * it there, and whether the plane is odd. */
+#define SDD1_BIT(HISTORY, ODD) \
+{ \
+	const uint32_t	context = ((ODD) << 4) | (((HISTORY) & high) >> 5) | ((HISTORY) & low); \
+	const uint32_t	state   = d.context[context]; \
+	uint32_t	*const run = &d.run[sdd1_states[state].code_size]; \
+	uint32_t	bit = state & 1; \
+	if (*run >= 4) \
+		*run -= 2; \
+	else \
+		bit = sdd1_run_edge(&d, &d.context[context], run); \
+	(HISTORY) = ((HISTORY) << 1) | bit; \
 }
 
 void SDD1_decompress(uint8_t *out, uint8_t *in, int len)
 {
-	uint8_t bit, i, plane;
-	uint8_t byte1, byte2;
+	/* by bits 4 and 5 of the first byte */
+	static const uint16_t	high_bits [4] = { 0x01c0, 0x0180, 0x00c0, 0x0180 };
+	static const uint8_t	low_bits [4]  = { 0x01, 0x01, 0x01, 0x03 };
+	const uint32_t	high = high_bits[(in[0] >> 4) & 3], low = low_bits[(in[0] >> 4) & 3];
+	const int	type = in[0] >> 6;
+	uint32_t	history [8];
+	sdd1_decoder_t	d;
+	int	i;
 
-	if(len==0)
-		len=0x10000;
+	if (len == 0)
+		len = 0x10000;
+	if (!sdd1_states[0].next[0])
+		sdd1_init();
+	memset(&d, 0, sizeof(d));
+	memset(history, 0, sizeof(history));
+	d.in = in;
+	d.at = 4;
 
-	bitplane_type = in[0]>>6;
-
-	switch(in[0]&0x30)
+	if (type == 3)
 	{
-		case 0x00:
-			high_context_bits=0x01c0;
-			low_context_bits =0x0001;
-			break;
-		case 0x10:
-			high_context_bits=0x0180;
-			low_context_bits =0x0001;
-			break;
-		case 0x20:
-			high_context_bits=0x00c0;
-			low_context_bits =0x0001;
-			break;
-		case 0x30:
-			high_context_bits=0x0180;
-			low_context_bits =0x0003;
-			break;
-	}
+		/* a pixel at a time, one bit of each plane */
+		for (; len; len--)
+		{
+			uint32_t	byte = 0;
 
-	in_stream = (in[0]<<11) | (in[1]<<3);
-	valid_bits = 5;
-	in_buf = in+2;
-	memset(bit_ctr, 0, sizeof(bit_ctr));
-	memset(context_states, 0, sizeof(context_states));
-	memset(context_MPS, 0, sizeof(context_MPS));
-	memset(prev_bits, 0, sizeof(prev_bits));
-
-	switch(bitplane_type)
-	{
-		case 0:
-			while(1)
-         {
-            for(byte1=byte2=0, bit=0x80; bit; bit>>=1)
-            {
-               if(GetBit(0))
-                  byte1 |= bit;
-               if(GetBit(1))
-                  byte2 |= bit;
-            }
-            *(out++)=byte1;
-            if(!--len)
-               break;
-            *(out++)=byte2;
-            if(!--len)
-               break;
-         }
-			break;
-		case 1:
-			i=plane=0;
-			while(1)
+			for (i = 0; i < 8; i++)
 			{
-				for(byte1=byte2=0, bit=0x80; bit; bit>>=1)
-				{
-					if(GetBit(plane))
-						byte1 |= bit;
-					if(GetBit(plane+1))
-						byte2 |= bit;
-				}
-				*(out++)=byte1;
-				if(!--len)
-               break;
-				*(out++)=byte2;
-				if(!--len)
-               break;
-				if(!(i+=32)) plane = (plane+2)&7;
+				SDD1_BIT(history[i], i & 1)
+				byte |= (history[i] & 1) << i;
 			}
-			break;
-		case 2:
-			i=plane=0;
-			while(1)
-         {
-            for(byte1 = byte2 = 0, bit = 0x80; bit; bit >>= 1)
-            {
-               if(GetBit(plane))
-                  byte1 |= bit;
-               if(GetBit(plane+1))
-                  byte2 |= bit;
-            }
-            *(out++)=byte1;
-            if(!--len)
-               break;
-            *(out++)=byte2;
-            if(!--len)
-               break;
-            if(!(i+=32)) plane ^= 2;
-         }
-			break;
-		case 3:
-			do
+			*out++ = (uint8_t) byte;
+		}
+	}
+	else
+	{
+		/* two planes together, a byte of each.  After eight of them the next
+		   two, of eight planes, four or just these. */
+		const int	last = (type == 0) ? 0 : (type == 1) ? 6 : 2;
+		int	plane = 0;
+
+		for (;;)
+		{
+			uint32_t	even = history[plane], odd = history[plane + 1];
+
+			for (i = 0; i < 8; i++)
 			{
-				for(byte1=plane=0, bit=1; bit; bit<<=1, plane++)
-					if(GetBit(plane)) byte1 |= bit;
-				*(out++)=byte1;
-			} while(--len);
-			break;
+				int	n;
+
+				for (n = 0; n < 8; n++)
+				{
+					SDD1_BIT(even, 0)
+					SDD1_BIT(odd, 1)
+				}
+				/* the first bit is the highest */
+				*out++ = (uint8_t) even;
+				if (!--len)
+					return;
+				*out++ = (uint8_t) odd;
+				if (!--len)
+					return;
+			}
+			history[plane]     = even;
+			history[plane + 1] = odd;
+			plane = (plane + 2) & last;
+		}
 	}
 }
+#undef SDD1_BIT
