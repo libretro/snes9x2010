@@ -2353,7 +2353,40 @@ static INLINE int spc_cpu_read_fn( uint16_t addr, int32_t time )
 	nz  = (in << 4 & 0x800) | (~in & Z02);\
 }
 
-/* spc_run_until_ is the SPC700 instruction dispatcher. Its address-mode
+/* Most sound programs wait for a timer this way:
+ *
+ *	mov a,timer; beq back to it
+ *
+ * It has read a zero now, and will until the timer has gone round.  Returns the
+ * time of the last of the reads that are sure to, of those there is time for:
+ * nothing is different then.  next is behind the MOV, which is length long. */
+static S9X_NOINLINE_HOT int spc_wait_timer( const uint8_t *next, int length, int timer, int time )
+{
+	const Timer *t  = &m.timers [timer];
+	const int round = m.cycle_table [next [-length]] + m.cycle_table [0xF0];
+	int end = 0;
+
+	if ( next [0] != 0xF0 || next [1] != (uint8_t) (-length - 2) || allow_time_overflow )
+		return time;
+	if ( t->enabled )
+	{
+		const int counts = t->next_time + TIMER_MUL( t, IF_0_THEN_256( t->period - t->divider ) - 1 );
+		if ( end >= counts )
+			end = counts - 1;
+	}
+	while ( time + round <= end )
+		time += round;
+	return time;
+}
+
+#define SPC_WAIT_TIMER( addr, value, length ) \
+{ \
+	const unsigned timer_ = (addr) - (R_T0OUT + 0xF0); \
+	if ( !(uint8_t) (value) && timer_ < TIMER_COUNT ) \
+		rel_time = spc_wait_timer( pc, length, timer_, rel_time ); \
+}
+
+/* spc_run_ is the SPC700 instruction dispatcher. Its address-mode
    macros (ADDR_MODES, ADDR_MODES_, ADDR_MODES_NO_DP, LOGICAL_OP) deliberately
    chain case labels via fallthrough to share the address calculation
    prologue across opcodes. The same macros also redeclare locals named
@@ -2366,7 +2399,7 @@ static INLINE int spc_cpu_read_fn( uint16_t addr, int32_t time )
 #pragma GCC diagnostic ignored "-Wshadow"
 #endif
 
-static uint8_t* spc_run_until_( int end_time )
+static S9X_NOINLINE_HOT uint8_t* spc_run_( int end_time )
 {
    unsigned addr, t;
    unsigned tmp_spc_cpu_mem_bit;
@@ -2401,9 +2434,10 @@ loop:
 		unsigned data;
 		unsigned opcode = *pc;
 
-		if (allow_time_overflow && rel_time >= 0 )
-			goto stop;
-		if ( (rel_time += m.cycle_table [opcode]) > 0 && !allow_time_overflow)
+		/* An instruction that would end after the time there is waits for the
+		 * next run.  With allow_time_overflow it only has to begin before. */
+		if ( (rel_time += m.cycle_table [opcode]) > 0
+				&& (!allow_time_overflow || rel_time >= m.cycle_table [opcode]) )
 			goto out_of_time;
 
 		/* TODO: if PC is at end of memory, this will get wrong operand (very obscure) */
@@ -2446,6 +2480,7 @@ loop:
 					++pc;
 					/* 80% from timer */
 					READ_DP_TIMER( 0, data, a = nz );
+					SPC_WAIT_TIMER( DP_ADDR( data ), nz, 2 );
 					goto loop;
 
 			case 0xFA:{ /* MOV dp,dp */
@@ -2567,8 +2602,10 @@ loop:
 			case 0xF9: /* MOV X,dp+Y */
 				  data = (uint8_t) (data + y);
 			case 0xF8: /* MOV X,dp */
+				  pc++;
 				  READ_DP_TIMER( 0, data, x = nz );
-				  goto inc_pc_loop;
+				  SPC_WAIT_TIMER( DP_ADDR( data ), nz, 2 );
+				  goto loop;
 
 			case 0xE9: /* MOV X,abs */
 				  data = GET_LE16( pc );
@@ -2585,6 +2622,7 @@ loop:
 				  /* 70% from timer */
 				  pc++;
 				  READ_DP_TIMER( 0, data, y = nz );
+				  SPC_WAIT_TIMER( DP_ADDR( data ), nz, 2 );
 				  goto loop;
 
 			case 0xEC:
@@ -2592,6 +2630,7 @@ loop:
 					  int temp = GET_LE16( pc );
 					  pc += 2;
 					  READ_TIMER( 0, temp, y = nz );
+					  SPC_WAIT_TIMER( temp, nz, 3 );
 					  /* y = nz = SPC_CPU_READ( 0, temp ); */
 					  goto loop;
 				  }
@@ -3414,6 +3453,15 @@ stop:
 #if defined(__GNUC__) || defined(__clang__)
 #pragma GCC diagnostic pop
 #endif
+
+/* Runs the SPC700 up to a time, and returns its ports.  The SNES asks for this
+ * many times a line, and often there is not even one instruction to run. */
+static INLINE uint8_t* spc_run_until_( int end_time )
+{
+	if ( m.spc_time + m.cycle_table [m.ram.ram [m.cpu_regs.pc]] > end_time && !allow_time_overflow )
+		return &m.smp_regs[0][R_CPUIO0];
+	return spc_run_( end_time );
+}
 
 /* Runs SPC to end_time and starts a new time frame at 0.
 
