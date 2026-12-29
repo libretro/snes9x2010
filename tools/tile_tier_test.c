@@ -3,7 +3,9 @@
  * The hires backdrop and the 256 pixel one, on SSE2 and on NEON, against a
  * pixel at a time; then a hires tile with nothing in one half of its pixels, which
  * must not hide the other; then a wide mosaic block at the end of a line; then a
- * whole tile against its two halves; then Mode 7 against a pixel at a time; then the run-time selected tile renderers.
+ * whole tile against its two halves; then all of the
+ * Mode 7 renderers against a pixel at a time; then the run-time selected tile
+ * renderers.
  *
  * On x86 the core carries tile renderers for SSSE3, SSE4.1, AVX2 and
  * AVX-512 and picks one set when it starts (S9xInstallTileRenderers in
@@ -478,44 +480,162 @@ static uint16_t blend(unsigned kind, uint16_t c, uint16_t sub, uint8_t sd)
    }
 }
 
-/* Mode 7 by the rules, a pixel at a time and out of VRAM. */
-static void mode7_reference(uint32_t left, uint32_t right, int depths, unsigned kind)
+/* Every table of Mode 7 renderers, and what it does. */
+struct m7_family
 {
-   uint32_t line, x, Offset = regs.StartY * regs.PPL;
+   void (**fn)(uint32_t, uint32_t, int);
+   const char *name;
+   int by;       /* places in the map for each pixel */
+   int bg2;
+   int mosaic;
+   int shape;    /* 1 and 2: pixels of the frame for each; 3: hires */
+   int blended;
+};
 
-   for (line = regs.StartY; line <= regs.EndY; line++, Offset += regs.PPL)
+#define M7F(NAME, BY, BG2, MOSAIC, SHAPE, BLENDED) { Renderers_DrawMode7##NAME, #NAME, BY, BG2, MOSAIC, SHAPE, BLENDED }
+static const struct m7_family m7_families[] =
+{
+   M7F(BG1Normal1x1, 1, 0, 0, 1, 0),       M7F(BG2Normal1x1, 1, 1, 0, 1, 0),
+   M7F(BG1Normal2x1, 1, 0, 0, 2, 0),       M7F(BG2Normal2x1, 1, 1, 0, 2, 0),
+   M7F(BG1Hires, 1, 0, 0, 3, 0),           M7F(BG2Hires, 1, 1, 0, 3, 0),
+   M7F(MosaicBG1Normal1x1, 1, 0, 1, 1, 0), M7F(MosaicBG2Normal1x1, 1, 1, 1, 1, 0),
+   M7F(MosaicBG1Normal2x1, 1, 0, 1, 2, 0), M7F(MosaicBG2Normal2x1, 1, 1, 1, 2, 0),
+   M7F(MosaicBG1Hires, 1, 0, 1, 3, 0),     M7F(MosaicBG2Hires, 1, 1, 1, 3, 0),
+   M7F(BG1HRNormal1x1, 2, 0, 0, 1, 0),     M7F(BG2HRNormal1x1, 2, 1, 0, 1, 0),
+   M7F(BG1HR4XNormal1x1, 4, 0, 0, 1, 0),   M7F(BG2HR4XNormal1x1, 4, 1, 0, 1, 0),
+   M7F(BG1BL1XNormal1x1, 1, 0, 0, 1, 1),   M7F(BG2BL1XNormal1x1, 1, 1, 0, 1, 1),
+   M7F(BG1BLNormal1x1, 2, 0, 0, 1, 1),     M7F(BG2BLNormal1x1, 2, 1, 0, 1, 1),
+   M7F(BG1BL4XNormal1x1, 4, 0, 0, 1, 1),   M7F(BG2BL4XNormal1x1, 4, 1, 0, 1, 1)
+};
+
+/* The pixel at a place in the map, or in its first tile if that is all there is. */
+static uint8_t mode7_pixel(int x, int y, int fill)
+{
+   const unsigned tile = fill ? 0 : Memory.VRAM[(((y & 0x3ff) >> 3) * 128 + ((x & 0x3ff) >> 3)) * 2];
+
+   return Memory.VRAM[(tile * 64 + (y & 7) * 8 + (x & 7)) * 2 + 1];
+}
+
+/* What the bilinear filter makes of a place.  -1 is nothing at all. */
+static int mode7_filter(const uint8_t p[4], unsigned xf, unsigned yf, int smooth)
+{
+   const unsigned w[4] = { (256 - xf) * (256 - yf), xf * (256 - yf), (256 - xf) * yf, xf * yf };
+   const unsigned all  = p[0] && p[1] && p[2] && p[3];
+   unsigned c[4][3], i, k, sum[3] = { 0, 0, 0 }, over = 0, far = 0, rows = 2;
+   const uint16_t *pal = GFX.ScreenColors;
+
+   for (i = 0; i < 4; i++)
    {
-      const struct SLineMatrixData *l = &LineMatrixData[line];
+      c[i][0] = pal[p[i]] >> 11;
+      c[i][1] = (pal[p[i]] >> 6) & 31;
+      c[i][2] = pal[p[i]] & 31;
+   }
+   for (k = 0; k < 3; k++)
+      far += abs((int) c[0][k] - (int) c[2][k]) + abs((int) c[1][k] - (int) c[3][k]);
+   /* rows that have nothing to do with each other are not blended, unless some of
+    * it is transparent */
+   if (!smooth || (all && far > 24))
+      rows = 1;
+   if (all && p[0] == p[1] && (rows == 1 || (p[0] == p[2] && p[0] == p[3])))
+      return pal[p[0]];
+   if (p[0] && p[0] == p[1] && p[0] == p[2] && p[0] == p[3])
+      return pal[p[0]];
+   for (i = 0; i < rows * 2; i++)
+   {
+      const unsigned v = !p[i] ? 0 : rows == 2 ? w[i] : (i ? xf : 256 - xf);
+
+      over += v;
+      for (k = 0; k < 3; k++)
+         sum[k] += v * c[i][k];
+   }
+   if (!over)
+      return -1;
+   return (int) (((sum[0] / over) << 11) | ((sum[1] / over) << 6) | (sum[2] / over));
+}
+
+static void mode7_put(uint32_t at, unsigned kind, uint16_t c)
+{
+   GFX.S[at] = blend(kind, c, subs[at], subz[at]);
+}
+
+/* Mode 7 by the register's formula, for each pixel on its own. */
+static void mode7_reference(const struct m7_family *f, uint32_t left, uint32_t right, int depths, unsigned kind)
+{
+   const int wide = (f->mosaic && regs.BGMosaic[f->bg2]) ? regs.Mosaic : 1;
+   const int high = (f->mosaic && regs.BGMosaic[0]) ? regs.Mosaic : 1;
+   const int by   = f->by;
+   uint32_t line, n;
+
+   for (line = regs.StartY; line <= regs.EndY; line++)
+   {
+      /* the first line and column of the block */
+      const int top = (int) line - (int) (line - regs.MosaicStart) % high;
+      const uint32_t Offset = line * regs.PPL;
+      const struct SLineMatrixData *l = &LineMatrixData[top];
       const int cx = M7_SEXT_13(l->CentreX), cy = M7_SEXT_13(l->CentreY);
-      const int y  = (regs.Mode7VFlip ? 255 - (int) (line + 1) : (int) (line + 1)) & 0xff;
+      const int y  = (regs.Mode7VFlip ? 255 - (top + 1) : top + 1) & 0xff;
       int xx = M7_SEXT_13(l->M7HOFS) - cx, yy = M7_SEXT_13(l->M7VOFS) - cy;
 
       xx = CLIP_10_BIT_SIGNED(xx);
       yy = CLIP_10_BIT_SIGNED(yy);
-      for (x = left; x < right; x++)
+      for (n = left * by; n < right * by; n++)
       {
+         const int x = (int) n / by, sub = (int) n % by;
+         const int from = (int) left - (int) left % wide;
+         const int to   = ((int) right + wide - 1) / wide * wide;
+         const int step = x - x % wide - from;
          /* flipped, the window is gone through from its other end */
-         const int at = regs.Mode7HFlip ? (int) (right - 1 - (x - left)) : (int) x;
-         int a = (l->MatrixA * at + ((l->MatrixA * xx) & ~63) + ((l->MatrixB * y) & ~63)
-               + ((l->MatrixB * yy) & ~63) + cx * 256) >> 8;
-         int c = (l->MatrixC * at + ((l->MatrixC * xx) & ~63) + ((l->MatrixD * y) & ~63)
-               + ((l->MatrixD * yy) & ~63) + cy * 256) >> 8;
-         const int outside = ((a | c) & ~0x3ff) != 0;
-         const int z = depths + 7;
-         unsigned tile;
-         uint8_t Pix;
+         const int at = regs.Mode7HFlip ? to - 1 - step : from + step;
+         const int way = regs.Mode7HFlip ? -1 : 1;
+         const int a = l->MatrixA * at + ((l->MatrixA * xx) & ~63) + ((l->MatrixB * y) & ~63)
+               + ((l->MatrixB * yy) & ~63) + cx * 256 + sub * (way * l->MatrixA / by);
+         const int c = l->MatrixC * at + ((l->MatrixC * xx) & ~63) + ((l->MatrixD * y) & ~63)
+               + ((l->MatrixD * yy) & ~63) + cy * 256 + sub * (way * l->MatrixC / by);
+         const int px = a >> 8, py = c >> 8;
+         const int outside = regs.Mode7Repeat && ((px | py) & ~0x3ff) != 0;
+         const uint8_t raw = mode7_pixel(px, py, outside);
+         const uint8_t mask = f->bg2 ? 0x7f : 0xff;
+         const uint8_t z = (uint8_t) (depths + (!f->bg2 ? 7 : (raw & 0x80) ? 11 : 3));
+         const uint32_t cell = Offset + n * (f->shape == 1 ? 1 : 2);
+         const uint8_t Pix = raw & mask;
 
-         if (outside && regs.Mode7Repeat && regs.Mode7Repeat != 3)
+         if ((outside && regs.Mode7Repeat != 3) || z <= GFX.DB[cell])
             continue;
-         a   &= 0x3ff;
-         c   &= 0x3ff;
-         tile = (outside && regs.Mode7Repeat) ? 0 : Memory.VRAM[((c >> 3) * 128 + (a >> 3)) * 2];
-         Pix  = Memory.VRAM[(tile * 64 + (c & 7) * 8 + (a & 7)) * 2 + 1];
-         if (Pix && z > GFX.DB[Offset + x])
+         if (f->blended)
          {
-            GFX.S[Offset + x]  = blend(kind, GFX.ScreenColors[Pix], subs[Offset + x], subz[Offset + x]);
-            GFX.DB[Offset + x] = (uint8_t) z;
+            uint8_t p[4];
+            int colour;
+
+            p[0] = Pix;
+            p[1] = mode7_pixel(px + 1, py, outside) & mask;
+            p[2] = mode7_pixel(px, py + 1, outside) & mask;
+            p[3] = mode7_pixel(px + 1, py + 1, outside) & mask;
+            colour = mode7_filter(p, a & 255, c & 255, Settings.Mode7HiresBilinear == 2);
+            if (colour < 0)
+               continue;
+            mode7_put(cell, kind, (uint16_t) colour);
          }
+         else if (!Pix)
+            continue;
+         else if (f->shape == 3)
+         {
+            const uint16_t real = GFX.RealScreenColors[Pix];
+
+            GFX.S[cell + 1] = blend(kind, GFX.ScreenColors[Pix], subs[cell], subz[cell]);
+            if (n != 255)
+               GFX.S[cell + 2] = blend(kind, GFX.ClipColors ? 0 : subs[cell + 2], real, subz[cell]);
+            if (n == 0)
+               GFX.S[cell] = blend(kind, GFX.ClipColors ? 0 : subs[cell], real, subz[cell]);
+         }
+         else
+         {
+            mode7_put(cell, kind, GFX.ScreenColors[Pix]);
+            if (f->shape == 2)
+               GFX.S[cell + 1] = GFX.S[cell];
+         }
+         GFX.DB[cell] = z;
+         if (f->shape != 1)
+            GFX.DB[cell + 1] = z;
       }
    }
 }
@@ -526,11 +646,12 @@ static void mode7_reference(uint32_t left, uint32_t right, int depths, unsigned 
 static int test_mode7(uint16_t *palette)
 {
    static uint8_t vram[0x10000];
+   const struct m7_family *family;
    unsigned round, i, k;
 
    Memory.VRAM = vram;
    memset(S9xMode7Stale, TRUE, sizeof(S9xMode7Stale));
-   for (round = 0; round < T_ROUNDS / 2; round++)
+   for (round = 0; round < 2 * T_ROUNDS; round++)
    {
       const uint32_t left = (rnd() & 1) ? 0 : rnd() % 256;
       const uint32_t right = (rnd() & 1) ? 256 : left + rnd() % (257 - left);
@@ -590,10 +711,18 @@ static int test_mode7(uint16_t *palette)
          l->M7HOFS  = (short) ((rnd() & 1) ? rnd() : l->CentreX + rnd() % 1024);
          l->M7VOFS  = (short) ((rnd() & 1) ? rnd() : l->CentreY + rnd() % 1024);
       }
-      GFX.ClipColors   = 0;
-      GFX.ScreenColors = palette;
-      GFX.FixedColour  = (uint16_t) (rnd() & ~0x0020);
-      k                = rnd() % 9;
+      regs.MosaicStart = (uint8_t) (rnd() % (regs.StartY + 1));
+      regs.Mosaic      = (uint8_t) (1 + rnd() % 16);
+      regs.BGMosaic[0] = rnd() & 1;
+      regs.BGMosaic[1] = rnd() & 1;
+      Settings.Mode7HiresBilinear = 1 + (rnd() & 1);
+      family           = &m7_families[round % (sizeof(m7_families) / sizeof(m7_families[0]))];
+
+      GFX.ClipColors       = 0;
+      GFX.ScreenColors     = palette;
+      GFX.RealScreenColors = palette;
+      GFX.FixedColour      = (uint16_t) (rnd() & ~0x0020);
+      k                    = rnd() % 9;
       if (!(rnd() & 3))
       {
          GFX.ClipColors   = 1;
@@ -601,14 +730,14 @@ static int test_mode7(uint16_t *palette)
       }
 
       target(1);
-      mode7_reference(left, right, depths, k);
+      mode7_reference(family, left, right, depths, k);
       target(2);
       S9xMode7DeinterleaveVRAM();
-      Renderers_DrawMode7BG1Normal1x1[k](left, right, depths);
+      family->fn[k](left, right, depths);
 
       if (differ())
       {
-         printf("mode 7 FAIL: kind %u, round %u, %u to %u, repeat %u, flips %u %u\n", k, round,
+         printf("mode 7 FAIL: %s, kind %u, round %u, %u to %u, repeat %u, flips %u %u\n", family->name, k, round,
                (unsigned) left, (unsigned) right, (unsigned) regs.Mode7Repeat,
                (unsigned) regs.Mode7HFlip, (unsigned) regs.Mode7VFlip);
          return 1;
@@ -616,7 +745,7 @@ static int test_mode7(uint16_t *palette)
    }
 
    regs.StartY = regs.EndY = 0;
-   printf("mode 7 ok, %u pictures\n", (unsigned) T_ROUNDS / 2);
+   printf("mode 7 ok, %u pictures\n", (unsigned) 2 * T_ROUNDS);
    return 0;
 }
 
