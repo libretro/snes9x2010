@@ -222,6 +222,9 @@
 #include <arm_neon.h>
 #define TILE_HAVE_NEON 1
 #endif
+#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
+#define TILE_HAVE_SIMD 1
+#endif
 
 #if defined(TILE_HAVE_SSE2)
 
@@ -1050,13 +1053,9 @@ static uint8_t ConvertTile4h_even (uint8_t *pCache, uint32_t TileAddr, uint32_t 
 #undef DOBIT
 
 
-/* Renderer family code: 313 explicit static-void functions plus
- * 44 dispatch arrays. Definitions only -- no #include or fan-out
- * macros. Functions are grouped by family (DrawTile16,
- * DrawClippedTile16, DrawMosaicPixel16, DrawBackdrop16, native
- * Mode 7, mosaic Mode 7, then the five Mode 7 hires variants).
- * Each family has a section banner that describes its math
- * variants and any per-BG bake-ins. */
+/* The renderers, by family: DrawTile16, DrawClippedTile16, DrawMosaicPixel16,
+ * DrawBackdrop16 and Mode 7.  A family has a table of nine for each layout of the
+ * frame, one for each kind of colour math. */
 
 #define GET_CACHED_TILE() \
 	uint32_t	TileNumber, TileAddr; \
@@ -1095,6 +1094,12 @@ static uint8_t ConvertTile4h_even (uint8_t *pCache, uint32_t TileAddr, uint32_t 
 		GFX.RealScreenColors = DirectColourMaps[(Tile >> 10) & 7]; \
 	} \
 	GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors
+
+/* The nine kinds of colour math, as the tables of renderers have them. */
+enum
+{
+	MATH_NONE, MATH_ADD, MATH_ADDF12, MATH_ADDS12, MATH_SUB, MATH_SUBF12, MATH_SUBS12, MATH_ADDB, MATH_ADDS12B
+};
 
 #define NOMATH(Op, Main, Sub, SD) \
 	(Main)
@@ -1144,23 +1149,9 @@ static uint8_t ConvertTile4h_even (uint8_t *pCache, uint32_t TileAddr, uint32_t 
  * uint32_t LineCount). Four parameters -- the smallest of any tile
  * family, since unclipped tiles don't need StartPixel or Width.
  *
- * Six NAME2 variants emitted: Normal1x1, Normal2x1, Normal4x1,
- * Hires, Interlace, HiresInterlace. Per NAME2:
- *   BPSTART = StartLine                               (non-interlace)
- *           = (StartLine * 2 + BG.InterlaceLine)      (interlace)
- *   BP_STEP = 8                                       (PITCH = 1)
- *           = 16                                      (PITCH = 2)
- *
- * 7 math variants per NAME2, 6 NAME2 = 42 functions + 6 dispatch
- * arrays.
- *
- * This is the last templated family to be de-templated. Once this
- * commit lands, no `#include "tile.c"` self-recursion remains
- * inside the `#ifndef NAME1` branch -- so the level-2 and level-3
- * dispatch (the `#else` branches that handled `NAME1` defined and
- * `NAME1 + NAME2` defined) becomes dead code. This commit also
- * removes that scaffold (Stage 3 of the tile-untangle plan).
- */
+ * Those for a frame of the screen's own width, Normal1x1, are here.  The others,
+ * Normal2x1, Normal4x1, Hires, Interlace and HiresInterlace, are made from
+ * tile_draw_wide, whole tiles and cut ones. */
 
 /* ---- Section-internal pixel plotters -------------------------------
  *
@@ -1254,26 +1245,6 @@ static uint8_t ConvertTile4h_even (uint8_t *pCache, uint32_t TileAddr, uint32_t 
      OffsetInLine + 2 * (W) - 2 >= ((SNES_WIDTH - 1) << 1) || \
      (OffsetInLine + 2 * (W) - 2 >= S9xCurRenderRegs->RealPPL && OffsetInLine <= S9xCurRenderRegs->RealPPL))
 #define HIRES_EDGE_RUN() HIRES_EDGE_SPAN(8)
-
-/* Per-function bodies: explicit, fully inlined ----------------
- *
- * Each function below renders an unclipped 8-pixel-wide tile for
- * one (NAME2, math) combination. The body is the four flip-case
- * branches (no flip / V-flip / H-flip / V+H flip), each running
- * a per-line for-loop that calls the section's pixel plotter
- * (DRAW_PIXEL_*) for each of the 8 source pixels.
- *
- * BPSTART (the offset into the 8x8 cached tile) and BP_STEP (the
- * per-line stride) are per-NAME2: non-interlace uses
- * BPSTART = StartLine, BP_STEP = 8; interlace uses
- * BPSTART = StartLine*2 + BG.InterlaceLine, BP_STEP = 16.
- *
- * The math op (NOMATH / REGMATH / MATHF1_2 / MATHS1_2, paired with
- * ADD or SUB) is baked in per-function and threaded into the
- * plotter call as the last two parameters. The plotter macro
- * expands the math at compile time.
- *
- * Six NAME2 x 7 math = 42 functions plus 6 dispatch arrays. */
 
 /* SSE2 / NEON helper: one row (8 pixels) of an unclipped DrawTile16
  * Normal1x1 NOMATH path. Computes (Pix != 0 && Z1 > DB[n]) per byte
@@ -1375,224 +1346,6 @@ static INLINE void tile_draw_row_nomath_n1x1(uint8_t *db, uint16_t *s,
     uint16x8_t s_old  = vld1q_u16(s);
     uint16x8_t s_new  = vbslq_u16(mask16, colors, s_old);
     vst1q_u16(s, s_new);
-#endif
-}
-/* One row of an unclipped DrawTile16 Normal2x1 NOMATH tile: each of the
- * 8 tile pixels covers two output pixels.  A pixel is drawn when it is
- * not transparent and Z1 beats the depth at its first output pixel; it
- * then takes both colours and both depths. */
-static INLINE void tile_draw_row_nomath_n2x1(uint8_t *db, uint16_t *s,
-		const uint8_t *bp, int hflip,
-		unsigned Z1, unsigned Z2,
-		const uint16_t *palette)
-{
-#if defined(TILE_HAVE_SSE2)
-    __m128i zero, pix, pix16, db_load, mask16, colors, newdb;
-    __m128i mask_lo, mask_hi, col_lo, col_hi, s_lo, s_hi;
-    unsigned p01, p23, p45, p67;
-
-    zero = _mm_setzero_si128();
-    pix  = _mm_loadl_epi64((const __m128i *)bp);
-    if (hflip)
-    {
-        pix = _mm_shufflelo_epi16(pix, _MM_SHUFFLE(0, 1, 2, 3));
-        pix = _mm_or_si128(_mm_slli_epi16(pix, 8), _mm_srli_epi16(pix, 8));
-    }
-    pix16   = _mm_unpacklo_epi8(pix, zero);
-    db_load = _mm_loadu_si128((const __m128i *)db);
-
-    /* One 16-bit lane per tile pixel: the low byte is the depth that
-     * is tested, and both bytes of the lane are that pixel's two
-     * depth cells. */
-    mask16 = _mm_andnot_si128(_mm_cmpeq_epi16(pix16, zero),
-        _mm_cmpgt_epi16(_mm_set1_epi16((short)Z1),
-            _mm_and_si128(db_load, _mm_set1_epi16(0x00ff))));
-
-    p01 = (unsigned)_mm_extract_epi16(pix, 0);
-    p23 = (unsigned)_mm_extract_epi16(pix, 1);
-    p45 = (unsigned)_mm_extract_epi16(pix, 2);
-    p67 = (unsigned)_mm_extract_epi16(pix, 3);
-    colors = _mm_cvtsi32_si128((int)(unsigned)palette[p01 & 0xFF]);
-    colors = _mm_insert_epi16(colors, palette[(p01 >> 8) & 0xFF], 1);
-    colors = _mm_insert_epi16(colors, palette[p23        & 0xFF], 2);
-    colors = _mm_insert_epi16(colors, palette[(p23 >> 8) & 0xFF], 3);
-    colors = _mm_insert_epi16(colors, palette[p45        & 0xFF], 4);
-    colors = _mm_insert_epi16(colors, palette[(p45 >> 8) & 0xFF], 5);
-    colors = _mm_insert_epi16(colors, palette[p67        & 0xFF], 6);
-    colors = _mm_insert_epi16(colors, palette[(p67 >> 8) & 0xFF], 7);
-
-    newdb = _mm_or_si128(_mm_and_si128(mask16, _mm_set1_epi8((char)Z2)),
-                         _mm_andnot_si128(mask16, db_load));
-    _mm_storeu_si128((__m128i *)db, newdb);
-
-    mask_lo = _mm_unpacklo_epi16(mask16, mask16);
-    mask_hi = _mm_unpackhi_epi16(mask16, mask16);
-    col_lo  = _mm_unpacklo_epi16(colors, colors);
-    col_hi  = _mm_unpackhi_epi16(colors, colors);
-    s_lo    = _mm_loadu_si128((const __m128i *)s);
-    s_hi    = _mm_loadu_si128((const __m128i *)(s + 8));
-    _mm_storeu_si128((__m128i *)s,
-        _mm_or_si128(_mm_and_si128(mask_lo, col_lo), _mm_andnot_si128(mask_lo, s_lo)));
-    _mm_storeu_si128((__m128i *)(s + 8),
-        _mm_or_si128(_mm_and_si128(mask_hi, col_hi), _mm_andnot_si128(mask_hi, s_hi)));
-#else /* TILE_HAVE_NEON */
-    uint16_t     col_buf[8] __attribute__((aligned(16)));
-    uint8_t      pix_buf[8] __attribute__((aligned(16)));
-    uint8x8_t    pix, mask8;
-    uint8x8x2_t  cells;
-    uint16x8_t   mask16, colors;
-    uint16x8x2_t mask2, col2;
-
-    pix = vld1_u8(bp);
-    if (hflip)
-        pix = vrev64_u8(pix);
-
-    /* val[0] holds the eight tested depths, val[1] their neighbours. */
-    cells = vld2_u8(db);
-    mask8 = vand_u8(vmvn_u8(vceq_u8(pix, vdup_n_u8(0))),
-                    vcgt_u8(vdup_n_u8(Z1), cells.val[0]));
-
-    vst1_u8(pix_buf, pix);
-    col_buf[0] = palette[pix_buf[0]];
-    col_buf[1] = palette[pix_buf[1]];
-    col_buf[2] = palette[pix_buf[2]];
-    col_buf[3] = palette[pix_buf[3]];
-    col_buf[4] = palette[pix_buf[4]];
-    col_buf[5] = palette[pix_buf[5]];
-    col_buf[6] = palette[pix_buf[6]];
-    col_buf[7] = palette[pix_buf[7]];
-    colors = vld1q_u16(col_buf);
-
-    cells.val[0] = vbsl_u8(mask8, vdup_n_u8(Z2), cells.val[0]);
-    cells.val[1] = vbsl_u8(mask8, vdup_n_u8(Z2), cells.val[1]);
-    vst2_u8(db, cells);
-
-    mask16 = vreinterpretq_u16_s16(vmovl_s8(vreinterpret_s8_u8(mask8)));
-    mask2  = vzipq_u16(mask16, mask16);
-    col2   = vzipq_u16(colors, colors);
-    vst1q_u16(s,     vbslq_u16(mask2.val[0], col2.val[0], vld1q_u16(s)));
-    vst1q_u16(s + 8, vbslq_u16(mask2.val[1], col2.val[1], vld1q_u16(s + 8)));
-#endif
-}
-
-/* One row of an unclipped DrawTile16 Hires NOMATH tile away from the
- * line edges.  Tile pixel n tests the depth at 2n and, when drawn,
- * puts its colour at 2n+1, the subscreen's colour (black under a
- * colour window) at 2n+2, and its depth at 2n and 2n+1.  No two pixels
- * touch the same cell, so the sixteen colours at s[1..16] are read
- * once, merged and written back.  sub is the subscreen row, or NULL
- * for black. */
-static INLINE void tile_draw_row_nomath_hires(uint8_t *db, uint16_t *s,
-		const uint16_t *sub, const uint8_t *bp, int hflip,
-		unsigned Z1, unsigned Z2,
-		const uint16_t *palette)
-{
-#if defined(TILE_HAVE_SSE2)
-    __m128i zero, pix, pix16, db_load, mask16, colors, newdb, odd;
-    __m128i mask_lo, mask_hi, val_lo, val_hi, s_lo, s_hi, sub_lo, sub_hi;
-    unsigned p01, p23, p45, p67;
-
-    zero = _mm_setzero_si128();
-    pix  = _mm_loadl_epi64((const __m128i *)bp);
-    if (hflip)
-    {
-        pix = _mm_shufflelo_epi16(pix, _MM_SHUFFLE(0, 1, 2, 3));
-        pix = _mm_or_si128(_mm_slli_epi16(pix, 8), _mm_srli_epi16(pix, 8));
-    }
-    pix16   = _mm_unpacklo_epi8(pix, zero);
-    db_load = _mm_loadu_si128((const __m128i *)db);
-
-    mask16 = _mm_andnot_si128(_mm_cmpeq_epi16(pix16, zero),
-        _mm_cmpgt_epi16(_mm_set1_epi16((short)Z1),
-            _mm_and_si128(db_load, _mm_set1_epi16(0x00ff))));
-
-    p01 = (unsigned)_mm_extract_epi16(pix, 0);
-    p23 = (unsigned)_mm_extract_epi16(pix, 1);
-    p45 = (unsigned)_mm_extract_epi16(pix, 2);
-    p67 = (unsigned)_mm_extract_epi16(pix, 3);
-    colors = _mm_cvtsi32_si128((int)(unsigned)palette[p01 & 0xFF]);
-    colors = _mm_insert_epi16(colors, palette[(p01 >> 8) & 0xFF], 1);
-    colors = _mm_insert_epi16(colors, palette[p23        & 0xFF], 2);
-    colors = _mm_insert_epi16(colors, palette[(p23 >> 8) & 0xFF], 3);
-    colors = _mm_insert_epi16(colors, palette[p45        & 0xFF], 4);
-    colors = _mm_insert_epi16(colors, palette[(p45 >> 8) & 0xFF], 5);
-    colors = _mm_insert_epi16(colors, palette[p67        & 0xFF], 6);
-    colors = _mm_insert_epi16(colors, palette[(p67 >> 8) & 0xFF], 7);
-
-    newdb = _mm_or_si128(_mm_and_si128(mask16, _mm_set1_epi8((char)Z2)),
-                         _mm_andnot_si128(mask16, db_load));
-    _mm_storeu_si128((__m128i *)db, newdb);
-
-    /* s[1..8] and s[9..16]: even lanes are the cells at 2n+1, odd
-     * lanes the cells at 2n+2, which line up with the same lanes of
-     * the subscreen row. */
-    if (sub)
-    {
-        sub_lo = _mm_loadu_si128((const __m128i *)(sub + 1));
-        sub_hi = _mm_loadu_si128((const __m128i *)(sub + 9));
-    }
-    else
-        sub_lo = sub_hi = zero;
-    odd     = _mm_set1_epi32((int)0xffff0000);
-    val_lo  = _mm_unpacklo_epi16(colors, colors);
-    val_hi  = _mm_unpackhi_epi16(colors, colors);
-    val_lo  = _mm_or_si128(_mm_and_si128(odd, sub_lo), _mm_andnot_si128(odd, val_lo));
-    val_hi  = _mm_or_si128(_mm_and_si128(odd, sub_hi), _mm_andnot_si128(odd, val_hi));
-    mask_lo = _mm_unpacklo_epi16(mask16, mask16);
-    mask_hi = _mm_unpackhi_epi16(mask16, mask16);
-    s_lo    = _mm_loadu_si128((const __m128i *)(s + 1));
-    s_hi    = _mm_loadu_si128((const __m128i *)(s + 9));
-    _mm_storeu_si128((__m128i *)(s + 1),
-        _mm_or_si128(_mm_and_si128(mask_lo, val_lo), _mm_andnot_si128(mask_lo, s_lo)));
-    _mm_storeu_si128((__m128i *)(s + 9),
-        _mm_or_si128(_mm_and_si128(mask_hi, val_hi), _mm_andnot_si128(mask_hi, s_hi)));
-#else /* TILE_HAVE_NEON */
-    static const uint16_t odd_lanes[8] = { 0, 0xffff, 0, 0xffff, 0, 0xffff, 0, 0xffff };
-    uint16_t     col_buf[8] __attribute__((aligned(16)));
-    uint8_t      pix_buf[8] __attribute__((aligned(16)));
-    uint8x8_t    pix, mask8;
-    uint8x8x2_t  cells;
-    uint16x8_t   mask16, colors, sub_lo, sub_hi, odd;
-    uint16x8x2_t mask2, col2;
-
-    pix = vld1_u8(bp);
-    if (hflip)
-        pix = vrev64_u8(pix);
-
-    cells = vld2_u8(db);
-    mask8 = vand_u8(vmvn_u8(vceq_u8(pix, vdup_n_u8(0))),
-                    vcgt_u8(vdup_n_u8(Z1), cells.val[0]));
-
-    vst1_u8(pix_buf, pix);
-    col_buf[0] = palette[pix_buf[0]];
-    col_buf[1] = palette[pix_buf[1]];
-    col_buf[2] = palette[pix_buf[2]];
-    col_buf[3] = palette[pix_buf[3]];
-    col_buf[4] = palette[pix_buf[4]];
-    col_buf[5] = palette[pix_buf[5]];
-    col_buf[6] = palette[pix_buf[6]];
-    col_buf[7] = palette[pix_buf[7]];
-    colors = vld1q_u16(col_buf);
-
-    cells.val[0] = vbsl_u8(mask8, vdup_n_u8(Z2), cells.val[0]);
-    cells.val[1] = vbsl_u8(mask8, vdup_n_u8(Z2), cells.val[1]);
-    vst2_u8(db, cells);
-
-    if (sub)
-    {
-        sub_lo = vld1q_u16(sub + 1);
-        sub_hi = vld1q_u16(sub + 9);
-    }
-    else
-        sub_lo = sub_hi = vdupq_n_u16(0);
-    odd    = vld1q_u16(odd_lanes);
-    mask16 = vreinterpretq_u16_s16(vmovl_s8(vreinterpret_s8_u8(mask8)));
-    mask2  = vzipq_u16(mask16, mask16);
-    col2   = vzipq_u16(colors, colors);
-    vst1q_u16(s + 1, vbslq_u16(mask2.val[0],
-        vbslq_u16(odd, sub_lo, col2.val[0]), vld1q_u16(s + 1)));
-    vst1q_u16(s + 9, vbslq_u16(mask2.val[1],
-        vbslq_u16(odd, sub_hi, col2.val[1]), vld1q_u16(s + 9)));
 #endif
 }
 
@@ -2730,3160 +2483,417 @@ static void (*Renderers_DrawTile16Normal1x1[9]) (uint32_t, uint32_t, uint32_t, u
     DrawTile16AddS1_2Brightness_Normal1x1,
 };
 
-/* DrawTile16 NAME2 = Normal2x1: 7 math variants. */
-static void DrawTile16_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
+/* ---- Tiles in a frame that is wider than the screen ------------------
+ *
+ * Every pixel is two of the frame, four, or in the hires modes the second of two
+ * and the first of the next.  All of them go by the depth and the subscreen at the
+ * first of theirs.  One function draws a tile for all of the layouts, and is made
+ * into one for each of them and each kind of colour math below. */
+
+enum
 {
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
-    {
-        int hflip = (Tile & H_FLIP) != 0;
-        int bp_step;
-        const unsigned  z1  = GFX.Z1;
-        const unsigned  z2  = GFX.Z2;
-        const uint16_t *pal = GFX.ScreenColors;
-        uint8_t        *db  = GFX.DB;
-        uint16_t       *sc  = GFX.S;
-        const uint32_t  ppl = S9xCurRenderRegs->PPL;
-        if (!(Tile & V_FLIP))
-        {
-            bp = pCache + StartLine;
-            bp_step = 8;
-        }
-        else
-        {
-            bp = pCache + 56 - StartLine;
-            bp_step = -8;
-        }
-        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
-        {
-            tile_draw_row_nomath_n2x1(db + Offset, sc + Offset, bp,
-                                      hflip, z1, z2, pal);
-        }
-        (void) Pix; (void) n;
-    }
+	TILE_X2 = 2, TILE_X4 = 4, TILE_HIRES = 1
+};
+
+/* Pixel N, in Pix, with the math of the function that this is in. */
+#define TILE_BY_MATH(PIXEL, N, M) \
+	switch (math) \
+	{ \
+		case MATH_NONE:   PIXEL(N, M, NOMATH,   ADD) break; \
+		case MATH_ADD:    PIXEL(N, M, REGMATH,  ADD) break; \
+		case MATH_ADDF12: PIXEL(N, M, MATHF1_2, ADD) break; \
+		case MATH_ADDS12: PIXEL(N, M, MATHS1_2, ADD) break; \
+		case MATH_SUB:    PIXEL(N, M, REGMATH,  SUB) break; \
+		case MATH_SUBF12: PIXEL(N, M, MATHF1_2, SUB) break; \
+		case MATH_SUBS12: PIXEL(N, M, MATHS1_2, SUB) break; \
+		case MATH_ADDB:   PIXEL(N, M, REGMATH,  ADD_BRIGHTNESS) break; \
+		default:          PIXEL(N, M, MATHS1_2, ADD_BRIGHTNESS) break; \
+	}
+
+/* Eight colours by the pixels in lanes of 16 bits */
+#if defined(TILE_HAVE_SSE2)
+static INLINE __m128i tile_gather_sse2 (const uint16_t *pal, __m128i i)
+{
+	__m128i	c = _mm_cvtsi32_si128(pal[_mm_extract_epi16(i, 0)]);
+
+	c = _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 1)], 1);
+	c = _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 2)], 2);
+	c = _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 3)], 3);
+	c = _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 4)], 4);
+	c = _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 5)], 5);
+	c = _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 6)], 6);
+	return _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 7)], 7);
+}
+
+static INLINE __m128i tile_pick_sse2 (__m128i mask, __m128i a, __m128i b)
+{
+	return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
+}
+
+#elif defined(TILE_HAVE_NEON)
+static INLINE uint16x8_t tile_gather_neon (const uint16_t *pal, uint8x8_t pix)
+{
+	uint8_t	i[8];
+	uint16_t	c[8];
+
+	vst1_u8(i, pix);
+	c[0] = pal[i[0]];
+	c[1] = pal[i[1]];
+	c[2] = pal[i[2]];
+	c[3] = pal[i[3]];
+	c[4] = pal[i[4]];
+	c[5] = pal[i[5]];
+	c[6] = pal[i[6]];
+	c[7] = pal[i[7]];
+	return vld1q_u16(c);
+}
+
+/* A mask of bytes as one of 16 bits */
+static INLINE uint16x8_t tile_wide_neon (uint8x8_t v)
+{
+	return vreinterpretq_u16_u8(tile_neon_dup_each_byte(v));
+}
+
+static INLINE int tile_any_neon (uint8x8_t v)
+{
+	return vget_lane_u64(vreinterpret_u64_u8(v), 0) != 0;
+}
+#endif
+
+/* The colour math of eight at once.  there has what the subscreen's depth is for each,
+ * and with that whether it has anything. */
+#if defined(TILE_HAVE_SSE2)
+static S9X_ALWAYS_INLINE __m128i tile_math_sse2 (__m128i c, __m128i there, __m128i sub, const int math)
+{
+	const __m128i	fixed = _mm_set1_epi16((short) GFX.FixedColour);
+	const int	minus = math >= MATH_SUB && math <= MATH_SUBS12;
+	const __m128i	cap = _mm_set1_epi16((math >= MATH_ADDB) ? brightness_cap[63] : 0x1f);
+
+	if (math == MATH_NONE)
+		return c;
+	if (math == MATH_ADDF12 || math == MATH_SUBF12)
+	{
+		if (GFX.ClipColors)
+			return minus ? tile_color_sub_sse2(c, fixed) : tile_color_add_sse2(c, fixed);
+		return minus ? tile_color_sub_half_sse2(c, fixed) : tile_color_add_half_sse2(c, fixed);
+	}
+	if (math == MATH_ADD || math == MATH_SUB || math == MATH_ADDB || GFX.ClipColors)
+	{
+		sub = tile_select_sub_or_fixed_sse2(there, sub, fixed);
+		return minus ? tile_color_sub_sse2(c, sub) : tile_color_add_cap_sse2(c, sub, cap);
+	}
+	there = _mm_cmpeq_epi8(_mm_and_si128(there, _mm_set1_epi8(0x20)), _mm_set1_epi8(0x20));
+	return tile_pick_sse2(_mm_unpacklo_epi8(there, there),
+		minus ? tile_color_sub_half_sse2(c, sub) : tile_color_add_half_sse2(c, sub),
+		minus ? tile_color_sub_sse2(c, fixed) : tile_color_add_cap_sse2(c, fixed, cap));
+}
+#elif defined(TILE_HAVE_NEON)
+static S9X_ALWAYS_INLINE uint16x8_t tile_math_neon (uint16x8_t c, uint8x8_t there, uint16x8_t sub, const int math)
+{
+	const uint16x8_t	fixed = vdupq_n_u16(GFX.FixedColour);
+	const int	minus = math >= MATH_SUB && math <= MATH_SUBS12;
+	const uint16x8_t	cap = vdupq_n_u16((math >= MATH_ADDB) ? brightness_cap[63] : 0x1f);
+
+	if (math == MATH_NONE)
+		return c;
+	if (math == MATH_ADDF12 || math == MATH_SUBF12)
+	{
+		if (GFX.ClipColors)
+			return minus ? tile_color_sub_neon(c, fixed) : tile_color_add_neon(c, fixed);
+		return minus ? tile_color_sub_half_neon(c, fixed) : tile_color_add_half_neon(c, fixed);
+	}
+	if (math == MATH_ADD || math == MATH_SUB || math == MATH_ADDB || GFX.ClipColors)
+	{
+		sub = tile_select_sub_or_fixed_neon(there, sub, fixed);
+		return minus ? tile_color_sub_neon(c, sub) : tile_color_add_cap_neon(c, sub, cap);
+	}
+	there = vceq_u8(vand_u8(there, vdup_n_u8(0x20)), vdup_n_u8(0x20));
+	return vbslq_u16(vreinterpretq_u16_u8(tile_neon_dup_each_byte(there)),
+		minus ? tile_color_sub_half_neon(c, sub) : tile_color_add_half_neon(c, sub),
+		minus ? tile_color_sub_neon(c, fixed) : tile_color_add_cap_neon(c, fixed, cap));
+}
+#endif
+
+#if defined(TILE_HAVE_SSE2)
+/* The first of each two or four of the frame, for eight pixels */
+static S9X_ALWAYS_INLINE __m128i tile_first_sse2 (const uint16_t *p, const int shape)
+{
+	__m128i	lo = _mm_loadu_si128((const __m128i *) p), hi = _mm_loadu_si128((const __m128i *) (p + 8));
+
+	if (shape == TILE_X4)
+	{
+		const __m128i	lo2 = _mm_loadu_si128((const __m128i *) (p + 16)), hi2 = _mm_loadu_si128((const __m128i *) (p + 24));
+
+		lo = _mm_unpacklo_epi64(_mm_shuffle_epi32(lo, _MM_SHUFFLE(2, 0, 2, 0)), _mm_shuffle_epi32(hi, _MM_SHUFFLE(2, 0, 2, 0)));
+		hi = _mm_unpacklo_epi64(_mm_shuffle_epi32(lo2, _MM_SHUFFLE(2, 0, 2, 0)), _mm_shuffle_epi32(hi2, _MM_SHUFFLE(2, 0, 2, 0)));
+	}
+	return _mm_packs_epi32(_mm_srai_epi32(_mm_slli_epi32(lo, 16), 16), _mm_srai_epi32(_mm_slli_epi32(hi, 16), 16));
+}
+
+static S9X_ALWAYS_INLINE __m128i tile_first8_sse2 (const uint8_t *p, const int shape)
+{
+	__m128i	v = _mm_loadu_si128((const __m128i *) p);
+
+	if (shape == TILE_X4)
+	{
+		const __m128i	k = _mm_set1_epi32(0xff);
+
+		v = _mm_packs_epi32(_mm_and_si128(v, k), _mm_and_si128(_mm_loadu_si128((const __m128i *) (p + 16)), k));
+	}
+	else
+		v = _mm_and_si128(v, _mm_set1_epi16(0xff));
+	return _mm_packus_epi16(v, v);
+}
+
+/* v where m has it */
+static INLINE void tile_put_sse2 (uint16_t *p, __m128i m, __m128i v)
+{
+	_mm_storeu_si128((__m128i *) p, tile_pick_sse2(m, v, _mm_loadu_si128((const __m128i *) p)));
+}
+
+/* Draws eight pixels, those that m has a byte set for, with the colour c.  In hires
+ * real is the colour that is not clipped. */
+static S9X_ALWAYS_INLINE void tile_put_wide_sse2 (uint32_t Offset, __m128i m, __m128i c, __m128i real, unsigned z, const int math, const int shape)
+{
+	uint16_t	*sc = GFX.S + Offset;
+	uint8_t	*db = GFX.DB + Offset;
+	const __m128i	vz    = _mm_set1_epi8((char) z);
+	const __m128i	there = tile_first8_sse2(GFX.SubZBuffer + Offset, shape);
+	const __m128i	m16   = _mm_unpacklo_epi8(m, m);
+	const __m128i	mlo   = _mm_unpacklo_epi16(m16, m16), mhi = _mm_unpackhi_epi16(m16, m16);
+	const __m128i	a     = tile_math_sse2(c, there, tile_first_sse2(GFX.SubScreen + Offset, shape), math);
+
+	if (shape == TILE_X4)
+	{
+		const __m128i	alo = _mm_unpacklo_epi16(a, a), ahi = _mm_unpackhi_epi16(a, a);
+
+		tile_put_sse2(sc,      _mm_unpacklo_epi32(mlo, mlo), _mm_unpacklo_epi32(alo, alo));
+		tile_put_sse2(sc + 8,  _mm_unpackhi_epi32(mlo, mlo), _mm_unpackhi_epi32(alo, alo));
+		tile_put_sse2(sc + 16, _mm_unpacklo_epi32(mhi, mhi), _mm_unpacklo_epi32(ahi, ahi));
+		tile_put_sse2(sc + 24, _mm_unpackhi_epi32(mhi, mhi), _mm_unpackhi_epi32(ahi, ahi));
+		_mm_storeu_si128((__m128i *) db, tile_pick_sse2(mlo, vz, _mm_loadu_si128((const __m128i *) db)));
+		db += 16;
+		_mm_storeu_si128((__m128i *) db, tile_pick_sse2(mhi, vz, _mm_loadu_si128((const __m128i *) db)));
+		return;
+	}
+	if (shape == TILE_HIRES)
+	{
+		const __m128i	other = GFX.ClipColors ? _mm_setzero_si128() : tile_first_sse2(GFX.SubScreen + Offset + 2, shape);
+		const __m128i	b     = tile_math_sse2(other, there, real, math);
+
+		tile_put_sse2(sc + 1, mlo, _mm_unpacklo_epi16(a, b));
+		tile_put_sse2(sc + 9, mhi, _mm_unpackhi_epi16(a, b));
+	}
+	else
+	{
+		tile_put_sse2(sc,     mlo, _mm_unpacklo_epi16(a, a));
+		tile_put_sse2(sc + 8, mhi, _mm_unpackhi_epi16(a, a));
+	}
+	_mm_storeu_si128((__m128i *) db, tile_pick_sse2(m16, vz, _mm_loadu_si128((const __m128i *) db)));
+}
+#elif defined(TILE_HAVE_NEON)
+static S9X_ALWAYS_INLINE uint16x8_t tile_first_neon (const uint16_t *p, const int shape)
+{
+	return (shape == TILE_X4) ? vld4q_u16(p).val[0] : vld2q_u16(p).val[0];
+}
+
+static S9X_ALWAYS_INLINE uint8x8_t tile_first8_neon (const uint8_t *p, const int shape)
+{
+	return (shape == TILE_X4) ? vld4_u8(p).val[0] : vld2_u8(p).val[0];
+}
+
+/* Draws eight pixels, those that m has a byte set for, with the colour c.  In hires
+ * real is the colour that is not clipped. */
+static S9X_ALWAYS_INLINE void tile_put_wide_neon (uint32_t Offset, uint8x8_t m, uint16x8_t c, uint16x8_t real, unsigned z, const int math, const int shape)
+{
+	uint16_t	*sc = GFX.S + Offset;
+	uint8_t	*db = GFX.DB + Offset;
+	const uint8x8_t	vz    = vdup_n_u8((uint8_t) z);
+	const uint8x8_t	there = tile_first8_neon(GFX.SubZBuffer + Offset, shape);
+	const uint16x8_t	m16   = tile_wide_neon(m);
+	const uint16x8_t	a     = tile_math_neon(c, there, tile_first_neon(GFX.SubScreen + Offset, shape), math);
+
+	if (shape == TILE_X4)
+	{
+		uint16x8x4_t	s = vld4q_u16(sc);
+		uint8x8x4_t	d = vld4_u8(db);
+
+		s.val[0] = vbslq_u16(m16, a, s.val[0]);
+		s.val[1] = vbslq_u16(m16, a, s.val[1]);
+		s.val[2] = vbslq_u16(m16, a, s.val[2]);
+		s.val[3] = vbslq_u16(m16, a, s.val[3]);
+		vst4q_u16(sc, s);
+		d.val[0] = vbsl_u8(m, vz, d.val[0]);
+		d.val[1] = vbsl_u8(m, vz, d.val[1]);
+		d.val[2] = vbsl_u8(m, vz, d.val[2]);
+		d.val[3] = vbsl_u8(m, vz, d.val[3]);
+		vst4_u8(db, d);
+	}
+	else
+	{
+		uint16x8x2_t	s;
+		uint8x8x2_t	d = vld2_u8(db);
+		uint16x8_t	b = a;
+
+		if (shape == TILE_HIRES)
+		{
+			b = GFX.ClipColors ? vdupq_n_u16(0) : tile_first_neon(GFX.SubScreen + Offset + 2, shape);
+			b = tile_math_neon(b, there, real, math);
+			sc++;
+		}
+		s = vld2q_u16(sc);
+		s.val[0] = vbslq_u16(m16, a, s.val[0]);
+		s.val[1] = vbslq_u16(m16, b, s.val[1]);
+		vst2q_u16(sc, s);
+		d.val[0] = vbsl_u8(m, vz, d.val[0]);
+		d.val[1] = vbsl_u8(m, vz, d.val[1]);
+		vst2_u8(db, d);
+	}
+}
+#endif
+
+#if defined(TILE_HAVE_SIMD)
+/* From 8 - a on, a mask that has the bytes from a up; from 16 - b, those below b. */
+static const uint8_t	tile_keep[24] =
+{
+	0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0
+};
+
+/* Eight pixels of a tile or of Mode 7, from from up to to.  In hires they have to
+ * be away from both ends of the line. */
+static S9X_ALWAYS_INLINE void tile_draw_wide8 (const uint8_t *pix, const int hflip, const uint32_t from, const uint32_t to, uint32_t Offset, unsigned z1, unsigned z2, const int math, const int shape)
+{
+#if defined(TILE_HAVE_SSE2)
+	const __m128i	bias = _mm_set1_epi8((char) 0x80), none = _mm_setzero_si128();
+	__m128i	p = _mm_loadl_epi64((const __m128i *) pix), m;
+
+	if (hflip)
+	{
+		p = _mm_shufflelo_epi16(p, _MM_SHUFFLE(0, 1, 2, 3));
+		p = _mm_or_si128(_mm_slli_epi16(p, 8), _mm_srli_epi16(p, 8));
+	}
+	if (from)
+		p = _mm_and_si128(p, _mm_loadl_epi64((const __m128i *) (tile_keep + 8 - from)));
+	if (to != 8)
+		p = _mm_and_si128(p, _mm_loadl_epi64((const __m128i *) (tile_keep + 16 - to)));
+	m = _mm_andnot_si128(_mm_cmpeq_epi8(p, none),
+		_mm_cmpgt_epi8(_mm_xor_si128(_mm_set1_epi8((char) z1), bias), _mm_xor_si128(tile_first8_sse2(GFX.DB + Offset, shape), bias)));
+	if (!(_mm_movemask_epi8(m) & 0xff))
+		return;
+	p = _mm_unpacklo_epi8(p, none);
+	tile_put_wide_sse2(Offset, m, tile_gather_sse2(GFX.ScreenColors, p),
+		(shape == TILE_HIRES) ? tile_gather_sse2(GFX.RealScreenColors, p) : none, z2, math, shape);
 #else
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-        }
-    }
+	uint8x8_t	p = vld1_u8(pix), m;
+
+	if (hflip)
+		p = vrev64_u8(p);
+	if (from)
+		p = vand_u8(p, vld1_u8(tile_keep + 8 - from));
+	if (to != 8)
+		p = vand_u8(p, vld1_u8(tile_keep + 16 - to));
+	m = vbic_u8(vcgt_u8(vdup_n_u8((uint8_t) z1), tile_first8_neon(GFX.DB + Offset, shape)), vceq_u8(p, vdup_n_u8(0)));
+	if (!tile_any_neon(m))
+		return;
+	tile_put_wide_neon(Offset, m, tile_gather_neon(GFX.ScreenColors, p),
+		(shape == TILE_HIRES) ? tile_gather_neon(GFX.RealScreenColors, p) : vdupq_n_u16(0), z2, math, shape);
 #endif
 }
-
-static void DrawTile16Add_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddBrightness_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddF1_2_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddS1_2_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddS1_2Brightness_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawTile16Sub_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-        }
-    }
-}
-
-static void DrawTile16SubF1_2_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-        }
-    }
-}
-
-static void DrawTile16SubS1_2_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-        }
-    }
-}
-
-static void (*Renderers_DrawTile16Normal2x1[9]) (uint32_t, uint32_t, uint32_t, uint32_t) =
-{
-    DrawTile16_Normal2x1,
-    DrawTile16Add_Normal2x1,
-    DrawTile16AddF1_2_Normal2x1,
-    DrawTile16AddS1_2_Normal2x1,
-    DrawTile16Sub_Normal2x1,
-    DrawTile16SubF1_2_Normal2x1,
-    DrawTile16SubS1_2_Normal2x1,
-    DrawTile16AddBrightness_Normal2x1,
-    DrawTile16AddS1_2Brightness_Normal2x1,
-};
-
-/* DrawTile16 NAME2 = Normal4x1: 7 math variants. */
-static void DrawTile16_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16Add_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddBrightness_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddF1_2_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddS1_2_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddS1_2Brightness_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawTile16Sub_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-        }
-    }
-}
-
-static void DrawTile16SubF1_2_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-        }
-    }
-}
-
-static void DrawTile16SubS1_2_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N4x1(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-        }
-    }
-}
-
-static void (*Renderers_DrawTile16Normal4x1[9]) (uint32_t, uint32_t, uint32_t, uint32_t) =
-{
-    DrawTile16_Normal4x1,
-    DrawTile16Add_Normal4x1,
-    DrawTile16AddF1_2_Normal4x1,
-    DrawTile16AddS1_2_Normal4x1,
-    DrawTile16Sub_Normal4x1,
-    DrawTile16SubF1_2_Normal4x1,
-    DrawTile16SubS1_2_Normal4x1,
-    DrawTile16AddBrightness_Normal4x1,
-    DrawTile16AddS1_2Brightness_Normal4x1,
-};
-
-/* DrawTile16 NAME2 = Hires: 7 math variants. */
-static void DrawTile16_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
-    if (!hires_edge)
-    {
-        int hflip = (Tile & H_FLIP) != 0;
-        int bp_step;
-        const unsigned  z1  = GFX.Z1;
-        const unsigned  z2  = GFX.Z2;
-        const uint16_t *pal = GFX.ScreenColors;
-        uint8_t        *db  = GFX.DB;
-        uint16_t       *sc  = GFX.S;
-        const uint32_t  ppl = S9xCurRenderRegs->PPL;
-        const uint16_t *sub = GFX.ClipColors ? NULL : GFX.SubScreen;
-        if (!(Tile & V_FLIP))
-        {
-            bp = pCache + StartLine;
-            bp_step = 8;
-        }
-        else
-        {
-            bp = pCache + 56 - StartLine;
-            bp_step = -8;
-        }
-        for (l = LineCount; l > 0; l--, bp += bp_step, Offset += ppl)
-        {
-            tile_draw_row_nomath_hires(db + Offset, sc + Offset,
-                                       sub ? sub + Offset : NULL,
-                                       bp, hflip, z1, z2, pal);
-        }
-        return;
-    }
 #endif
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], NOMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], NOMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-        }
-    }
+
+/* Draws the lines of a tile from StartLine, and of those the pixels from StartPixel
+ * up to EndPixel.  Interlaced, they are every other line of it. */
+static S9X_ALWAYS_INLINE void tile_draw_wide (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t EndPixel, uint32_t StartLine, uint32_t LineCount,
+	const int shape, const int interlace, const int math)
+{
+	const uint32_t	ppl  = S9xCurRenderRegs->PPL, OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+	const uint32_t	flip = (Tile & H_FLIP) ? 7 : 0;
+	const int	step = ((Tile & V_FLIP) ? -8 : 8) * (interlace ? 2 : 1);
+	uint8_t	*pCache, Pix;
+	const uint8_t	*bp;
+	uint32_t	n, TileNumber, TileAddr;
+
+	FIND_CACHED_TILE();
+	if (IS_BLANK_TILE())
+		return;
+	SELECT_PALETTE();
+	if (interlace)
+		StartLine = StartLine * 2 + BG.InterlaceLine;
+	bp = pCache + ((Tile & V_FLIP) ? 56 - StartLine : StartLine);
+
+#if defined(TILE_HAVE_SIMD)
+	{
+		const unsigned	z1 = GFX.Z1, z2 = GFX.Z2;
+		int	inside;
+
+		/* All eight have to be in the line, also of a tile that is cut. */
+		if (shape == TILE_HIRES)
+			inside = !HIRES_EDGE_RUN();
+		else
+			inside = (StartPixel == 0 && EndPixel == 8)
+				|| (OffsetInLine + 8 * shape <= SNES_WIDTH * (uint32_t) shape && (int32_t) Offset >= 0);
+		if (inside)
+		{
+			for (; LineCount; LineCount--, bp += step, Offset += ppl)
+				tile_draw_wide8(bp, flip, StartPixel, EndPixel, Offset, z1, z2, math, shape);
+			return;
+		}
+	}
+#endif
+	for (; LineCount; LineCount--, bp += step, Offset += ppl)
+		for (n = StartPixel; n < EndPixel; n++)
+		{
+			Pix = bp[n ^ flip];
+			if (shape == TILE_HIRES)
+			{
+				TILE_BY_MATH(DRAW_PIXEL_H2x1, n, Pix)
+			}
+			else if (shape == TILE_X2)
+			{
+				TILE_BY_MATH(DRAW_PIXEL_N2x1, n, Pix)
+			}
+			else
+			{
+				TILE_BY_MATH(DRAW_PIXEL_N4x1, n, Pix)
+			}
+		}
 }
 
-static void DrawTile16Add_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], REGMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], REGMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-        }
-    }
+/* The nine of a layout, whole and cut, with their tables. */
+#define TILE_WIDE_ONE(WHOLE, CUT, LAYOUT, SHAPE, INTERLACE, MATH) \
+static void WHOLE##_##LAYOUT (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount) \
+{ \
+	tile_draw_wide(Tile, Offset, 0, 8, StartLine, LineCount, SHAPE, INTERLACE, MATH); \
+} \
+static void CUT##_##LAYOUT (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount) \
+{ \
+	const uint32_t	end = StartPixel + Width; \
+	tile_draw_wide(Tile, Offset, StartPixel, (end > 8) ? 8 : end, StartLine, LineCount, SHAPE, INTERLACE, MATH); \
 }
-
-static void DrawTile16AddBrightness_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
+#define TILE_WIDE_NINE(FAMILY, LAYOUT) \
+{ \
+	FAMILY##_##LAYOUT, FAMILY##Add_##LAYOUT, FAMILY##AddF1_2_##LAYOUT, FAMILY##AddS1_2_##LAYOUT, \
+	FAMILY##Sub_##LAYOUT, FAMILY##SubF1_2_##LAYOUT, FAMILY##SubS1_2_##LAYOUT, \
+	FAMILY##AddBrightness_##LAYOUT, FAMILY##AddS1_2Brightness_##LAYOUT \
 }
+#define TILE_WIDE(LAYOUT, SHAPE, INTERLACE) \
+	TILE_WIDE_ONE(DrawTile16,                   DrawClippedTile16,                   LAYOUT, SHAPE, INTERLACE, MATH_NONE) \
+	TILE_WIDE_ONE(DrawTile16Add,                DrawClippedTile16Add,                LAYOUT, SHAPE, INTERLACE, MATH_ADD) \
+	TILE_WIDE_ONE(DrawTile16AddF1_2,            DrawClippedTile16AddF1_2,            LAYOUT, SHAPE, INTERLACE, MATH_ADDF12) \
+	TILE_WIDE_ONE(DrawTile16AddS1_2,            DrawClippedTile16AddS1_2,            LAYOUT, SHAPE, INTERLACE, MATH_ADDS12) \
+	TILE_WIDE_ONE(DrawTile16Sub,                DrawClippedTile16Sub,                LAYOUT, SHAPE, INTERLACE, MATH_SUB) \
+	TILE_WIDE_ONE(DrawTile16SubF1_2,            DrawClippedTile16SubF1_2,            LAYOUT, SHAPE, INTERLACE, MATH_SUBF12) \
+	TILE_WIDE_ONE(DrawTile16SubS1_2,            DrawClippedTile16SubS1_2,            LAYOUT, SHAPE, INTERLACE, MATH_SUBS12) \
+	TILE_WIDE_ONE(DrawTile16AddBrightness,      DrawClippedTile16AddBrightness,      LAYOUT, SHAPE, INTERLACE, MATH_ADDB) \
+	TILE_WIDE_ONE(DrawTile16AddS1_2Brightness,  DrawClippedTile16AddS1_2Brightness,  LAYOUT, SHAPE, INTERLACE, MATH_ADDS12B) \
+static void (*Renderers_DrawTile16##LAYOUT[9]) (uint32_t, uint32_t, uint32_t, uint32_t) = TILE_WIDE_NINE(DrawTile16, LAYOUT); \
+static void (*Renderers_DrawClippedTile16##LAYOUT[9]) (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) = TILE_WIDE_NINE(DrawClippedTile16, LAYOUT);
 
-static void DrawTile16AddF1_2_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddS1_2_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddS1_2Brightness_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawTile16Sub_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], REGMATH, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], REGMATH, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-        }
-    }
-}
-
-static void DrawTile16SubF1_2_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-        }
-    }
-}
-
-static void DrawTile16SubS1_2_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-        }
-    }
-}
-
-static void (*Renderers_DrawTile16Hires[9]) (uint32_t, uint32_t, uint32_t, uint32_t) =
-{
-    DrawTile16_Hires,
-    DrawTile16Add_Hires,
-    DrawTile16AddF1_2_Hires,
-    DrawTile16AddS1_2_Hires,
-    DrawTile16Sub_Hires,
-    DrawTile16SubF1_2_Hires,
-    DrawTile16SubS1_2_Hires,
-    DrawTile16AddBrightness_Hires,
-    DrawTile16AddS1_2Brightness_Hires,
-};
-
-/* DrawTile16 NAME2 = Interlace: 7 math variants. */
-static void DrawTile16_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16Add_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddBrightness_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddF1_2_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddS1_2_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddS1_2Brightness_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawTile16Sub_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-        }
-    }
-}
-
-static void DrawTile16SubF1_2_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-        }
-    }
-}
-
-static void DrawTile16SubS1_2_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_N2x1(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-        }
-    }
-}
-
-static void (*Renderers_DrawTile16Interlace[9]) (uint32_t, uint32_t, uint32_t, uint32_t) =
-{
-    DrawTile16_Interlace,
-    DrawTile16Add_Interlace,
-    DrawTile16AddF1_2_Interlace,
-    DrawTile16AddS1_2_Interlace,
-    DrawTile16Sub_Interlace,
-    DrawTile16SubF1_2_Interlace,
-    DrawTile16SubS1_2_Interlace,
-    DrawTile16AddBrightness_Interlace,
-    DrawTile16AddS1_2Brightness_Interlace,
-};
-
-/* DrawTile16 NAME2 = HiresInterlace: 7 math variants. */
-static void DrawTile16_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], NOMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], NOMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], NOMATH, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16Add_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], REGMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], REGMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], REGMATH, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddBrightness_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddF1_2_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHF1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddS1_2_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHS1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawTile16AddS1_2Brightness_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawTile16Sub_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], REGMATH, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], REGMATH, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], REGMATH, SUB)
-            }
-        }
-    }
-}
-
-static void DrawTile16SubF1_2_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHF1_2, SUB)
-            }
-        }
-    }
-}
-
-static void DrawTile16SubS1_2_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix, n;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[n], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            if (!hires_edge)
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1_FAST(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-            else
-            for (n = 0; n < 8; n++)
-            {
-                DRAW_PIXEL_H2x1(n, Pix = bp[7 - n], MATHS1_2, SUB)
-            }
-        }
-    }
-}
-
-static void (*Renderers_DrawTile16HiresInterlace[9]) (uint32_t, uint32_t, uint32_t, uint32_t) =
-{
-    DrawTile16_HiresInterlace,
-    DrawTile16Add_HiresInterlace,
-    DrawTile16AddF1_2_HiresInterlace,
-    DrawTile16AddS1_2_HiresInterlace,
-    DrawTile16Sub_HiresInterlace,
-    DrawTile16SubF1_2_HiresInterlace,
-    DrawTile16SubS1_2_HiresInterlace,
-    DrawTile16AddBrightness_HiresInterlace,
-    DrawTile16AddS1_2Brightness_HiresInterlace,
-};
-
+TILE_WIDE(Normal2x1,      TILE_X2,    0)
+TILE_WIDE(Normal4x1,      TILE_X4,    0)
+TILE_WIDE(Hires,          TILE_HIRES, 0)
+TILE_WIDE(Interlace,      TILE_X2,    1)
+TILE_WIDE(HiresInterlace, TILE_HIRES, 1)
 
 /* End of DrawTile16 de-templated section.
  * ==================================================================== */
@@ -5917,20 +2927,8 @@ static void (*Renderers_DrawTile16HiresInterlace[9]) (uint32_t, uint32_t, uint32
  * (which has StartPixel/Width/StartLine in the order
  * StartLine/StartPixel/Width).
  *
- * Six NAME2 variants emitted: Normal1x1, Normal2x1, Normal4x1,
- * Hires, Interlace, HiresInterlace. Per NAME2:
- *   BPSTART = StartLine                               (non-interlace)
- *           = (StartLine * 2 + BG.InterlaceLine)      (interlace)
- *   BP_STEP = 8                                       (PITCH = 1, non-interlace)
- *           = 16                                      (PITCH = 2, interlace)
- *
- * BP_STEP is the per-line advance of the cache-row pointer (the
- * original templated form used `8 * PITCH`; we substitute the
- * product directly to keep the call-site literal).
- *
- * 7 math variants per NAME2, 6 NAME2 = 42 functions + 6 dispatch
- * arrays.
- */
+ * Normal1x1 is here, and the layouts of a wider frame are with those for whole
+ * tiles, see tile_draw_wide. */
 
 /* ---- Section-internal pixel plotters -------------------------------
  *
@@ -5939,21 +2937,6 @@ static void (*Renderers_DrawTile16HiresInterlace[9]) (uint32_t, uint32_t, uint32
  * unparenthesized to match original DRAW_PIXEL_* substitution
  * semantics. Locally named DRAW_PIXEL_* per the section-local
  * pattern. */
-
-/* Per-function bodies: explicit, fully inlined ----------------
- *
- * Each function below renders a clipped 8-pixel-wide tile for one
- * (NAME2, math) combination. Same overall shape as DrawTile16 but
- * with a per-pixel switch on StartPixel that bounds Width: only
- * pixels in [StartPixel, StartPixel + Width) are drawn.
- *
- * BPSTART, BP_STEP, math op, and pixel plotter are baked in per
- * function as for DrawTile16. The 8-case fall-through switch in
- * each flip branch is preserved verbatim from the original
- * DRAW_TILE_CLIPPED macro -- it relies on case-fall-through for
- * the variable-width clip behaviour.
- *
- * Six NAME2 x 7 math = 42 functions plus 6 dispatch arrays. */
 
 /* A tile that nothing is cut off from is drawn by the renderer for whole ones,
  * which is the one for this CPU.  Offset-per-tile backgrounds have all of
@@ -6482,3200 +3465,6 @@ static void (*Renderers_DrawClippedTile16Normal1x1[9]) (uint32_t, uint32_t, uint
     DrawClippedTile16AddBrightness_Normal1x1,
     DrawClippedTile16AddS1_2Brightness_Normal1x1,
 };
-
-/* DrawClippedTile16 NAME2 = Normal2x1: 7 math variants. */
-static void DrawClippedTile16_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], NOMATH, ADD)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], NOMATH, ADD)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], NOMATH, ADD)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], NOMATH, ADD)
-        }
-    }
-}
-
-static void DrawClippedTile16Add_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], REGMATH, ADD)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], REGMATH, ADD)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], REGMATH, ADD)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], REGMATH, ADD)
-        }
-    }
-}
-
-static void DrawClippedTile16AddBrightness_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-        }
-    }
-}
-
-static void DrawClippedTile16AddF1_2_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHF1_2, ADD)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHF1_2, ADD)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHF1_2, ADD)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHF1_2, ADD)
-        }
-    }
-}
-
-static void DrawClippedTile16AddS1_2_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHS1_2, ADD)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHS1_2, ADD)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHS1_2, ADD)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHS1_2, ADD)
-        }
-    }
-}
-
-static void DrawClippedTile16AddS1_2Brightness_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-        }
-    }
-}
-
-static void DrawClippedTile16Sub_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], REGMATH, SUB)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], REGMATH, SUB)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], REGMATH, SUB)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], REGMATH, SUB)
-        }
-    }
-}
-
-static void DrawClippedTile16SubF1_2_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHF1_2, SUB)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHF1_2, SUB)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHF1_2, SUB)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHF1_2, SUB)
-        }
-    }
-}
-
-static void DrawClippedTile16SubS1_2_Normal2x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHS1_2, SUB)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHS1_2, SUB)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHS1_2, SUB)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHS1_2, SUB)
-        }
-    }
-}
-
-static void (*Renderers_DrawClippedTile16Normal2x1[9]) (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) =
-{
-    DrawClippedTile16_Normal2x1,
-    DrawClippedTile16Add_Normal2x1,
-    DrawClippedTile16AddF1_2_Normal2x1,
-    DrawClippedTile16AddS1_2_Normal2x1,
-    DrawClippedTile16Sub_Normal2x1,
-    DrawClippedTile16SubF1_2_Normal2x1,
-    DrawClippedTile16SubS1_2_Normal2x1,
-    DrawClippedTile16AddBrightness_Normal2x1,
-    DrawClippedTile16AddS1_2Brightness_Normal2x1,
-};
-
-/* DrawClippedTile16 NAME2 = Normal4x1: 7 math variants. */
-static void DrawClippedTile16_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], NOMATH, ADD)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], NOMATH, ADD)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], NOMATH, ADD)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], NOMATH, ADD)
-        }
-    }
-}
-
-static void DrawClippedTile16Add_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], REGMATH, ADD)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], REGMATH, ADD)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], REGMATH, ADD)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], REGMATH, ADD)
-        }
-    }
-}
-
-static void DrawClippedTile16AddBrightness_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-        }
-    }
-}
-
-static void DrawClippedTile16AddF1_2_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], MATHF1_2, ADD)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], MATHF1_2, ADD)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], MATHF1_2, ADD)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], MATHF1_2, ADD)
-        }
-    }
-}
-
-static void DrawClippedTile16AddS1_2_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], MATHS1_2, ADD)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], MATHS1_2, ADD)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], MATHS1_2, ADD)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], MATHS1_2, ADD)
-        }
-    }
-}
-
-static void DrawClippedTile16AddS1_2Brightness_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-        }
-    }
-}
-
-static void DrawClippedTile16Sub_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], REGMATH, SUB)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], REGMATH, SUB)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], REGMATH, SUB)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], REGMATH, SUB)
-        }
-    }
-}
-
-static void DrawClippedTile16SubF1_2_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], MATHF1_2, SUB)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], MATHF1_2, SUB)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], MATHF1_2, SUB)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], MATHF1_2, SUB)
-        }
-    }
-}
-
-static void DrawClippedTile16SubS1_2_Normal4x1 (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], MATHS1_2, SUB)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], MATHS1_2, SUB)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[i], MATHS1_2, SUB)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N4x1(i, Pix = bp[7 - i], MATHS1_2, SUB)
-        }
-    }
-}
-
-static void (*Renderers_DrawClippedTile16Normal4x1[9]) (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) =
-{
-    DrawClippedTile16_Normal4x1,
-    DrawClippedTile16Add_Normal4x1,
-    DrawClippedTile16AddF1_2_Normal4x1,
-    DrawClippedTile16AddS1_2_Normal4x1,
-    DrawClippedTile16Sub_Normal4x1,
-    DrawClippedTile16SubF1_2_Normal4x1,
-    DrawClippedTile16SubS1_2_Normal4x1,
-    DrawClippedTile16AddBrightness_Normal4x1,
-    DrawClippedTile16AddS1_2Brightness_Normal4x1,
-};
-
-/* DrawClippedTile16 NAME2 = Hires: 7 math variants. */
-static void DrawClippedTile16_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], NOMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], NOMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], NOMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], NOMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], NOMATH, ADD)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16Add_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], REGMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], REGMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], REGMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], REGMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], REGMATH, ADD)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16AddBrightness_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16AddF1_2_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHF1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHF1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHF1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHF1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHF1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16AddS1_2_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHS1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHS1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHS1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHS1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHS1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16AddS1_2Brightness_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16Sub_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], REGMATH, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], REGMATH, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], REGMATH, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], REGMATH, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], REGMATH, SUB)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16SubF1_2_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHF1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHF1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHF1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHF1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHF1_2, SUB)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16SubS1_2_Hires (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHS1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + (StartLine);
-        for (l = LineCount; l > 0; l--, bp += (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHS1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHS1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - (StartLine);
-        for (l = LineCount; l > 0; l--, bp -= (8), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHS1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHS1_2, SUB)
-            }
-        }
-    }
-}
-
-static void (*Renderers_DrawClippedTile16Hires[9]) (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) =
-{
-    DrawClippedTile16_Hires,
-    DrawClippedTile16Add_Hires,
-    DrawClippedTile16AddF1_2_Hires,
-    DrawClippedTile16AddS1_2_Hires,
-    DrawClippedTile16Sub_Hires,
-    DrawClippedTile16SubF1_2_Hires,
-    DrawClippedTile16SubS1_2_Hires,
-    DrawClippedTile16AddBrightness_Hires,
-    DrawClippedTile16AddS1_2Brightness_Hires,
-};
-
-/* DrawClippedTile16 NAME2 = Interlace: 7 math variants. */
-static void DrawClippedTile16_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], NOMATH, ADD)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], NOMATH, ADD)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], NOMATH, ADD)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], NOMATH, ADD)
-        }
-    }
-}
-
-static void DrawClippedTile16Add_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], REGMATH, ADD)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], REGMATH, ADD)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], REGMATH, ADD)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], REGMATH, ADD)
-        }
-    }
-}
-
-static void DrawClippedTile16AddBrightness_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-        }
-    }
-}
-
-static void DrawClippedTile16AddF1_2_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHF1_2, ADD)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHF1_2, ADD)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHF1_2, ADD)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHF1_2, ADD)
-        }
-    }
-}
-
-static void DrawClippedTile16AddS1_2_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHS1_2, ADD)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHS1_2, ADD)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHS1_2, ADD)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHS1_2, ADD)
-        }
-    }
-}
-
-static void DrawClippedTile16AddS1_2Brightness_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-        }
-    }
-}
-
-static void DrawClippedTile16Sub_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], REGMATH, SUB)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], REGMATH, SUB)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], REGMATH, SUB)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], REGMATH, SUB)
-        }
-    }
-}
-
-static void DrawClippedTile16SubF1_2_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHF1_2, SUB)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHF1_2, SUB)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHF1_2, SUB)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHF1_2, SUB)
-        }
-    }
-}
-
-static void DrawClippedTile16SubS1_2_Interlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHS1_2, SUB)
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHS1_2, SUB)
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[i], MATHS1_2, SUB)
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            for (i = StartPixel; i < endpix; i++)
-                DRAW_PIXEL_N2x1(i, Pix = bp[7 - i], MATHS1_2, SUB)
-        }
-    }
-}
-
-static void (*Renderers_DrawClippedTile16Interlace[9]) (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) =
-{
-    DrawClippedTile16_Interlace,
-    DrawClippedTile16Add_Interlace,
-    DrawClippedTile16AddF1_2_Interlace,
-    DrawClippedTile16AddS1_2_Interlace,
-    DrawClippedTile16Sub_Interlace,
-    DrawClippedTile16SubF1_2_Interlace,
-    DrawClippedTile16SubS1_2_Interlace,
-    DrawClippedTile16AddBrightness_Interlace,
-    DrawClippedTile16AddS1_2Brightness_Interlace,
-};
-
-/* DrawClippedTile16 NAME2 = HiresInterlace: 7 math variants. */
-static void DrawClippedTile16_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], NOMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], NOMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], NOMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], NOMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], NOMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], NOMATH, ADD)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16Add_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], REGMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], REGMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], REGMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], REGMATH, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], REGMATH, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], REGMATH, ADD)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16AddBrightness_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], REGMATH, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16AddF1_2_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHF1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHF1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHF1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHF1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHF1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHF1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16AddS1_2_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHS1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHS1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHS1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHS1_2, ADD)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHS1_2, ADD)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHS1_2, ADD)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16AddS1_2Brightness_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHS1_2, ADD_BRIGHTNESS)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16Sub_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], REGMATH, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], REGMATH, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], REGMATH, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], REGMATH, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], REGMATH, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], REGMATH, SUB)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16SubF1_2_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHF1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHF1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHF1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHF1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHF1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHF1_2, SUB)
-            }
-        }
-    }
-}
-
-static void DrawClippedTile16SubS1_2_HiresInterlace (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t Width, uint32_t StartLine, uint32_t LineCount)
-{
-    uint8_t *pCache, *bp, Pix;
-    uint32_t OffsetInLine;
-    int hires_edge;
-    int32_t l;
-    uint32_t endpix;
-    GET_CACHED_TILE();
-    if (IS_BLANK_TILE())
-        return;
-    SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
-    hires_edge = HIRES_EDGE_RUN();
-    endpix = StartPixel + Width;
-    if (endpix > 8) endpix = 8;
-    if (!(Tile & (V_FLIP | H_FLIP)))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHS1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & V_FLIP))
-    {
-        bp = pCache + ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp += (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHS1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    if (!(Tile & H_FLIP))
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[i], MATHS1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[i], MATHS1_2, SUB)
-            }
-        }
-    }
-    else
-    {
-        bp = pCache + 56 - ((StartLine * 2 + BG.InterlaceLine));
-        for (l = LineCount; l > 0; l--, bp -= (16), Offset += S9xCurRenderRegs->PPL)
-        {
-            uint32_t i;
-            if (!hires_edge)
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1_FAST(i, Pix = bp[7 - i], MATHS1_2, SUB)
-            }
-            else
-            for (i = StartPixel; i < endpix; i++)
-            {
-                DRAW_PIXEL_H2x1(i, Pix = bp[7 - i], MATHS1_2, SUB)
-            }
-        }
-    }
-}
-
-static void (*Renderers_DrawClippedTile16HiresInterlace[9]) (uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) =
-{
-    DrawClippedTile16_HiresInterlace,
-    DrawClippedTile16Add_HiresInterlace,
-    DrawClippedTile16AddF1_2_HiresInterlace,
-    DrawClippedTile16AddS1_2_HiresInterlace,
-    DrawClippedTile16Sub_HiresInterlace,
-    DrawClippedTile16SubF1_2_HiresInterlace,
-    DrawClippedTile16SubS1_2_HiresInterlace,
-    DrawClippedTile16AddBrightness_HiresInterlace,
-    DrawClippedTile16AddS1_2Brightness_HiresInterlace,
-};
-
 
 /* End of DrawClippedTile16 de-templated section.
  * ==================================================================== */
@@ -11405,8 +5194,9 @@ static void (*Renderers_DrawMosaicPixel16HiresInterlace[9]) (uint32_t, uint32_t,
     }
 
 /* Normal4x1: writes four adjacent pixels at Offset + 4*N..+4*N+3. */
-#define BACKDROP_PIXEL_N4x1(N, MATH_SELECTOR, MATH_OP) \
-    if (1 > GFX.DB[Offset + 4 * N] && (1)) \
+/* M is there for TILE_BY_MATH */
+#define BACKDROP_PIXEL_N4x1(N, M, MATH_SELECTOR, MATH_OP) \
+    if (1 > GFX.DB[Offset + 4 * N] && (M)) \
     { \
         uint16_t cc__ = MATH_SELECTOR(MATH_OP, \
             GFX.ScreenColors[0], \
@@ -12903,118 +6693,55 @@ static void (*Renderers_DrawBackdrop16Normal2x1[9]) (uint32_t, uint32_t, uint32_
     DrawBackdrop16AddS1_2Brightness_Normal2x1,
 };
 
-/* DrawBackdrop16 NAME2 = Normal4x1: 7 math variants. */
-static void DrawBackdrop16_Normal4x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
+/* DrawBackdrop16 NAME2 = Normal4x1, where nothing else has been drawn. */
+static S9X_ALWAYS_INLINE void backdrop_draw_4x1 (uint32_t Offset, uint32_t Left, uint32_t Right, const int math)
 {
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N4x1(x, NOMATH, ADD)
-    }
+	uint32_t	l, x;
+
+	GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
+	for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
+	{
+		x = Left;
+#if defined(TILE_HAVE_SSE2)
+		for (; x + 8 <= Right; x += 8)
+		{
+			const __m128i	none = _mm_setzero_si128();
+			const __m128i	m    = _mm_cmpeq_epi8(tile_first8_sse2(GFX.DB + Offset + 4 * x, TILE_X4), none);
+
+			if (_mm_movemask_epi8(m) & 0xff)
+				tile_put_wide_sse2(Offset + 4 * x, m, _mm_set1_epi16((short) GFX.ScreenColors[0]), none, 1, math, TILE_X4);
+		}
+#elif defined(TILE_HAVE_NEON)
+		for (; x + 8 <= Right; x += 8)
+		{
+			const uint8x8_t	m = vceq_u8(tile_first8_neon(GFX.DB + Offset + 4 * x, TILE_X4), vdup_n_u8(0));
+
+			if (tile_any_neon(m))
+				tile_put_wide_neon(Offset + 4 * x, m, vdupq_n_u16(GFX.ScreenColors[0]), vdupq_n_u16(0), 1, math, TILE_X4);
+		}
+#endif
+		for (; x < Right; x++)
+			TILE_BY_MATH(BACKDROP_PIXEL_N4x1, x, 1)
+	}
 }
 
-static void DrawBackdrop16Add_Normal4x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N4x1(x, REGMATH, ADD)
-    }
+#define BACKDROP_4X1(NAME, MATH) \
+static void NAME (uint32_t Offset, uint32_t Left, uint32_t Right) \
+{ \
+	backdrop_draw_4x1(Offset, Left, Right, MATH); \
 }
+BACKDROP_4X1(DrawBackdrop16_Normal4x1,                  MATH_NONE)
+BACKDROP_4X1(DrawBackdrop16Add_Normal4x1,               MATH_ADD)
+BACKDROP_4X1(DrawBackdrop16AddF1_2_Normal4x1,           MATH_ADDF12)
+BACKDROP_4X1(DrawBackdrop16AddS1_2_Normal4x1,           MATH_ADDS12)
+BACKDROP_4X1(DrawBackdrop16Sub_Normal4x1,               MATH_SUB)
+BACKDROP_4X1(DrawBackdrop16SubF1_2_Normal4x1,           MATH_SUBF12)
+BACKDROP_4X1(DrawBackdrop16SubS1_2_Normal4x1,           MATH_SUBS12)
+BACKDROP_4X1(DrawBackdrop16AddBrightness_Normal4x1,     MATH_ADDB)
+BACKDROP_4X1(DrawBackdrop16AddS1_2Brightness_Normal4x1, MATH_ADDS12B)
+#undef BACKDROP_4X1
 
-static void DrawBackdrop16AddBrightness_Normal4x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N4x1(x, REGMATH, ADD_BRIGHTNESS)
-    }
-}
-
-static void DrawBackdrop16AddF1_2_Normal4x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N4x1(x, MATHF1_2, ADD)
-    }
-}
-
-static void DrawBackdrop16AddS1_2_Normal4x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N4x1(x, MATHS1_2, ADD)
-    }
-}
-
-static void DrawBackdrop16AddS1_2Brightness_Normal4x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N4x1(x, MATHS1_2, ADD_BRIGHTNESS)
-    }
-}
-
-static void DrawBackdrop16Sub_Normal4x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N4x1(x, REGMATH, SUB)
-    }
-}
-
-static void DrawBackdrop16SubF1_2_Normal4x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N4x1(x, MATHF1_2, SUB)
-    }
-}
-
-static void DrawBackdrop16SubS1_2_Normal4x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N4x1(x, MATHS1_2, SUB)
-    }
-}
-
-static void (*Renderers_DrawBackdrop16Normal4x1[9]) (uint32_t, uint32_t, uint32_t) =
-{
-    DrawBackdrop16_Normal4x1,
-    DrawBackdrop16Add_Normal4x1,
-    DrawBackdrop16AddF1_2_Normal4x1,
-    DrawBackdrop16AddS1_2_Normal4x1,
-    DrawBackdrop16Sub_Normal4x1,
-    DrawBackdrop16SubF1_2_Normal4x1,
-    DrawBackdrop16SubS1_2_Normal4x1,
-    DrawBackdrop16AddBrightness_Normal4x1,
-    DrawBackdrop16AddS1_2Brightness_Normal4x1,
-};
+static void (*Renderers_DrawBackdrop16Normal4x1[9]) (uint32_t, uint32_t, uint32_t) = TILE_WIDE_NINE(DrawBackdrop16, Normal4x1);
 
 /* DrawBackdrop16 NAME2 = Hires: 7 math variants. */
 /* Eight backdrop pixels away from the line edges.  Pixel n shows where
@@ -13323,12 +7050,6 @@ void S9xMode7DeinterleaveVRAM (void)
  * giving:  M7tn = Mode7TileMap[((Y&~7)<<4)+(X>>3)];
  *          b    = Mode7Gfx[(M7tn<<6)+((Y&7)<<3)+(X&7)];
  *          fill = Mode7Gfx[((Y&7)<<3)+(X&7)]; */
-/* The nine kinds of colour math, as the tables of renderers have them. */
-enum
-{
-	M7_NONE, M7_ADD, M7_ADDF12, M7_ADDS12, M7_SUB, M7_SUBF12, M7_SUBS12, M7_ADDB, M7_ADDS12B
-};
-
 /* Pixel N of a line, in Pix, if M and what is there is behind it. */
 #define M7N_PIXEL_N1x1(N, M, MATH_SELECTOR, MATH_OP, Z_EXPR) \
     if ((Z_EXPR) > GFX.DB[Offset + N] && (M)) \
@@ -13378,14 +7099,14 @@ enum
 #define M7N_BY_MATH(PIXEL, N, M, Z_EXPR) \
     switch (math) \
     { \
-        case M7_NONE:   PIXEL(N, M, NOMATH,   ADD, Z_EXPR) break; \
-        case M7_ADD:    PIXEL(N, M, REGMATH,  ADD, Z_EXPR) break; \
-        case M7_ADDF12: PIXEL(N, M, MATHF1_2, ADD, Z_EXPR) break; \
-        case M7_ADDS12: PIXEL(N, M, MATHS1_2, ADD, Z_EXPR) break; \
-        case M7_SUB:    PIXEL(N, M, REGMATH,  SUB, Z_EXPR) break; \
-        case M7_SUBF12: PIXEL(N, M, MATHF1_2, SUB, Z_EXPR) break; \
-        case M7_SUBS12: PIXEL(N, M, MATHS1_2, SUB, Z_EXPR) break; \
-        case M7_ADDB:   PIXEL(N, M, REGMATH,  ADD_BRIGHTNESS, Z_EXPR) break; \
+        case MATH_NONE:   PIXEL(N, M, NOMATH,   ADD, Z_EXPR) break; \
+        case MATH_ADD:    PIXEL(N, M, REGMATH,  ADD, Z_EXPR) break; \
+        case MATH_ADDF12: PIXEL(N, M, MATHF1_2, ADD, Z_EXPR) break; \
+        case MATH_ADDS12: PIXEL(N, M, MATHS1_2, ADD, Z_EXPR) break; \
+        case MATH_SUB:    PIXEL(N, M, REGMATH,  SUB, Z_EXPR) break; \
+        case MATH_SUBF12: PIXEL(N, M, MATHF1_2, SUB, Z_EXPR) break; \
+        case MATH_SUBS12: PIXEL(N, M, MATHS1_2, SUB, Z_EXPR) break; \
+        case MATH_ADDB:   PIXEL(N, M, REGMATH,  ADD_BRIGHTNESS, Z_EXPR) break; \
         default:        PIXEL(N, M, MATHS1_2, ADD_BRIGHTNESS, Z_EXPR) break; \
     }
 
@@ -13801,25 +7522,7 @@ static void tile_mode7_fill4 (struct tile_mode7_corners *q, uint32_t at, int32_t
 	}
 }
 
-#if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
-#define M7_HAVE_SIMD 1
-#endif
-
-/* Eight colours by the pixels in lanes of 16 bits */
 #if defined(TILE_HAVE_SSE2)
-static INLINE __m128i tile_mode7_gather_sse2 (const uint16_t *pal, __m128i i)
-{
-	__m128i	c = _mm_cvtsi32_si128(pal[_mm_extract_epi16(i, 0)]);
-
-	c = _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 1)], 1);
-	c = _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 2)], 2);
-	c = _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 3)], 3);
-	c = _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 4)], 4);
-	c = _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 5)], 5);
-	c = _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 6)], 6);
-	return _mm_insert_epi16(c, pal[_mm_extract_epi16(i, 7)], 7);
-}
-
 /* l * (256 - f) + r * f in each channel, which stays below 1 << 13 */
 static INLINE void tile_mode7_mix_sse2 (__m128i out[3], const __m128i l[3], const __m128i r[3], __m128i f)
 {
@@ -13840,11 +7543,6 @@ static INLINE void tile_mode7_split_sse2 (__m128i out[3], __m128i c)
 static INLINE __m128i tile_mode7_join_sse2 (__m128i r, __m128i g, __m128i b)
 {
 	return _mm_or_si128(_mm_slli_epi16(r, 11), _mm_or_si128(_mm_slli_epi16(g, 6), b));
-}
-
-static INLINE __m128i tile_mode7_pick_sse2 (__m128i mask, __m128i a, __m128i b)
-{
-	return _mm_or_si128(_mm_and_si128(mask, a), _mm_andnot_si128(mask, b));
 }
 
 static INLINE __m128i tile_mode7_far_sse2 (__m128i a, __m128i b)
@@ -13870,23 +7568,6 @@ static INLINE __m128i tile_mode7_rows_sse2 (__m128i top, __m128i bot, __m128i f0
 		_mm_srli_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(top, bot), _mm_unpackhi_epi16(f0, f)), 16));
 }
 #elif defined(TILE_HAVE_NEON)
-static INLINE uint16x8_t tile_mode7_gather_neon (const uint16_t *pal, uint8x8_t pix)
-{
-	uint8_t	i[8];
-	uint16_t	c[8];
-
-	vst1_u8(i, pix);
-	c[0] = pal[i[0]];
-	c[1] = pal[i[1]];
-	c[2] = pal[i[2]];
-	c[3] = pal[i[3]];
-	c[4] = pal[i[4]];
-	c[5] = pal[i[5]];
-	c[6] = pal[i[6]];
-	c[7] = pal[i[7]];
-	return vld1q_u16(c);
-}
-
 static INLINE uint16x8x3_t tile_mode7_split_neon (uint16x8_t c)
 {
 	const uint16x8_t	k1f = vdupq_n_u16(0x1f);
@@ -13940,16 +7621,6 @@ static INLINE uint16x8_t tile_mode7_rows_neon (uint16x8_t top, uint16x8_t bot, u
 		vshrn_n_u32(vmlal_u16(vmull_u16(vget_high_u16(top), vget_high_u16(f0)), vget_high_u16(bot), vget_high_u16(f)), 16));
 }
 
-/* A mask of bytes as one of 16 bits */
-static INLINE uint16x8_t tile_mode7_wide_neon (uint8x8_t v)
-{
-	return vreinterpretq_u16_u8(tile_neon_dup_each_byte(v));
-}
-
-static INLINE int tile_mode7_any_neon (uint8x8_t v)
-{
-	return vget_lane_u64(vreinterpret_u64_u8(v), 0) != 0;
-}
 #endif
 
 /* Blends the corners of a line, from Left up to Right, to a colour for each pixel
@@ -13984,7 +7655,7 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 			/* nothing to blend */
 			d = _mm_andnot_si128(_mm_cmpeq_epi16(tl, none), d);
 			_mm_storel_epi64((__m128i *) &dep[x], _mm_packus_epi16(d, d));
-			_mm_storeu_si128((__m128i *) &col[x], tile_mode7_gather_sse2(pal, tl));
+			_mm_storeu_si128((__m128i *) &col[x], tile_gather_sse2(pal, tl));
 			continue;
 		}
 		if (smooth)
@@ -13996,26 +7667,26 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 			const __m128i	xf   = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *) &q->xf[x]), none);
 			const __m128i	yf   = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *) &q->yf[x]), none);
 			const __m128i	yf0  = _mm_sub_epi16(k256, yf);
-			const __m128i	ctl  = tile_mode7_gather_sse2(pal, tl);
+			const __m128i	ctl  = tile_gather_sse2(pal, tl);
 			__m128i	vtl[3], vtr[3], vbl[3], vbr[3], top[3], bot[3], far, flat;
 
 			/* what is transparent is black here */
 			tile_mode7_split_sse2(vtl, _mm_andnot_si128(tl0, ctl));
-			tile_mode7_split_sse2(vtr, _mm_andnot_si128(tr0, tile_mode7_gather_sse2(pal, tr)));
-			tile_mode7_split_sse2(vbl, _mm_andnot_si128(bl0, tile_mode7_gather_sse2(pal, bl)));
-			tile_mode7_split_sse2(vbr, _mm_andnot_si128(br0, tile_mode7_gather_sse2(pal, br)));
+			tile_mode7_split_sse2(vtr, _mm_andnot_si128(tr0, tile_gather_sse2(pal, tr)));
+			tile_mode7_split_sse2(vbl, _mm_andnot_si128(bl0, tile_gather_sse2(pal, bl)));
+			tile_mode7_split_sse2(vbr, _mm_andnot_si128(br0, tile_gather_sse2(pal, br)));
 			far = _mm_add_epi16(
 				_mm_add_epi16(_mm_add_epi16(tile_mode7_far_sse2(vtl[0], vbl[0]), tile_mode7_far_sse2(vtl[1], vbl[1])), tile_mode7_far_sse2(vtl[2], vbl[2])),
 				_mm_add_epi16(_mm_add_epi16(tile_mode7_far_sse2(vtr[0], vbr[0]), tile_mode7_far_sse2(vtr[1], vbr[1])), tile_mode7_far_sse2(vtr[2], vbr[2])));
 			far = _mm_cmpgt_epi16(far, kfar);
 			tile_mode7_mix_sse2(top, vtl, vtr, xf);
 			tile_mode7_mix_sse2(bot, vbl, vbr, xf);
-			out = tile_mode7_pick_sse2(far,
+			out = tile_pick_sse2(far,
 				tile_mode7_join_sse2(_mm_srli_epi16(top[0], 8), _mm_srli_epi16(top[1], 8), _mm_srli_epi16(top[2], 8)),
 				tile_mode7_join_sse2(tile_mode7_rows_sse2(top[0], bot[0], yf0, yf), tile_mode7_rows_sse2(top[1], bot[1], yf0, yf),
 					tile_mode7_rows_sse2(top[2], bot[2], yf0, yf)));
 			flat = _mm_andnot_si128(mixed, _mm_and_si128(level, _mm_or_si128(far, _mm_cmpeq_epi16(same, _mm_set1_epi16(-1)))));
-			out  = tile_mode7_pick_sse2(flat, ctl, out);
+			out  = tile_pick_sse2(flat, ctl, out);
 			if (_mm_movemask_epi8(mixed))
 			{
 				/* by the weight of those that are there */
@@ -14028,7 +7699,7 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 				const __m128i	zlo = _mm_cmpeq_epi32(wlo, none), zhi = _mm_cmpeq_epi32(whi, none);
 				const __m128	lo  = _mm_cvtepi32_ps(_mm_sub_epi32(wlo, zlo)), hi = _mm_cvtepi32_ps(_mm_sub_epi32(whi, zhi));
 
-				out = tile_mode7_pick_sse2(mixed, tile_mode7_join_sse2(tile_mode7_part_sse2(top[0], bot[0], yf0, yf, lo, hi),
+				out = tile_pick_sse2(mixed, tile_mode7_join_sse2(tile_mode7_part_sse2(top[0], bot[0], yf0, yf, lo, hi),
 					tile_mode7_part_sse2(top[1], bot[1], yf0, yf, lo, hi), tile_mode7_part_sse2(top[2], bot[2], yf0, yf, lo, hi)), out);
 				d   = _mm_andnot_si128(_mm_packs_epi32(zlo, zhi), d);
 			}
@@ -14043,7 +7714,7 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 			const __m128i	il  = _mm_or_si128(tl, _mm_and_si128(tl0, tr));
 			const __m128i	ir  = _mm_or_si128(tr, _mm_and_si128(tr0, tl));
 			const __m128i	xf  = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *) &q->xf[x]), none);
-			const __m128i	cl  = tile_mode7_gather_sse2(pal, il);
+			const __m128i	cl  = tile_gather_sse2(pal, il);
 			const __m128i	flat = _mm_and_si128(level, _mm_cmpeq_epi16(_mm_cmpeq_epi8(b, none), none));
 
 			if (_mm_movemask_epi8(_mm_cmpeq_epi16(il, ir)) == 0xffff)
@@ -14053,11 +7724,11 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 				__m128i	l[3], r[3];
 
 				tile_mode7_split_sse2(l, cl);
-				tile_mode7_split_sse2(r, tile_mode7_gather_sse2(pal, ir));
+				tile_mode7_split_sse2(r, tile_gather_sse2(pal, ir));
 				tile_mode7_mix_sse2(l, l, r, xf);
 				out = tile_mode7_join_sse2(_mm_srli_epi16(l[0], 8), _mm_srli_epi16(l[1], 8), _mm_srli_epi16(l[2], 8));
 			}
-			out = tile_mode7_pick_sse2(flat, cl, out);
+			out = tile_pick_sse2(flat, cl, out);
 			d   = _mm_andnot_si128(_mm_and_si128(tl0, _mm_or_si128(tr0, _mm_cmpeq_epi16(xf, none))), d);
 			_mm_storel_epi64((__m128i *) &dep[x], _mm_packus_epi16(d, d));
 			_mm_storeu_si128((__m128i *) &col[x], out);
@@ -14080,26 +7751,26 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 		uint8x8_t	flat;
 		uint16x8_t	out;
 
-		if (!tile_mode7_any_neon(vmvn_u8(vand_u8(level, same))))
+		if (!tile_any_neon(vmvn_u8(vand_u8(level, same))))
 		{
 			/* nothing to blend */
 			vst1_u8(&dep[x], vbic_u8(d, vceq_u8(tl, none)));
-			vst1q_u16(&col[x], tile_mode7_gather_neon(pal, tl));
+			vst1q_u16(&col[x], tile_gather_neon(pal, tl));
 			continue;
 		}
 		if (smooth)
 		{
-			const uint16x8_t	tl0 = tile_mode7_wide_neon(vceq_u8(tl, none)), tr0 = tile_mode7_wide_neon(vceq_u8(tr, none));
-			const uint16x8_t	bl0 = tile_mode7_wide_neon(vceq_u8(bl, none)), br0 = tile_mode7_wide_neon(vceq_u8(br, none));
+			const uint16x8_t	tl0 = tile_wide_neon(vceq_u8(tl, none)), tr0 = tile_wide_neon(vceq_u8(tr, none));
+			const uint16x8_t	bl0 = tile_wide_neon(vceq_u8(bl, none)), br0 = tile_wide_neon(vceq_u8(br, none));
 			const uint8x8_t	mixed = vceq_u8(vmin_u8(vmin_u8(tl, tr), vmin_u8(bl, br)), none);
 			const uint16x8_t	xf  = vmovl_u8(vld1_u8(&q->xf[x])), yf = vmovl_u8(vld1_u8(&q->yf[x]));
 			const uint16x8_t	yf0 = vsubq_u16(vdupq_n_u16(256), yf);
-			const uint16x8_t	ctl = tile_mode7_gather_neon(pal, tl);
+			const uint16x8_t	ctl = tile_gather_neon(pal, tl);
 			/* what is transparent is black here */
 			const uint16x8x3_t	vtl = tile_mode7_split_neon(vbicq_u16(ctl, tl0));
-			const uint16x8x3_t	vtr = tile_mode7_split_neon(vbicq_u16(tile_mode7_gather_neon(pal, tr), tr0));
-			const uint16x8x3_t	vbl = tile_mode7_split_neon(vbicq_u16(tile_mode7_gather_neon(pal, bl), bl0));
-			const uint16x8x3_t	vbr = tile_mode7_split_neon(vbicq_u16(tile_mode7_gather_neon(pal, br), br0));
+			const uint16x8x3_t	vtr = tile_mode7_split_neon(vbicq_u16(tile_gather_neon(pal, tr), tr0));
+			const uint16x8x3_t	vbl = tile_mode7_split_neon(vbicq_u16(tile_gather_neon(pal, bl), bl0));
+			const uint16x8x3_t	vbr = tile_mode7_split_neon(vbicq_u16(tile_gather_neon(pal, br), br0));
 			const uint16x8x3_t	top = tile_mode7_mix_neon(vtl, vtr, xf);
 			const uint16x8x3_t	bot = tile_mode7_mix_neon(vbl, vbr, xf);
 			uint16x8_t	far;
@@ -14116,8 +7787,8 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 				tile_mode7_join_neon(tile_mode7_rows_neon(top.val[0], bot.val[0], yf0, yf), tile_mode7_rows_neon(top.val[1], bot.val[1], yf0, yf),
 					tile_mode7_rows_neon(top.val[2], bot.val[2], yf0, yf)));
 			flat = vbic_u8(vand_u8(level, vorr_u8(same, vmovn_u16(far))), mixed);
-			out  = vbslq_u16(tile_mode7_wide_neon(flat), ctl, out);
-			if (tile_mode7_any_neon(mixed))
+			out  = vbslq_u16(tile_wide_neon(flat), ctl, out);
+			if (tile_any_neon(mixed))
 			{
 				/* by the weight of those that are there */
 				const uint16x8_t	xf0 = vsubq_u16(vdupq_n_u16(256), xf);
@@ -14133,7 +7804,7 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 				hi  = vsubq_u32(hi, zhi);
 				olo = vrecpeq_f32(vcvtq_f32_u32(lo));
 				ohi = vrecpeq_f32(vcvtq_f32_u32(hi));
-				out = vbslq_u16(tile_mode7_wide_neon(mixed), tile_mode7_join_neon(tile_mode7_part_neon(top.val[0], bot.val[0], yf0, yf, lo, hi, olo, ohi),
+				out = vbslq_u16(tile_wide_neon(mixed), tile_mode7_join_neon(tile_mode7_part_neon(top.val[0], bot.val[0], yf0, yf, lo, hi, olo, ohi),
 					tile_mode7_part_neon(top.val[1], bot.val[1], yf0, yf, lo, hi, olo, ohi),
 					tile_mode7_part_neon(top.val[2], bot.val[2], yf0, yf, lo, hi, olo, ohi)), out);
 				d   = vbic_u8(d, vmovn_u16(vcombine_u16(vmovn_u32(zlo), vmovn_u32(zhi))));
@@ -14147,14 +7818,14 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 			   that counts, and there has to be some of it */
 			const uint8x8_t	tl0 = vceq_u8(tl, none), tr0 = vceq_u8(tr, none);
 			const uint8x8_t	xf  = vld1_u8(&q->xf[x]);
-			const uint16x8_t	cl  = tile_mode7_gather_neon(pal, vorr_u8(tl, vand_u8(tl0, tr)));
-			const uint16x8_t	cr  = tile_mode7_gather_neon(pal, vorr_u8(tr, vand_u8(tr0, tl)));
+			const uint16x8_t	cl  = tile_gather_neon(pal, vorr_u8(tl, vand_u8(tl0, tr)));
+			const uint16x8_t	cr  = tile_gather_neon(pal, vorr_u8(tr, vand_u8(tr0, tl)));
 			const uint16x8x3_t	v   = tile_mode7_mix_neon(tile_mode7_split_neon(cl), tile_mode7_split_neon(cr), vmovl_u8(xf));
 
 			out  = tile_mode7_join_neon(vshrq_n_u16(v.val[0], 8), vshrq_n_u16(v.val[1], 8), vshrq_n_u16(v.val[2], 8));
 			flat = vbic_u8(level, vceq_u8(vmin_u8(bl, br), none));
 			vst1_u8(&dep[x], vbic_u8(d, vand_u8(tl0, vorr_u8(tr0, vceq_u8(xf, none)))));
-			vst1q_u16(&col[x], vbslq_u16(tile_mode7_wide_neon(flat), cl, out));
+			vst1q_u16(&col[x], vbslq_u16(tile_wide_neon(flat), cl, out));
 		}
 	}
 #else
@@ -14187,13 +7858,13 @@ static void tile_mode7_blend (const struct tile_mode7_corners *q, uint16_t *col,
 static S9X_ALWAYS_INLINE void tile_mode7_draw (const uint8_t *pix, uint32_t Left, uint32_t Right, uint32_t Offset, unsigned z, const int math)
 {
 	uint32_t	x;
-#if defined(M7_HAVE_SIMD)
+#if defined(TILE_HAVE_SIMD)
 	/* Eight at a time from a multiple of eight.  What pix has outside of Left
 	   and Right is transparent. */
 	const uint16_t	*pal  = GFX.ScreenColors;
 	const uint16_t	fixed = GFX.FixedColour;
 	const int	clip = GFX.ClipColors;
-	const uint16_t	cap  = (math >= M7_ADDB) ? brightness_cap[63] : 0x1f;
+	const uint16_t	cap  = (math >= MATH_ADDB) ? brightness_cap[63] : 0x1f;
 
 	for (x = Left & ~7u; x < Right; x += 8)
 	{
@@ -14208,24 +7879,24 @@ static S9X_ALWAYS_INLINE void tile_mode7_draw (const uint8_t *pix, uint32_t Left
 			continue;
 		switch (math)
 		{
-			case M7_NONE:
+			case MATH_NONE:
 				tile_draw_row_nomath_n1x1(db, sc, pix + x, 0, z, z, pal);
 				break;
-			case M7_ADD:
-			case M7_ADDB:
+			case MATH_ADD:
+			case MATH_ADDB:
 				tile_draw_row_regmath_add_n1x1(db, sc, pix + x, 0, z, z, pal, sd, sub, fixed, cap);
 				break;
-			case M7_ADDF12:
+			case MATH_ADDF12:
 				tile_draw_row_mathf12_add_n1x1(db, sc, pix + x, 0, z, z, pal, fixed, clip);
 				break;
-			case M7_ADDS12:
-			case M7_ADDS12B:
+			case MATH_ADDS12:
+			case MATH_ADDS12B:
 				tile_draw_row_maths12_add_n1x1(db, sc, pix + x, 0, z, z, pal, sd, sub, fixed, clip, cap);
 				break;
-			case M7_SUB:
+			case MATH_SUB:
 				tile_draw_row_regmath_sub_n1x1(db, sc, pix + x, 0, z, z, pal, sd, sub, fixed);
 				break;
-			case M7_SUBF12:
+			case MATH_SUBF12:
 				tile_draw_row_mathf12_sub_n1x1(db, sc, pix + x, 0, z, z, pal, fixed, clip);
 				break;
 			default:
@@ -14243,161 +7914,12 @@ static S9X_ALWAYS_INLINE void tile_mode7_draw (const uint8_t *pix, uint32_t Left
 #endif
 }
 
-/* The colour math of eight at once.  there has what the subscreen's depth is for each,
- * and with that whether it has anything. */
-#if defined(TILE_HAVE_SSE2)
-static S9X_ALWAYS_INLINE __m128i tile_mode7_math_sse2 (__m128i c, __m128i there, __m128i sub, const int math)
-{
-	const __m128i	fixed = _mm_set1_epi16((short) GFX.FixedColour);
-	const int	minus = math >= M7_SUB && math <= M7_SUBS12;
-	const __m128i	cap = _mm_set1_epi16((math >= M7_ADDB) ? brightness_cap[63] : 0x1f);
-
-	if (math == M7_NONE)
-		return c;
-	if (math == M7_ADDF12 || math == M7_SUBF12)
-	{
-		if (GFX.ClipColors)
-			return minus ? tile_color_sub_sse2(c, fixed) : tile_color_add_sse2(c, fixed);
-		return minus ? tile_color_sub_half_sse2(c, fixed) : tile_color_add_half_sse2(c, fixed);
-	}
-	if (math == M7_ADD || math == M7_SUB || math == M7_ADDB || GFX.ClipColors)
-	{
-		sub = tile_select_sub_or_fixed_sse2(there, sub, fixed);
-		return minus ? tile_color_sub_sse2(c, sub) : tile_color_add_cap_sse2(c, sub, cap);
-	}
-	there = _mm_cmpeq_epi8(_mm_and_si128(there, _mm_set1_epi8(0x20)), _mm_set1_epi8(0x20));
-	return tile_mode7_pick_sse2(_mm_unpacklo_epi8(there, there),
-		minus ? tile_color_sub_half_sse2(c, sub) : tile_color_add_half_sse2(c, sub),
-		minus ? tile_color_sub_sse2(c, fixed) : tile_color_add_cap_sse2(c, fixed, cap));
-}
-#elif defined(TILE_HAVE_NEON)
-static S9X_ALWAYS_INLINE uint16x8_t tile_mode7_math_neon (uint16x8_t c, uint8x8_t there, uint16x8_t sub, const int math)
-{
-	const uint16x8_t	fixed = vdupq_n_u16(GFX.FixedColour);
-	const int	minus = math >= M7_SUB && math <= M7_SUBS12;
-	const uint16x8_t	cap = vdupq_n_u16((math >= M7_ADDB) ? brightness_cap[63] : 0x1f);
-
-	if (math == M7_NONE)
-		return c;
-	if (math == M7_ADDF12 || math == M7_SUBF12)
-	{
-		if (GFX.ClipColors)
-			return minus ? tile_color_sub_neon(c, fixed) : tile_color_add_neon(c, fixed);
-		return minus ? tile_color_sub_half_neon(c, fixed) : tile_color_add_half_neon(c, fixed);
-	}
-	if (math == M7_ADD || math == M7_SUB || math == M7_ADDB || GFX.ClipColors)
-	{
-		sub = tile_select_sub_or_fixed_neon(there, sub, fixed);
-		return minus ? tile_color_sub_neon(c, sub) : tile_color_add_cap_neon(c, sub, cap);
-	}
-	there = vceq_u8(vand_u8(there, vdup_n_u8(0x20)), vdup_n_u8(0x20));
-	return vbslq_u16(vreinterpretq_u16_u8(tile_neon_dup_each_byte(there)),
-		minus ? tile_color_sub_half_neon(c, sub) : tile_color_add_half_neon(c, sub),
-		minus ? tile_color_sub_neon(c, fixed) : tile_color_add_cap_neon(c, fixed, cap));
-}
-#endif
-
-#if defined(TILE_HAVE_SSE2)
-/* The first of each pair of sixteen */
-static INLINE __m128i tile_mode7_even_sse2 (const uint16_t *p)
-{
-	const __m128i	lo = _mm_loadu_si128((const __m128i *) p), hi = _mm_loadu_si128((const __m128i *) (p + 8));
-
-	return _mm_packs_epi32(_mm_srai_epi32(_mm_slli_epi32(lo, 16), 16), _mm_srai_epi32(_mm_slli_epi32(hi, 16), 16));
-}
-
-static INLINE __m128i tile_mode7_even8_sse2 (const uint8_t *p)
-{
-	const __m128i	v = _mm_and_si128(_mm_loadu_si128((const __m128i *) p), _mm_set1_epi16(0xff));
-
-	return _mm_packus_epi16(v, v);
-}
-
-/* a and b in turns, where the mask m of eight bytes has it */
-static INLINE void tile_mode7_put2_sse2 (uint16_t *p, __m128i m, __m128i a, __m128i b)
-{
-	const __m128i	m16 = _mm_unpacklo_epi8(m, m);
-
-	_mm_storeu_si128((__m128i *) p, tile_mode7_pick_sse2(_mm_unpacklo_epi16(m16, m16), _mm_unpacklo_epi16(a, b), _mm_loadu_si128((const __m128i *) p)));
-	p += 8;
-	_mm_storeu_si128((__m128i *) p, tile_mode7_pick_sse2(_mm_unpackhi_epi16(m16, m16), _mm_unpackhi_epi16(a, b), _mm_loadu_si128((const __m128i *) p)));
-}
-#elif defined(TILE_HAVE_NEON)
-/* a and b in turns, where the mask m of eight bytes has it */
-static INLINE void tile_mode7_put2_neon (uint16_t *p, uint8x8_t m, uint16x8_t a, uint16x8_t b)
-{
-	const uint16x8_t	m16 = tile_mode7_wide_neon(m);
-	uint16x8x2_t	was = vld2q_u16(p);
-
-	was.val[0] = vbslq_u16(m16, a, was.val[0]);
-	was.val[1] = vbslq_u16(m16, b, was.val[1]);
-	vst2q_u16(p, was);
-}
-#endif
-
-#if defined(M7_HAVE_SIMD)
-/* Eight pixels to sixteen of the frame: twice the same, or as in hires.  There the
- * second of each pair is written one further on, and neither end of a line has
- * a place in this. */
-static S9X_ALWAYS_INLINE void tile_mode7_pairs (const uint8_t *pix, uint32_t Offset, unsigned z, const int math, const int hires)
-{
-	uint8_t	*db = GFX.DB + Offset;
-	uint16_t	*sc = GFX.S + Offset;
-	const uint16_t	*sub = GFX.SubScreen + Offset;
-#if defined(TILE_HAVE_SSE2)
-	const __m128i	bias = _mm_set1_epi8((char) 0x80), none = _mm_setzero_si128();
-	const __m128i	p   = _mm_loadl_epi64((const __m128i *) pix), vz = _mm_set1_epi8((char) z);
-	const __m128i	was = _mm_loadu_si128((const __m128i *) db);
-	const __m128i	m   = _mm_andnot_si128(_mm_cmpeq_epi8(p, none),
-		_mm_cmpgt_epi8(_mm_xor_si128(vz, bias), _mm_xor_si128(tile_mode7_even8_sse2(db), bias)));
-	const __m128i	i   = _mm_unpacklo_epi8(p, none);
-	__m128i	there, a;
-
-	if (!(_mm_movemask_epi8(m) & 0xff))
-		return;
-	there = tile_mode7_even8_sse2(GFX.SubZBuffer + Offset);
-	a     = tile_mode7_math_sse2(tile_mode7_gather_sse2(GFX.ScreenColors, i), there, tile_mode7_even_sse2(sub), math);
-	if (hires)
-	{
-		const __m128i	c = GFX.ClipColors ? none : tile_mode7_even_sse2(sub + 2);
-
-		tile_mode7_put2_sse2(sc + 1, m, a, tile_mode7_math_sse2(c, there, tile_mode7_gather_sse2(GFX.RealScreenColors, i), math));
-	}
-	else
-		tile_mode7_put2_sse2(sc, m, a, a);
-	_mm_storeu_si128((__m128i *) db, tile_mode7_pick_sse2(_mm_unpacklo_epi8(m, m), vz, was));
-#else
-	const uint8x8_t	p = vld1_u8(pix), vz = vdup_n_u8((uint8_t) z);
-	uint8x8x2_t	was = vld2_u8(db);
-	const uint8x8_t	m = vbic_u8(vcgt_u8(vz, was.val[0]), vceq_u8(p, vdup_n_u8(0)));
-	uint8x8_t	there;
-	uint16x8_t	a;
-
-	if (!tile_mode7_any_neon(m))
-		return;
-	there = vld2_u8(GFX.SubZBuffer + Offset).val[0];
-	a     = tile_mode7_math_neon(tile_mode7_gather_neon(GFX.ScreenColors, p), there, vld2q_u16(sub).val[0], math);
-	if (hires)
-	{
-		const uint16x8_t	c = GFX.ClipColors ? vdupq_n_u16(0) : vld2q_u16(sub + 2).val[0];
-
-		tile_mode7_put2_neon(sc + 1, m, a, tile_mode7_math_neon(c, there, tile_mode7_gather_neon(GFX.RealScreenColors, p), math));
-	}
-	else
-		tile_mode7_put2_neon(sc, m, a, a);
-	was.val[0] = vbsl_u8(m, vz, was.val[0]);
-	was.val[1] = vbsl_u8(m, vz, was.val[1]);
-	vst2_u8(db, was);
-#endif
-}
-#endif
-
 static S9X_ALWAYS_INLINE void tile_mode7_draw2 (const uint8_t *pix, uint32_t Left, uint32_t Right, uint32_t Offset, unsigned z, const int math)
 {
 	uint32_t	x;
-#if defined(M7_HAVE_SIMD)
+#if defined(TILE_HAVE_SIMD)
 	for (x = Left & ~7u; x < Right; x += 8)
-		tile_mode7_pairs(pix + x, Offset + 2 * x, z, math, FALSE);
+		tile_draw_wide8(pix + x, 0, 0, 8, Offset + 2 * x, z, z, math, TILE_X2);
 #else
 	for (x = Left; x < Right; x++)
 	{
@@ -14416,10 +7938,10 @@ static S9X_ALWAYS_INLINE void tile_mode7_draw_hr (const uint8_t *pix, uint32_t L
 	{
 		const uint8_t	Pix = pix[x];
 
-#if defined(M7_HAVE_SIMD)
+#if defined(TILE_HAVE_SIMD)
 		if (!(x & 7) && x && x + 8 <= Right && x < SNES_WIDTH - 8)
 		{
-			tile_mode7_pairs(pix + x, Offset + 2 * x, z, math, TRUE);
+			tile_draw_wide8(pix + x, 0, 0, 8, Offset + 2 * x, z, z, math, TILE_HIRES);
 			x += 8;
 			continue;
 		}
@@ -14448,10 +7970,10 @@ static S9X_ALWAYS_INLINE void tile_mode7_colours (const uint16_t *col, const uin
 
 		if (!_mm_movemask_epi8(m))
 			continue;
-		c = tile_mode7_math_sse2(_mm_loadu_si128((const __m128i *) &col[x]), _mm_loadl_epi64((const __m128i *) (GFX.SubZBuffer + Offset + x)),
+		c = tile_math_sse2(_mm_loadu_si128((const __m128i *) &col[x]), _mm_loadl_epi64((const __m128i *) (GFX.SubZBuffer + Offset + x)),
 			_mm_loadu_si128((const __m128i *) (GFX.SubScreen + Offset + x)), math);
-		_mm_storel_epi64((__m128i *) db, tile_mode7_pick_sse2(m, z, was));
-		_mm_storeu_si128((__m128i *) sc, tile_mode7_pick_sse2(_mm_unpacklo_epi8(m, m), c, _mm_loadu_si128((const __m128i *) sc)));
+		_mm_storel_epi64((__m128i *) db, tile_pick_sse2(m, z, was));
+		_mm_storeu_si128((__m128i *) sc, tile_pick_sse2(_mm_unpacklo_epi8(m, m), c, _mm_loadu_si128((const __m128i *) sc)));
 	}
 #elif defined(TILE_HAVE_NEON)
 	for (x = Left & ~7u; x < Right; x += 8)
@@ -14463,11 +7985,11 @@ static S9X_ALWAYS_INLINE void tile_mode7_colours (const uint16_t *col, const uin
 		const uint8x8_t	m   = vcgt_u8(z, was);
 		uint16x8_t	c;
 
-		if (!tile_mode7_any_neon(m))
+		if (!tile_any_neon(m))
 			continue;
-		c = tile_mode7_math_neon(vld1q_u16(&col[x]), vld1_u8(GFX.SubZBuffer + Offset + x), vld1q_u16(GFX.SubScreen + Offset + x), math);
+		c = tile_math_neon(vld1q_u16(&col[x]), vld1_u8(GFX.SubZBuffer + Offset + x), vld1q_u16(GFX.SubScreen + Offset + x), math);
 		vst1_u8(db, vbsl_u8(m, z, was));
-		vst1q_u16(sc, vbslq_u16(tile_mode7_wide_neon(m), c, vld1q_u16(sc)));
+		vst1q_u16(sc, vbslq_u16(tile_wide_neon(m), c, vld1q_u16(sc)));
 	}
 #else
 #define M7N_COLOUR(N, M, MATH_SELECTOR, MATH_OP, Z_EXPR) \
@@ -14487,9 +8009,9 @@ static S9X_ALWAYS_INLINE void tile_mode7_colours (const uint16_t *col, const uin
 #define M7_NINE(NAME) \
 	{ NAME##_none, NAME##_add, NAME##_addf12, NAME##_adds12, NAME##_sub, NAME##_subf12, NAME##_subs12, NAME##_addb, NAME##_adds12b }
 #define M7_FOR_NINE(MAKE, NAME) \
-	MAKE(NAME, none, M7_NONE) MAKE(NAME, add, M7_ADD) MAKE(NAME, addf12, M7_ADDF12) \
-	MAKE(NAME, adds12, M7_ADDS12) MAKE(NAME, sub, M7_SUB) MAKE(NAME, subf12, M7_SUBF12) \
-	MAKE(NAME, subs12, M7_SUBS12) MAKE(NAME, addb, M7_ADDB) MAKE(NAME, adds12b, M7_ADDS12B)
+	MAKE(NAME, none, MATH_NONE) MAKE(NAME, add, MATH_ADD) MAKE(NAME, addf12, MATH_ADDF12) \
+	MAKE(NAME, adds12, MATH_ADDS12) MAKE(NAME, sub, MATH_SUB) MAKE(NAME, subf12, MATH_SUBF12) \
+	MAKE(NAME, subs12, MATH_SUBS12) MAKE(NAME, addb, MATH_ADDB) MAKE(NAME, adds12b, MATH_ADDS12B)
 #define M7_DRAW(NAME, OP, MATH) \
 static void NAME##_##OP (const uint8_t *pix, uint32_t Left, uint32_t Right, uint32_t Offset, unsigned z) \
 { \

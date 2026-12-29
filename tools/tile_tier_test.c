@@ -3,7 +3,8 @@
  * The hires backdrop and the 256 pixel one, on SSE2 and on NEON, against a
  * pixel at a time; then a hires tile with nothing in one half of its pixels, which
  * must not hide the other; then a wide mosaic block at the end of a line; then a
- * whole tile against its two halves; then all of the
+ * whole tile against its two halves; then tiles in the wider layouts against a pixel
+ * at a time; then all of the
  * Mode 7 renderers against a pixel at a time; then the run-time selected tile
  * renderers.
  *
@@ -480,6 +481,155 @@ static uint16_t blend(unsigned kind, uint16_t c, uint16_t sub, uint8_t sd)
    }
 }
 
+/* The layouts of a frame that is wider than the screen, whole tiles and cut ones,
+ * against a pixel at a time.  A tile that is cut can begin or end outside of the
+ * line. */
+static int test_wide(uint16_t *palette)
+{
+   static const struct
+   {
+      void (**whole)(uint32_t, uint32_t, uint32_t, uint32_t);
+      void (**cut)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+      const char *name;
+      uint32_t cells;
+      int hires;
+      int interlace;
+   } layouts[] =
+   {
+      { Renderers_DrawTile16Normal2x1, Renderers_DrawClippedTile16Normal2x1, "2x1", 2, 0, 0 },
+      { Renderers_DrawTile16Normal4x1, Renderers_DrawClippedTile16Normal4x1, "4x1", 4, 0, 0 },
+      { Renderers_DrawTile16Hires, Renderers_DrawClippedTile16Hires, "hires", 2, 1, 0 },
+      { Renderers_DrawTile16Interlace, Renderers_DrawClippedTile16Interlace, "interlace", 2, 0, 1 },
+      { Renderers_DrawTile16HiresInterlace, Renderers_DrawClippedTile16HiresInterlace, "hires interlace", 2, 1, 1 }
+   };
+   unsigned round, i, k;
+
+   for (round = 0; round < 2 * T_ROUNDS; round++)
+   {
+      const unsigned f       = rnd() % 5, whole = rnd() & 1;
+      const uint32_t cells   = layouts[f].cells, high = layouts[f].interlace ? 4 : 8;
+      const uint32_t tile    = (rnd() % T_TILES) | ((rnd() & 1) ? H_FLIP : 0) | ((rnd() & 1) ? V_FLIP : 0);
+      const uint32_t lines   = 1 + rnd() % high, start = rnd() % (high + 1 - lines);
+      const int      at      = whole ? (int) (rnd() % 249) : (int) (rnd() % 263) - 7;
+      uint32_t from = 0, width = 8, offset, l, n, c;
+
+      if (!whole)
+      {
+         from  = rnd() % 8;
+         width = 1 + rnd() % (8 - from);
+         if (at + (int) from < 0)
+         {
+            from  = (uint32_t) -at;
+            width = 8 - from;
+         }
+         if (at + (int) (from + width) > 256)
+            width = (at + (int) from < 256) ? (uint32_t) (256 - at) - from : 0;
+         if (!width)
+            continue;
+      }
+      if ((round % 64) == 0)
+         for (i = 0; i < 256; i++)
+            palette[i] = (uint16_t) rnd();
+      for (i = 0; i < 64; i++)
+         cache[(tile & H_FLIP) ? 1 : 0][(tile & 0x3ff) * 64 + i] = (uint8_t) ((rnd() & 3) ? rnd() : 0);
+      BG.TileShift     = 6;
+      BG.PaletteMask   = 0;
+      BG.StartPalette  = 0;
+      BG.InterlaceLine = (uint8_t) ((rnd() & 1) * 8);
+      GFX.Z1           = (uint8_t) ((rnd() & 3) ? rnd() & 0x2f : rnd());
+      GFX.Z2           = (uint8_t) rnd();
+      GFX.ClipColors   = (uint8_t) (rnd() & 1);
+      GFX.FixedColour  = (uint16_t) (rnd() & ~0x0020);
+      k                = rnd() % 9;
+      /* from the first line, where there is nothing in front of it */
+      offset           = (rnd() % 3) * T_PPL + (uint32_t) (at * (int) cells);
+
+      target(1);
+      GFX.RealScreenColors = palette;
+      GFX.ScreenColors     = GFX.ClipColors ? BlackColourMap : palette;
+      for (l = 0; l < lines; l++)
+         for (n = from; n < from + width; n++)
+         {
+            const uint32_t row = layouts[f].interlace ? 2 * (start + l) + BG.InterlaceLine / 8 : start + l;
+            const uint32_t cell = offset + l * T_PPL + n * cells;
+            const uint8_t  Pix = cache[(tile & H_FLIP) ? 1 : 0][(tile & 0x3ff) * 64
+                  + ((tile & V_FLIP) ? 7 - row : row) * 8 + ((tile & H_FLIP) ? 7 - n : n)];
+            const int x = at + (int) n;
+            const uint8_t sd = subz[cell];
+
+            if (!Pix || GFX.Z1 <= GFX.DB[cell])
+               continue;
+            if (layouts[f].hires)
+            {
+               GFX.S[cell + 1] = blend(k, GFX.ScreenColors[Pix], subs[cell], sd);
+               if (x != 255)
+                  GFX.S[cell + 2] = blend(k, GFX.ClipColors ? 0 : subs[cell + 2], palette[Pix], sd);
+               if (x == 0)
+                  GFX.S[cell] = blend(k, GFX.ClipColors ? 0 : subs[cell], palette[Pix], sd);
+            }
+            else
+               for (c = 0; c < cells; c++)
+                  GFX.S[cell + c] = blend(k, GFX.ScreenColors[Pix], subs[cell], sd);
+            for (c = 0; c < cells; c++)
+               GFX.DB[cell + c] = GFX.Z2;
+         }
+      target(2);
+      if (whole)
+         layouts[f].whole[k](tile, offset, start * 8, lines);
+      else
+         layouts[f].cut[k](tile, offset, from, width, start * 8, lines);
+
+      if (differ())
+      {
+         printf("wide FAIL: %s, kind %u, round %u, %s at %d, %u wide from %u, flip %04x, clip %u\n",
+               layouts[f].name, k, round, whole ? "whole" : "cut", at, (unsigned) width,
+               (unsigned) from, (unsigned) (tile & (H_FLIP | V_FLIP)), (unsigned) GFX.ClipColors);
+         return 1;
+      }
+   }
+
+   printf("wide ok, %u tiles\n", (unsigned) 2 * T_ROUNDS);
+
+   for (round = 0; round < T_ROUNDS / 4; round++)
+   {
+      const uint32_t left = (rnd() & 1) ? 0 : rnd() % 256;
+      const uint32_t right = (rnd() & 1) ? 256 : left + rnd() % (257 - left);
+      uint32_t l, x, c;
+
+      for (i = 0; i < T_PPL * 6; i++)
+         depth[0][i] = (uint8_t) ((rnd() & 7) < (round & 7) ? 0 : rnd());
+      GFX.RealScreenColors = palette;
+      GFX.ClipColors       = (uint8_t) (rnd() & 1);
+      GFX.FixedColour      = (uint16_t) (rnd() & ~0x0020);
+      regs.StartY          = rnd() % 3;
+      regs.EndY            = regs.StartY + rnd() % 3;
+      k                    = rnd() % 9;
+
+      target(1);
+      for (l = regs.StartY; l <= regs.EndY; l++)
+         for (x = left; x < right; x++)
+         {
+            const uint32_t cell = l * T_PPL + 4 * x;
+            const uint16_t colour = blend(k, GFX.ClipColors ? 0 : palette[0], subs[cell], subz[cell]);
+
+            for (c = 0; !GFX.DB[cell] && c < 4; c++)
+               GFX.S[cell + 3 - c] = colour;
+            if (!GFX.DB[cell])
+               memset(&GFX.DB[cell], 1, 4);
+         }
+      target(2);
+      Renderers_DrawBackdrop16Normal4x1[k](regs.StartY * T_PPL, left, right);
+      if (differ())
+      {
+         printf("backdrop 4x1 FAIL: kind %u, round %u, %u to %u\n", k, round, (unsigned) left, (unsigned) right);
+         return 1;
+      }
+   }
+   regs.StartY = regs.EndY = 0;
+   printf("backdrop 4x1 ok, %u spans\n", (unsigned) (T_ROUNDS / 4));
+   return 0;
+}
+
 /* Every table of Mode 7 renderers, and what it does. */
 struct m7_family
 {
@@ -809,6 +959,8 @@ int main(void)
       failed = test_mosaic_edge();
    if (!failed)
       failed = test_clipped(palette);
+   if (!failed)
+      failed = test_wide(palette);
    if (!failed)
       failed = test_mode7(palette);
 #if defined(TILE_HAVE_X86_TIERS)
