@@ -15,6 +15,15 @@
 #include "fxinst.h"
 #include "fxhires.h"
 
+/* Not S9X_NOINLINE: what this is for is not rare enough to be made small. */
+#if defined(__GNUC__)
+#define FH_NOINLINE	__attribute__((noinline))
+#elif defined(_MSC_VER) && _MSC_VER >= 1300
+#define FH_NOINLINE	__declspec(noinline)
+#else
+#define FH_NOINLINE
+#endif
+
 #define FH_RAM_TILES   4096   /* 128K, in 32-byte tiles */
 #define FH_VRAM_TILES  2048
 /* Every table entry may hold a tile of its own, and a saved state's too. */
@@ -427,7 +436,7 @@ static struct
 		/* of a plain one that has no pixel yet: its lines and its colour */
 		uint32_t	low, high, color, option;
 	}	*sides, *saved_sides;
-	uint8_t	line[4][256 * 4 + 8];    /* being filled */
+	uint8_t	line[4][256 * 4 + 8];    /* where the colour changes, else 0 */
 
 	/* walls in strips */
 	const uint8_t	*strips;         /* the code, in ROM */
@@ -463,6 +472,7 @@ static struct
 	uint8_t	done[FH_LINES];
 	uint64_t	made_of[FH_LINES];       /* what is in it, or 0 */
 	uint32_t	shade[256];              /* colours that are worked out, see fh_shade */
+	uint32_t	unblended[256];          /* and those that half of is taken */
 } fh;
 
 int	S9xFxHiresOn = 0;
@@ -1450,7 +1460,8 @@ static int fh_fill_line (uint32_t y, uint32_t bytes)
 	const int32_t	width = (int32_t) (GSU.avReg[12] & 0xffff) * 4;
 	const uint32_t	row   = (GSU.avReg[4] & 0x7fff) >> 7;
 	const uint8_t	*code = GSU.pvPrgBank + r13;
-	uint8_t	native[128];
+	uint8_t	native[128], c[4];
+	uint32_t	edges = 0;               /* a bit for each tile with one */
 	int32_t	i, j, k, n, col;
 
 	if (pc != ((r13 + 9) & 0xffff) && pc != ((r13 + FH_FILL_EDGE + 9) & 0xffff))
@@ -1472,77 +1483,81 @@ static int fh_fill_line (uint32_t y, uint32_t bytes)
 		return FALSE;
 
 	memset(native, 0, sizeof(native));
-	memset(fh.line, 0, sizeof(fh.line));
 	for (i = 0; i < n; i++)
 	{
 		const struct fh_edge	*edge = &fh.edges->edge[row][i];
 		const uint32_t	x = edge->x >> 8;
 
 		native[x >> 1] ^= (x & 1) ? edge->color : edge->color << 4;
-		for (j = 0; j < sc; j++)
-		{
-			k = ((int32_t) edge->x * sc + (int32_t) edge->slope * (edge->up ? sc - 1 - j : j)) >> 8;
-			if (k < -1)
-				k = -1;
-			if (k < width * sc)
-				fh.line[j][k + 1] ^= edge->color;     /* from the next on */
-		}
 	}
 	if (memcmp(native, GSU.pvRam + row * 128, width >> 1))
 		return FALSE;
 
-	for (j = 0; j < sc; j++)
+	for (i = 0; i < n; i++)
 	{
-		uint8_t	c = GSU.vColorReg & 15;
+		const struct fh_edge	*edge = &fh.edges->edge[row][i];
 
-		for (k = 0; k < width * sc; k += 8)
+		for (j = 0; j < sc; j++)
 		{
-			uint64_t	eight;
-
-			memcpy(&eight, fh.line[j] + k, 8);
-			if (!eight)
+			/* from the next on */
+			k = (((int32_t) edge->x * sc + (int32_t) edge->slope * (edge->up ? sc - 1 - j : j)) >> 8) + 1;
+			if (k < 0)
+				k = 0;
+			if (k < width * sc)
 			{
-				eight = fh_eight(c * 0x11u);
-				memcpy(fh.line[j] + k, &eight, 8);
+				fh.line[j][k] ^= edge->color;
+				edges         |= (uint32_t) 1 << (k / (8 * sc));
 			}
-			else
-				for (i = k; i < k + 8; i++)
-				{
-					c         ^= fh.line[j][i];
-					fh.line[j][i] = (uint8_t) (c * 0x11);
-				}
 		}
 	}
+	for (j = 0; j < sc; j++)
+		c[j] = GSU.vColorReg & 15;
 
 	for (col = 0; col * 8 < width; col++)
 	{
 		const uint8_t	*tile = GSU.apvScreen[y >> 3] + GSU.x[col];
 		const size_t	at    = (size_t) (tile - GSU.pvRam);
-		const size_t	x0    = (size_t) col * 8 * sc;
-		const size_t	size  = (size_t) ((width - col * 8 < 8) ? width - col * 8 : 8) * sc;
-		uint32_t	id;
-		uint8_t	*out;
-		uint64_t	one;
+		const int	there = at + bytes <= fh_ram_size();
+		const int32_t	size  = ((width - col * 8 < 8) ? width - col * 8 : 8) * sc;
+		const uint8_t	one   = c[0] ^ fh.line[0][col * 8 * sc];
+		uint8_t	other = 0, nowhere[8 * 4 * 4];
+		uint8_t	*out  = nowhere;
+		uint32_t	id = 0;
 
-		if (at + bytes > fh_ram_size())
-			continue;
-		id  = fh_own((uint32_t) (at >> 5), tile, bytes);
-		out = fh_pixels(id) + (y & 7) * sc * 8 * sc;
-		one = fh_eight(fh.line[0][x0]);
+		if (there)
+		{
+			id  = fh_own((uint32_t) (at >> 5), tile, bytes);
+			out = fh_pixels(id) + (y & 7) * sc * 8 * sc;
+		}
 		for (j = 0; j < sc; j++, out += 8 * sc)
 		{
-			uint64_t	other = 0, eight;
-			size_t	a;
+			uint8_t	*line = fh.line[j] + col * 8 * sc;
+			uint64_t	eight = fh_eight(c[j] * 0x11u), turn = 0;
 
-			for (a = 0; a < size; a += 8)
+			for (i = 0; i < size; i += 8)
 			{
-				memcpy(&eight, fh.line[j] + x0 + a, 8);
-				memcpy(out + a, &eight, 8);
-				other |= eight ^ one;
+				if ((edges >> col) & 1)
+					memcpy(&turn, line + i, 8);
+				if (turn)
+				{
+					for (k = i; k < i + 8; k++)
+					{
+						c[j]   ^= line[k];
+						other  |= c[j] ^ one;
+						out[k]  = (uint8_t) (c[j] * 0x11);
+					}
+					memset(line + i, 0, 8);
+					eight = fh_eight(c[j] * 0x11u);
+				}
+				else
+				{
+					other |= c[j] ^ one;
+					memcpy(out + i, &eight, 8);
+				}
 			}
-			if (other)
-				fh.fine[id] = 1;
 		}
+		if (other && there)
+			fh.fine[id] = 1;
 	}
 	return TRUE;
 }
@@ -2494,7 +2509,7 @@ static uint32_t fh_strip_plot (uint32_t x, uint32_t y, uint32_t c, uint32_t at, 
 	return id;
 }
 
-void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
+static FH_NOINLINE void fh_plot (uint32_t x, uint32_t y, const uint8_t *tile)
 {
 	const uint32_t	sc    = (uint32_t) fh.scale;
 	const uint32_t	bytes = (GSU.vMode == 3) ? 64 : 32;
@@ -2528,12 +2543,6 @@ void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
 		fh.rest.left--;
 		fh.rest.x++;
 		drawn = TRUE;
-		/* The loop has done nothing since but this. */
-		if (last && fh.current_at == at >> 5 && fh.ram[at >> 5] == last && fh.refs[last] == 1 && (fh.fine[last] || !turns))
-		{
-			fh.current = last;
-			return;
-		}
 	}
 	else if (fh_line_starts())
 	{
@@ -2573,6 +2582,25 @@ void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
 	else
 		for (j = 0; j < 2; j++, out += 16)
 			memcpy(out, &c, 2);
+}
+
+void S9xFxHiresPlotBefore (uint32_t x, uint32_t y, const uint8_t *tile)
+{
+	const uint32_t	last = fh.current;
+	const uint32_t	at   = (uint32_t) ((size_t) (tile - GSU.pvRam) >> 5);
+
+	/* Most are of a line that is there already, in the tile of the last one.
+	   The loop has done nothing since but this. */
+	if (last && fh.rest.left && x == fh.rest.x && y == fh.rest.y && !fh.walls
+			&& fh.current_at == at && fh.ram[at] == last && fh.refs[last] == 1
+			&& fh.key_bytes[last] == ((GSU.vMode == 3) ? 64 : 32)
+			&& (fh.fine[last] || !(GSU.vPlotOptionReg & 0x02) || GSU.vMode == 3))
+	{
+		fh.rest.left--;
+		fh.rest.x++;
+		return;
+	}
+	fh_plot(x, y, tile);
 }
 
 /* The rest of the tile is as it was. */
@@ -2892,7 +2920,7 @@ static uint16_t fh_math (int op, uint16_t c, uint16_t s, uint8_t sd, int clip)
 #define FH_THROUGH	0x10000
 #define FH_NO_SHADE	0xffffffff
 
-static uint32_t fh_shade (const struct fh_record *rec, uint32_t v, uint16_t s, uint8_t sd)
+static uint32_t fh_unblended (const struct fh_record *rec, uint32_t v)
 {
 	uint16_t	c;
 	int	through = FALSE;
@@ -2914,9 +2942,14 @@ static uint32_t fh_shade (const struct fh_record *rec, uint32_t v, uint16_t s, u
 	else
 		c = rec->clip ? 0 : rec->colors[v];
 
-	if (rec->math)
-		c = fh_math(rec->math, c, s, sd, rec->clip);
 	return c | (through ? FH_THROUGH : 0);
+}
+
+static uint32_t fh_shade (const struct fh_record *rec, uint32_t v, uint16_t s, uint8_t sd)
+{
+	const uint32_t	c = fh_unblended(rec, v);
+
+	return rec->math ? (c & FH_THROUGH) | fh_math(rec->math, (uint16_t) c, s, sd, rec->clip) : c;
 }
 
 static void fh_widen (uint16_t *out, const uint16_t *in, int width, int sc)
@@ -3102,7 +3135,7 @@ void S9xFxHiresCompose (void)
 		/* The operations that take the subscreen where there is one, and those
 		   that are half of each then. */
 		const int	sub   = rec->math && rec->math != 2 && rec->math != 5;
-		const int	half  = deep && rec->math == 3 && !rec->clip;
+		const int	half  = (rec->math == 3 || rec->math == 8) && !rec->clip;
 		const uint32_t	from  = rec->start, to = (uint32_t) rec->start + rec->width;
 		uint32_t	r;
 
@@ -3110,6 +3143,8 @@ void S9xFxHiresCompose (void)
 				|| rec->clip != alike->clip || fh.key_bytes[rec->tile] != fh.key_bytes[alike->tile]))
 		{
 			memset(fh.shade, 0xff, sizeof(fh.shade));
+			if (half)
+				memset(fh.unblended, 0xff, sizeof(fh.unblended));
 			alike = rec;
 		}
 
@@ -3170,17 +3205,23 @@ void S9xFxHiresCompose (void)
 						for (a = 0; a < sc; a++)
 						{
 							const uint32_t	v = src[a ^ turn];
+							uint32_t	c;
 
 							if (!v)
-								out[a] = behind;
-							else if (half)
-								out[a] = COLOR_ADD1_2(rec->colors[v], s);
-							else
 							{
-								const uint32_t	c = fh_shade(rec, v, s, 0x20);
-
-								out[a] = (c & FH_THROUGH) ? fh_average(c & 0xffff, behind) : (uint16_t) c;
+								out[a] = behind;
+								continue;
 							}
+							if (half)
+							{
+								c = fh.unblended[v];
+								if (c == FH_NO_SHADE)
+									c = fh.unblended[v] = fh_unblended(rec, v);
+								c = (c & FH_THROUGH) | COLOR_ADD1_2(c & 0xffff, s);
+							}
+							else
+								c = fh_shade(rec, v, s, 0x20);
+							out[a] = (c & FH_THROUGH) ? fh_average(c & 0xffff, behind) : (uint16_t) c;
 						}
 				}
 				else
