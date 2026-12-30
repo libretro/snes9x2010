@@ -17,11 +17,16 @@
  * such a load, decoded tiles above all, and both have to show and play the
  * same, and be in the same state.
  *
+ * And once more with most frames not drawn, as a frontend has it for those it
+ * will not show.  The others have to look as they do when all are, and the
+ * state has to be the same after every one.
+ *
  *   cc -O2 -Ilibretro/libretro-common/include -o state_test \
  *      tools/state_test.c -ldl
  *   ./state_test ./snes9x2010_libretro.so framehash_test.sfc
  *
- * and once with the ROM that gen_framehash_rom writes with --states.
+ * and once with the ROM that gen_framehash_rom writes with --states, and with
+ * those of gen_event_rom.
  *
  * Core options can follow, as key=value: what a state lacks may only be used
  * with one of them. */
@@ -54,13 +59,17 @@ static bool (*p_retro_unserialize) (const void *, size_t);
 
 static int      context = RETRO_SAVESTATE_CONTEXT_NORMAL;
 static int      listening;
-static uint32_t heard;
+static int      drawing = 1;
+/* Of everything, and of what there is as well if not every frame is drawn */
+static uint32_t heard, heard_some;
 
-static void digest(const void *data, size_t n)
+static void digest(uint32_t *to, const void *data, size_t n)
 {
 	const unsigned char *p = (const unsigned char *) data;
+	uint32_t h = *to;
 	while (n--)
-		heard = (heard ^ *p++) * 16777619u;
+		h = (h ^ *p++) * 16777619u;
+	*to = h;
 }
 
 /* key=value, with a zero in the place of the = */
@@ -72,6 +81,11 @@ static bool environment(unsigned cmd, void *data)
 	if (cmd == RETRO_ENVIRONMENT_GET_SAVESTATE_CONTEXT)
 	{
 		*(int *) data = context;
+		return true;
+	}
+	if (cmd == RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE)
+	{
+		*(int *) data = RETRO_AV_ENABLE_AUDIO | (drawing ? RETRO_AV_ENABLE_VIDEO : 0);
 		return true;
 	}
 	if (cmd == RETRO_ENVIRONMENT_SET_PIXEL_FORMAT)
@@ -90,22 +104,29 @@ static bool environment(unsigned cmd, void *data)
 	return false;
 }
 
+static int frame;
 static void video(const void *d, unsigned w, unsigned h, size_t p)
 {
 	unsigned y;
 	if (listening && d)
 		for (y = 0; y < h; y++)
-			digest((const char *) d + y * p, w * 2);
+		{
+			digest(&heard, (const char *) d + y * p, w * 2);
+			if (!(frame % 3))
+				digest(&heard_some, (const char *) d + y * p, w * 2);
+		}
 }
 static void sample(int16_t l, int16_t r) { (void) l; (void) r; }
 static size_t batch(const int16_t *d, size_t n)
 {
 	if (listening)
-		digest(d, n * 4);
+	{
+		digest(&heard, d, n * 4);
+		digest(&heard_some, d, n * 4);
+	}
 	return n;
 }
 static void poll(void) { }
-static int frame;
 static int16_t input(unsigned p, unsigned d, unsigned i, unsigned id)
 {
 	(void) d; (void) i;
@@ -198,7 +219,7 @@ int main(int argc, char **argv)
 	long len;
 	size_t pos;
 	int i, pass, blocks = 0, cuts = 0;
-	uint32_t shown[3];
+	uint32_t shown[4], some[4];
 
 	if (argc < 3)
 	{
@@ -274,15 +295,6 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* Loading sets the HDMA channels from $420C, which is not what they are
-	 * once a frame's are done.  They are not used again before the next
-	 * frame sets them, so begin with a state that has been through it. */
-	if (!p_retro_unserialize(before, size) || !p_retro_serialize(before, size))
-	{
-		printf("the state does not load\n");
-		return 1;
-	}
-
 	/* The magic line, then block after block to the end. */
 	for (pos = 14; pos < size; blocks++)
 	{
@@ -329,40 +341,53 @@ int main(int argc, char **argv)
 
 	printf("%d blocks, %d cuts: ok\n", blocks, cuts);
 
-	for (pass = 0; pass < 3; pass++)
+	for (pass = 0; pass < 4; pass++)
 	{
 		frame   = 0;
 		context = RETRO_SAVESTATE_CONTEXT_NORMAL;
 		p_retro_unserialize(before, size);
 		p_retro_run(); /* a state has no picture; begin with a new one */
 		context = (pass == 2) ? RETRO_SAVESTATE_CONTEXT_NORMAL : RETRO_SAVESTATE_CONTEXT_RUNAHEAD_SAME_INSTANCE;
-		heard   = 2166136261u;
+		heard   = heard_some = 2166136261u;
 		for (i = 0; i < 1200; i++)
 		{
 			int ahead;
 			frame     = i;
+			drawing   = pass != 3 || !(i % 3);
 			listening = 1;
 			p_retro_run();
 			listening = 0;
 			if (!p_retro_serialize(after, size))
 				return 1;
-			digest(after, size);
+			digest(&heard, after, size);
+			digest(&heard_some, after, size);
 			if (pass)
 			{
 				for (ahead = i % 5; ahead >= 0; ahead--, frame++)
+				{
+					drawing = pass != 3 || !ahead;
 					p_retro_run();
+				}
 				if (!p_retro_unserialize(after, size))
 					return 1;
 			}
 		}
 		shown[pass] = heard;
+		some[pass]  = heard_some;
 	}
+	drawing = 1;
 	if (shown[0] != shown[1] || shown[0] != shown[2])
 	{
 		printf("run-ahead is somewhere else than running is\n");
 		return 1;
 	}
 	printf("run-ahead: ok\n");
+	if (some[0] != some[3])
+	{
+		printf("frames that are not drawn end somewhere else\n");
+		return 1;
+	}
+	printf("frames that are not drawn: ok\n");
 	if (options > argv + 3)
 		damaged(atoi(argv[3]));
 	p_retro_unload_game();

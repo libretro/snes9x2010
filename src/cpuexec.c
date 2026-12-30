@@ -1110,6 +1110,22 @@ static void S9xScheduleForState (void)
 	}
 }
 
+/* Says which state what is next to it in FillRAM was written for: an older core
+ * leaves it there, and has it in its own states from then on. */
+static uint8_t S9xStateMark (void)
+{
+	return (uint8_t) (CPU.V_Counter ^ CPU.Cycles ^ (CPU.Cycles >> 8) ^ Registers.PCw ^ Registers.A.W);
+}
+
+/* How far the picture is, for states, in the place of two registers that can
+ * only be read.  A run is two fields if the picture is, and ends with the
+ * second. */
+void S9xFrameStateSave (void)
+{
+	Memory.FillRAM[0x2138] = S9xStateMark();
+	Memory.FillRAM[0x213d] = (uint8_t) (0x80 | (FrameEnded << 3) | (GFX.DoInterlace << 1) | GFX.InterlaceFrame);
+}
+
 /* Everything the scheduler goes by, after a state has been loaded.  Where
  * the events of a line are belongs to the cartridge and is kept, not taken
  * from the state.  What the state says about where the machine was in the
@@ -1118,6 +1134,11 @@ static void S9xScheduleForState (void)
 void S9xTimingPostLoadState (const struct STimings *own)
 {
 	int32_t v_max = Timings.V_Max_Master;
+	uint8_t	frame;
+
+	if (Memory.FillRAM[0x2138] != S9xStateMark())
+		Memory.FillRAM[0x213d] = 0;
+	frame = Memory.FillRAM[0x213d];
 
 	Timings.H_Max_Master = own->H_Max_Master;
 	Timings.HBlankStart  = own->HBlankStart;
@@ -1146,8 +1167,20 @@ void S9xTimingPostLoadState (const struct STimings *own)
 		CPU.Cycles = 0;
 	if (CPU.V_Counter < 0 || CPU.V_Counter >= Timings.V_Max)
 		CPU.V_Counter = 0;
-	/* a run ends where the frame does, or in the next one */
-	FrameEnded = CPU.V_Counter > SNES_HEIGHT;
+	if (frame)
+	{
+		FrameEnded         = (frame >> 3) & 1;
+		GFX.DoInterlace    = (frame >> 1) & 3;
+		GFX.InterlaceFrame = frame & 1;
+	}
+	else
+	{
+		/* From before that was in states: a run ends where the frame does,
+		   or in the next one, and the next field is the first. */
+		FrameEnded         = CPU.V_Counter > PPU.ScreenHeight;
+		GFX.DoInterlace    = Memory.FillRAM[0x2133] & 1;
+		GFX.InterlaceFrame = TRUE;
+	}
 	if (CPU.WhichEvent < HC_HBLANK_START_EVENT || CPU.WhichEvent > HC_IRQ_A_1_EVENT
 			|| CPU.NextEvent < 0 || CPU.NextEvent > Timings.H_Max)
 	{

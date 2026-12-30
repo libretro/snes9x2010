@@ -8,7 +8,8 @@
  *
  * A core that schedules differently, but right, has the same picture, sound and
  * state with it: build one of before and one of after, and compare them with
- * tools/framehash.c for some hundred seeds.
+ * tools/framehash.c for some hundred seeds.  They also show what is missing from a
+ * state, with tools/state_test.c.
  *
  *   cc -O2 -o gen_event_rom tools/gen_event_rom.c
  *   ./gen_event_rom seed out.sfc [title]

@@ -193,6 +193,7 @@
 #include "display.h"
 
 extern uint8_t	*HDMAMemPointers[8];
+extern uint8_t	OpenBus;
 
 #ifndef min
 #define min(a,b)	(((a) < (b)) ? (a) : (b))
@@ -1422,6 +1423,11 @@ uint8_t S9xFreezeGame (void)
 	/* Whether the next read of VRAM is the first since its address was set,
 	   in the place of a register that can only be read. */
 	Memory.FillRAM[0x2139] = IPPU.FirstVRAMRead;
+	/* Likewise what the last access left on the bus, and the two sprite
+	   limits a line of this frame has been over. */
+	Memory.FillRAM[0x2137] = OpenBus;
+	Memory.FillRAM[0x213e] = PPU.RangeTimeOver;
+	S9xFrameStateSave();
 	if (Settings.SuperFX)
 		S9xSuperFXCelDelaySave(&Memory.FillRAM[0x213a]);
 	FreezeBlock(&s, "FIL", Memory.FillRAM, 0x8000);
@@ -1771,7 +1777,6 @@ uint8_t S9xUnfreezeGame (void)
 	snap_t	s;
 	struct STimings	own_timings;
 	uint32_t	old_flags, sa1_old_flags;
-	uint8_t	hdma_byte;
 	int	version, i;
 
 	S9xRenderDrain();
@@ -1880,11 +1885,16 @@ uint8_t S9xUnfreezeGame (void)
 	IPPU.RenderThisFrame = TRUE;
 	IPPU.OBJChanged = TRUE;
 	IPPU.FirstVRAMRead = Memory.FillRAM[0x2139] & 1;
+	if (Memory.FillRAM[0x213d]) /* else it is from before these were there */
+	{
+		OpenBus           = Memory.FillRAM[0x2137];
+		PPU.RangeTimeOver = Memory.FillRAM[0x213e] & 0xc0;
+	}
+	IPPU.Interlace     = Memory.FillRAM[0x2133] & 1;
+	IPPU.InterlaceOBJ  = Memory.FillRAM[0x2133] & 2;
+	IPPU.PseudoHires   = Memory.FillRAM[0x2133] & 8;
 	if (Settings.SuperFX)
 		S9xSuperFXCelDelayLoad(&Memory.FillRAM[0x213a]);
-
-	hdma_byte = Memory.FillRAM[0x420c];
-	S9xSetCPU(hdma_byte, 0x420c);
 
 	S9xControlPostLoadState(&ctl_snap);
 
