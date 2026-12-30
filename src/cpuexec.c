@@ -209,6 +209,9 @@ static uint8_t AfterOp;
 /* Set when a frame has started in a run that has already shown one. */
 static uint8_t AcquireLate = FALSE;
 
+/* Whether the vertical blank of this frame has begun. */
+static uint8_t FrameEnded = FALSE;
+
 /* What an opcode may do inside a loop that is collapsed.  1: it reads
  * memory or works on registers, and writes nothing - loads, compares,
  * arithmetic on A, register transfers, flag changes other than I, NOP,
@@ -756,6 +759,8 @@ static INLINE void speedhacks_manager (void)
 
 static void S9xEndScreenRefresh (void)
 {
+	FrameEnded = TRUE;
+
 	/* The frame goes to the frontend after this; everything recorded
 	   for it has to have been drawn. */
 	S9xRenderDrain();
@@ -1040,6 +1045,8 @@ void S9xTimingPostLoadState (const struct STimings *own)
 		CPU.Cycles = 0;
 	if (CPU.V_Counter < 0 || CPU.V_Counter >= Timings.V_Max)
 		CPU.V_Counter = 0;
+	/* a run ends where the frame does, or in the next one */
+	FrameEnded = CPU.V_Counter > SNES_HEIGHT;
 	if (CPU.WhichEvent < HC_HBLANK_START_EVENT || CPU.WhichEvent > HC_IRQ_A_1_EVENT
 			|| CPU.NextEvent < 0 || CPU.NextEvent > Timings.H_Max)
 	{
@@ -1479,6 +1486,16 @@ static INLINE void S9xDoNextEvent (void)
 			CPU.V_Counter++;
 			if (CPU.V_Counter >= Timings.V_Max)	/* V ranges from 0 to Timings.V_Max - 1 */
 			{
+				/* It begins at the line after the last one, and there is no
+				   such line if that is set to one before this in the lines
+				   that make the difference.  Without an end the run would
+				   go on, for as long as the game does that. */
+				if (!FrameEnded)
+					S9xEndScreenRefresh();
+				FrameEnded = FALSE;
+				/* or it has had more lines since then */
+				S9xRenderDrain();
+
 				CPU.V_Counter = 0;
 				Timings.InterlaceField ^= 1;
 
