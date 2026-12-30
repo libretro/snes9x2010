@@ -206,6 +206,8 @@ static uint32_t idle_loop_target_pc;
 #define AFTER_SPEEDHACK	4	/* skip the wait at idle_loop_target_pc */
 static uint8_t AfterOp;
 
+static void S9xScheduleForState (void);
+
 /* Set when a frame has started in a run that has already shown one. */
 static uint8_t AcquireLate = FALSE;
 
@@ -683,6 +685,8 @@ void S9xMainLoop (void)
 			break;
 		}
 	} while (!(AfterOp & AFTER_FRAME));
+
+	S9xScheduleForState();
 }
 
 
@@ -972,12 +976,22 @@ void S9xResumeScreenRefresh (void)
 		RenderLine((uint8_t) i);
 }
 
-/* The next event, unless the H timer comes before it */
+/* Whether the H timer, the V timer or both have an interrupt in this line, at
+ * PPU.HTimerPosition. */
+static INLINE bool S9xTimerInLine (void)
+{
+	return PPU.VTimerEnabled ? CPU.V_Counter == PPU.VTimerPosition : PPU.HTimerEnabled != 0;
+}
+
+/* The next event, unless the H timer comes before it.  A write to a register of
+ * the timers puts it in by itself, see S9xUpdateHVTimerPosition, so that it is
+ * only there if it has something to do; or if there is a speedhack, whose wait
+ * goes from event to event and takes its time from that. */
 static INLINE void S9xSchedule (uint8_t next, int32_t hpos, uint8_t irq)
 {
 	int32_t timer = PPU.HTimerPosition;
 
-	if (timer > CPU.NextEvent && timer < hpos)
+	if (timer > CPU.NextEvent && timer < hpos && (S9xTimerInLine() || (AfterOp & AFTER_SPEEDHACK)))
 	{
 		hpos = timer;
 		next = irq;
@@ -987,7 +1001,17 @@ static INLINE void S9xSchedule (uint8_t next, int32_t hpos, uint8_t irq)
 	CPU.WhichEvent = next;
 }
 
-/* The events of a scanline, each scheduled by the one before */
+/* The events of a scanline, each scheduled by the one before.  A line only has
+ * those that something can happen at:
+ *
+ *   HBLANK_START	none, but the speedhack has them all
+ *   HDMA_INIT		the first line of a frame
+ *   RENDER, HDMA_START	lines that can be on the screen, which is up to
+ *			S9X_LAST_LINE: how many there are can change at any time
+ *
+ * A run ends with the next one of all of them, see S9xScheduleForState. */
+#define S9X_LAST_LINE		(SNES_HEIGHT_EXTENDED + FIRST_VISIBLE_LINE)
+
 #define SCHEDULE_HBLANK_START()	S9xSchedule(HC_HBLANK_START_EVENT, Timings.HBlankStart, HC_IRQ_A_1_EVENT)
 #define SCHEDULE_HDMA_START()	S9xSchedule(HC_HDMA_START_EVENT, Timings.HDMAStart, HC_IRQ_1_3_EVENT)
 #define SCHEDULE_HCOUNTER_MAX()	S9xSchedule(HC_HCOUNTER_MAX_EVENT, Timings.H_Max, HC_IRQ_3_5_EVENT)
@@ -1006,6 +1030,52 @@ static void S9xScheduleAfterTimer (void)
 		case HC_IRQ_7_9_EVENT: SCHEDULE_RENDER();       break;
 		case HC_IRQ_9_A_EVENT: SCHEDULE_WRAM_REFRESH(); break;
 		case HC_IRQ_A_1_EVENT: SCHEDULE_HBLANK_START(); break;
+	}
+}
+
+/* Between runs the next event is the next one that a line can have, also if there
+ * is nothing to do at it here.  That is what it has always been in states. */
+static void S9xScheduleForState (void)
+{
+	const int32_t	now = CPU.Cycles;
+
+	if (now >= CPU.NextEvent)
+		return;
+	if (now < Timings.HDMAInit)
+	{
+		CPU.WhichEvent = HC_HDMA_INIT_EVENT;
+		CPU.NextEvent  = Timings.HDMAInit;
+	}
+	else if (now < Timings.RenderPos)
+	{
+		CPU.WhichEvent = HC_RENDER_EVENT;
+		CPU.NextEvent  = Timings.RenderPos;
+	}
+	else if (now < Timings.WRAMRefreshPos)
+	{
+		CPU.WhichEvent = HC_WRAM_REFRESH_EVENT;
+		CPU.NextEvent  = Timings.WRAMRefreshPos;
+	}
+	else if (now < Timings.HBlankStart)
+	{
+		CPU.WhichEvent = HC_HBLANK_START_EVENT;
+		CPU.NextEvent  = Timings.HBlankStart;
+	}
+	else if (now < Timings.HDMAStart)
+	{
+		CPU.WhichEvent = HC_HDMA_START_EVENT;
+		CPU.NextEvent  = Timings.HDMAStart;
+	}
+	else
+	{
+		CPU.WhichEvent = HC_HCOUNTER_MAX_EVENT;
+		CPU.NextEvent  = Timings.H_Max;
+	}
+	if (PPU.HTimerPosition > now && PPU.HTimerPosition < CPU.NextEvent)
+	{
+		/* the timer comes before it, and has the number before its */
+		CPU.WhichEvent = (CPU.WhichEvent == HC_HBLANK_START_EVENT) ? HC_IRQ_A_1_EVENT : CPU.WhichEvent - 1;
+		CPU.NextEvent  = PPU.HTimerPosition;
 	}
 }
 
@@ -1450,7 +1520,6 @@ static INLINE void S9xDoNextEvent (void)
 	switch (CPU.WhichEvent)
 	{
 		case HC_HBLANK_START_EVENT:
-			S9xIdleLoopLook();
 			if (PPU.HTimerPosition == Timings.HBlankStart)
 				S9xCheckMissingHTimerPosition();
 			SCHEDULE_HDMA_START();
@@ -1467,6 +1536,7 @@ static INLINE void S9xDoNextEvent (void)
 			break;
 
 		case HC_HCOUNTER_MAX_EVENT:
+			S9xIdleLoopLook();
 			if (Settings.SuperFX && !SuperFX.oneLineDone && CHECK_EXEC_SUPERFX())
 				S9xSuperFXExec();
 			SuperFX.oneLineDone = FALSE; /* do this even without SFX */
@@ -1614,7 +1684,18 @@ static INLINE void S9xDoNextEvent (void)
 			}
 
 			CPU.NextEvent = -1;
-			SCHEDULE_HDMA_INIT();
+			if (CPU.V_Counter == 0 || (AfterOp & AFTER_SPEEDHACK))
+			{
+				SCHEDULE_HDMA_INIT();
+			}
+			else if (CPU.V_Counter <= S9X_LAST_LINE)
+			{
+				SCHEDULE_RENDER();
+			}
+			else
+			{
+				SCHEDULE_WRAM_REFRESH();
+			}
 
 			break;
 
@@ -1646,7 +1727,18 @@ static INLINE void S9xDoNextEvent (void)
 
 			if (PPU.HTimerPosition == Timings.WRAMRefreshPos)
 				S9xCheckMissingHTimerPosition();
-			SCHEDULE_HBLANK_START();
+			if (AfterOp & AFTER_SPEEDHACK)
+			{
+				SCHEDULE_HBLANK_START();
+			}
+			else if (CPU.V_Counter <= S9X_LAST_LINE)
+			{
+				SCHEDULE_HDMA_START();
+			}
+			else
+			{
+				SCHEDULE_HCOUNTER_MAX();
+			}
 
 			break;
 
