@@ -347,6 +347,10 @@ struct SCPUState
  * One that read status registers is good for as long as they give the
  * answers that it had.  The SuperFX writes to memory as well: with that, a
  * trip is only kept if all it read were registers and work RAM. */
+#define S9X_IDLE_CHECKS		24
+#define S9X_IDLE_NOT_TRIED	0xff
+#define S9X_IDLE_NOT_KNOWN	0
+
 struct SIdleLoop
 {
 	uint32_t	Effects;
@@ -376,6 +380,8 @@ struct SIdleLoop
 	uint8_t	Sources;	/* S9X_IDLE_..., what the reads were of */
 	uint8_t	Answer[2];	/* of $4212 and $3030 as last read */
 	uint8_t	TripAnswer[2];	/* and in the trip that was measured */
+	uint8_t	Checks;		/* how many times a trip looks for events, or S9X_IDLE_... */
+	uint8_t	Check[S9X_IDLE_CHECKS];	/* the cycles from each to the next */
 };
 
 #define S9X_IDLE_NO_LIMIT	0x7fffffff

@@ -306,6 +306,7 @@ static void S9xIdleLoopRecord (void)
 	IdleLoop.WaitingForInterrupt = CPU.WaitingForInterrupt;
 	IdleLoop.Trip        = 0;
 	IdleLoop.Sources     = 0;
+	IdleLoop.Checks      = S9X_IDLE_NOT_TRIED;
 	S9xIdleLoopHead();
 }
 
@@ -499,6 +500,121 @@ static INLINE int32_t S9xIdleLoopQuiet (void)
 	return until;
 }
 
+/* The end of this scanline can be run in a wait, too, unless there is something in
+ * it or in the next one that the CPU would see: a frame that ends or begins, an
+ * interrupt, or the SuperFX. */
+static bool S9xIdleLoopQuietEnd (void)
+{
+	const int32_t	next = CPU.V_Counter + 1;
+
+	if (next >= Timings.V_Max || next == PPU.ScreenHeight + FIRST_VISIBLE_LINE || next == PPU.ScreenHeight + 3)
+		return FALSE;
+	if ((PPU.HTimerEnabled || PPU.VTimerEnabled) && (!PPU.VTimerEnabled || next == PPU.VTimerPosition))
+		return FALSE;
+	return !(Settings.SuperFX && CHECK_EXEC_SUPERFX());
+}
+
+/* That has to be at the access that it has always been at.  Finds out when a trip
+ * looks for events, from the instruction that it was recorded at and round to that
+ * again.  These are the instructions that games wait with; with any other in the
+ * loop it is not known. */
+static void S9xIdleLoopFindChecks (void)
+{
+	const uint8_t	*const base = CPU.PCBase;
+	const uint32_t	first = IdleLoop.Start & 0xffff;
+	uint32_t	pc = Registers.PCw, n = 0;
+	int32_t	sum = 0, add = 0;
+
+#define CHECK_AFTER(cycles) \
+	do \
+	{ \
+		add += (cycles); \
+		if (n == S9X_IDLE_CHECKS || add > 0xff) \
+			return; \
+		IdleLoop.Check[n++] = (uint8_t) add; \
+		sum += add; \
+		add  = 0; \
+	} while (0)
+
+	IdleLoop.Checks = S9X_IDLE_NOT_KNOWN;
+	if (!base || CheckEmulation())
+		return;
+	do
+	{
+		const uint8_t	op = base[pc], *const code = base + pc;
+		const uint8_t	length = ICPU.S9xOpLengths[op];
+		uint32_t	address;
+
+		/* one that could go on in the next block is run in another way */
+		if ((pc & MEMMAP_MASK) + 4 >= MEMMAP_BLOCK_SIZE)
+			return;
+		add += CPU.MemSpeed;
+		pc  += length;
+		switch (op)
+		{
+			case 0xea:	/* NOP, CLC, SEC */
+			case 0x18:
+			case 0x38:
+				CHECK_AFTER(ONE_CYCLE);
+				continue;
+
+			case 0xcb:	/* WAI, which goes on if there is an interrupt that is masked */
+				CHECK_AFTER(TWO_CYCLES);
+				continue;
+
+			case 0x09: case 0x29: case 0x49: case 0x89: case 0xa9: case 0xc9:	/* immediate */
+			case 0xa0: case 0xa2: case 0xc0: case 0xe0:
+				CHECK_AFTER(CPU.MemSpeed * (length - 1));
+				continue;
+
+			case 0x05: case 0x24: case 0x25: case 0x45: case 0xa5: case 0xc5:	/* direct page */
+			case 0xa4: case 0xa6: case 0xc4: case 0xe4:
+				CHECK_AFTER(CPU.MemSpeed);
+				if (Registers.DL)
+					CHECK_AFTER(ONE_CYCLE);
+				address = (code[1] + Registers.D.W) & 0xffff;
+				break;
+
+			case 0x0d: case 0x2c: case 0x2d: case 0x4d: case 0xad: case 0xcd:	/* absolute */
+			case 0xac: case 0xae: case 0xcc: case 0xec:
+				CHECK_AFTER(CPU.MemSpeedx2);
+				address = ICPU.ShiftedDB | code[1] | (code[2] << 8);
+				break;
+
+			case 0x0f: case 0x2f: case 0x4f: case 0xaf: case 0xcf:	/* long */
+				CHECK_AFTER(CPU.MemSpeedx2 + CPU.MemSpeed);
+				address = code[1] | (code[2] << 8) | ((uint32_t) code[3] << 16);
+				break;
+
+			case 0x10: case 0x30: case 0x50: case 0x70: case 0x80: case 0x90: case 0xb0: case 0xd0: case 0xf0:
+				/* back to the first */
+				CHECK_AFTER(CPU.MemSpeed);
+				CHECK_AFTER(ONE_CYCLE);
+				pc = first;
+				continue;
+
+			default:
+				return;
+		}
+
+		/* X and Y have 0, 4 or C in the lower half, or 6 or E, and BIT is A's */
+		if ((((op & 3) == 1 || (op & 3) == 3 || op == 0x24 || op == 0x2c) ? CheckMemory() : CheckIndex()))
+			CHECK_AFTER(memory_speed(address));
+		else
+		{
+			/* in two halves if it goes over the end of a page, which it could */
+			if ((address & 0xff) == 0xff)
+				return;
+			CHECK_AFTER(memory_speed(address) * 2);
+		}
+	} while (pc != Registers.PCw);
+#undef CHECK_AFTER
+
+	/* and that is as long as it was */
+	if (!add && sum == IdleLoop.Trip)
+		IdleLoop.Checks = (uint8_t) n;
+}
+
 /* Called before each instruction while IDLE_PROBE_FLAG is up.
  *
  * The first call finds the loop the CPU is in, if it is in one, and
@@ -509,8 +625,9 @@ static INLINE int32_t S9xIdleLoopQuiet (void)
  * next event, or the point where a status register read in the trip
  * could answer differently.  All the trips that end before that are
  * added to the clock.  So is one that reaches an event of no interest to
- * it, which is then run here.  One that reaches any other is executed, so
- * that is taken at the access it has always been taken at.
+ * it, which is then run here.  The end of a line has to be taken at the
+ * access it has always been taken at: that is also run here if it is known
+ * when those are.  A trip that reaches anything else is executed.
  *
  * The flag stays up for as long as the CPU stays in the loop.  An event
  * starts a new recording, unless the trip is known to be the same after
@@ -577,20 +694,40 @@ static void S9xIdleLoopProbe (void)
 		else
 			IdleLoop.Trip = 0;
 
-		quiet = S9xIdleLoopQuiet();
-		if (quiet > IdleLoop.Limit)
-			quiet = IdleLoop.Limit;
-		while (trip > 0)
+		for (;;)
 		{
-			const int32_t until = CPU.NextEvent < IdleLoop.Limit ? CPU.NextEvent : IdleLoop.Limit;
+			int32_t	i;
 
-			if (CPU.Cycles >= until)
+			quiet = S9xIdleLoopQuiet();
+			if (quiet > IdleLoop.Limit)
+				quiet = IdleLoop.Limit;
+			while (trip > 0)
+			{
+				const int32_t until = CPU.NextEvent < IdleLoop.Limit ? CPU.NextEvent : IdleLoop.Limit;
+
+				if (CPU.Cycles >= until)
+					break;
+				CPU.Cycles += ((until - 1 - CPU.Cycles) / trip) * trip;
+				if (CPU.Cycles + trip + SNES_WRAM_REFRESH_CYCLES >= quiet)
+					break;
+				CPU.Cycles += trip;
+				S9xDoHEventProcessing();
+			}
+
+			/* $4212 has another answer then */
+			if (quiet != Timings.H_Max || CPU.Cycles >= CPU.NextEvent || !IdleLoop.Trip
+					|| (IdleLoop.Sources & S9X_IDLE_4212) || !S9xIdleLoopQuietEnd())
 				break;
-			CPU.Cycles += ((until - 1 - CPU.Cycles) / trip) * trip;
-			if (CPU.Cycles + trip + SNES_WRAM_REFRESH_CYCLES >= quiet)
+			if (IdleLoop.Checks == S9X_IDLE_NOT_TRIED)
+				S9xIdleLoopFindChecks();
+			if (IdleLoop.Checks == S9X_IDLE_NOT_KNOWN)
 				break;
-			CPU.Cycles += trip;
-			S9xDoHEventProcessing();
+			for (i = 0; i < IdleLoop.Checks; i++)
+			{
+				CPU.Cycles += IdleLoop.Check[i];
+				if (CPU.Cycles >= CPU.NextEvent)
+					S9xDoHEventProcessing();
+			}
 		}
 
 		IdleLoop.Misses = 0;
@@ -639,10 +776,10 @@ static INLINE void S9xIdleLoopLook (void)
 }
 
 /* WAI has just run and nothing has woken it.  Until an event does, each
- * pass of the main loop fetches the same WAI and adds the same cycles.
- * Returns the cycles of all the passes that end before the next event,
- * for the caller to add; the pass that reaches the event is executed. */
-int32_t S9xIdleLoopWaitCycles (void)
+ * pass of the main loop fetches the same WAI and adds the same cycles, and
+ * then looks for events.  All of them are done here, up to one that has
+ * something to do with the CPU: the pass that reaches that is executed. */
+void S9xIdleLoopWait (void)
 {
 	int32_t pass = CPU.MemSpeed + TWO_CYCLES;
 
@@ -650,10 +787,21 @@ int32_t S9xIdleLoopWaitCycles (void)
 			|| Settings.SA1 || (AfterOp & AFTER_SPEEDHACK)
 			|| !CPU.PCBase || CPU.PCBase[Registers.PCw] != 0xcb
 			|| (Registers.PCw & MEMMAP_MASK) + ICPU.S9xOpLengths[0xcb] >= MEMMAP_BLOCK_SIZE
-			|| pass <= 0 || CPU.Cycles >= CPU.NextEvent)
-		return 0;
+			|| pass <= 0)
+		return;
 
-	return ((CPU.NextEvent - 1 - CPU.Cycles) / pass) * pass;
+	while (CPU.Cycles < CPU.NextEvent)
+	{
+		int32_t	quiet;
+
+		CPU.Cycles += ((CPU.NextEvent - 1 - CPU.Cycles) / pass) * pass;
+		quiet       = S9xIdleLoopQuiet();
+		if (CPU.Cycles + pass + SNES_WRAM_REFRESH_CYCLES >= quiet
+				&& (quiet != Timings.H_Max || !S9xIdleLoopQuietEnd()))
+			break;
+		CPU.Cycles += pass;
+		S9xDoHEventProcessing();
+	}
 }
 
 void S9xUpdateMemorySpeeds (void)

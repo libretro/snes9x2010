@@ -304,7 +304,7 @@ void S9xResumeScreenRefresh (void);
 /* Idle loop collapsing, see struct SIdleLoop. */
 void S9xIdleLoopReset (void);
 void S9xIdleLoopRead (const uint8_t *GetAddress, uint32_t Address);
-int32_t S9xIdleLoopWaitCycles (void);
+void S9xIdleLoopWait (void);
 
 /* Refills Memory.BlockSpeed.  Called whenever the ROM speed or the
  * cycle lengths change. */

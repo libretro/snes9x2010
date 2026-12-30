@@ -3483,7 +3483,7 @@ static void OpCB (OP_ARGS)
 		CPU.WaitingForInterrupt = TRUE;
 		Registers.PCw--;
 		AddCycles(TWO_CYCLES);
-		CPU.Cycles += S9xIdleLoopWaitCycles();
+		S9xIdleLoopWait();
 	}
 #endif	/* SA1_OPCODES*/
 }
