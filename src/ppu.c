@@ -3720,6 +3720,45 @@ static INLINE void REGISTER_2119 (uint8_t Byte)
 		PPU.VMA.Address += PPU.VMA.Increment;
 }
 
+/* As many bytes as a DMA to VRAM has time for before the next event, for the way
+ * nearly all of them go: words one after the other.  Tiles are only decoded again
+ * if there is something else in them now, or if the higher resolution of the
+ * SuperFX is on, which has finer ones for the same bytes. */
+static void S9xWriteVRAM (const uint8_t *from, uint32_t bytes)
+{
+	S9xRenderDrain();
+
+	while (bytes)
+	{
+		const uint32_t	at = (PPU.VMA.Address << 1) & 0xffff;
+		const uint32_t	n  = (bytes > 0x10000 - at) ? 0x10000 - at : bytes;
+
+		if (S9xFxHiresOn || memcmp(Memory.VRAM + at, from, n))
+		{
+			const uint32_t	last = at + n - 1;
+			uint32_t	i;
+
+			memcpy(Memory.VRAM + at, from, n);
+			for (i = at >> 4; i <= last >> 4; i++)
+				IPPU.TileCached[TILE_2BIT][i] = IPPU.TileCached[TILE_2BIT_EVEN][i] = IPPU.TileCached[TILE_2BIT_ODD][i] = FALSE;
+			for (i = at >> 5; i <= last >> 5; i++)
+				IPPU.TileCached[TILE_4BIT][i] = IPPU.TileCached[TILE_4BIT_EVEN][i] = IPPU.TileCached[TILE_4BIT_ODD][i] = FALSE;
+			for (i = at >> 6; i <= last >> 6; i++)
+				IPPU.TileCached[TILE_8BIT][i] = FALSE;
+			for (i = at >> 10; i <= last >> 10; i++)
+				S9xMode7Stale[i] = TRUE;
+			/* a hires tile has the one after it for its other half */
+			i = ((at >> 4) - 1) & (MAX_2BIT_TILES - 1);
+			IPPU.TileCached[TILE_2BIT_EVEN][i] = IPPU.TileCached[TILE_2BIT_ODD][i] = FALSE;
+			i = ((at >> 5) - 1) & (MAX_4BIT_TILES - 1);
+			IPPU.TileCached[TILE_4BIT_EVEN][i] = IPPU.TileCached[TILE_4BIT_ODD][i] = FALSE;
+		}
+		PPU.VMA.Address += n >> 1;
+		from  += n;
+		bytes -= n;
+	}
+}
+
 static INLINE void REGISTER_2104 (uint8_t Byte)
 {
 	uint16_t SignExtend[2] = {0x0000,0xff00};
@@ -5378,6 +5417,28 @@ static void S9xDoDMA (void)
 									default:
 										while (count > 1)
 										{
+											if (inc == 1 && PPU.VMA.High && PPU.VMA.Increment == 1 && !PPU.VMA.FullGraphicCount)
+											{
+												/* all that end before the next event */
+												int32_t	bytes = (CPU.NextEvent - 1 - CPU.Cycles) / SLOW_ONE_CYCLE;
+
+												if (bytes > count)
+													bytes = count;
+												bytes &= ~1;
+												if (bytes > 0)
+												{
+													if (CHECK_INBLANK)
+														S9xWriteVRAM(base + p, bytes);
+													d->TransferBytes -= bytes;
+													d->AAddress      += bytes;
+													p                += bytes;
+													CPU.Cycles       += bytes * SLOW_ONE_CYCLE;
+													CPU.HDMARanInDMA  = 0;
+													count            -= bytes;
+													continue;
+												}
+											}
+
 											Work = *(base + p);
 											if (CHECK_INBLANK)
 												REGISTER_2118(Work);
