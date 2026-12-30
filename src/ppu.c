@@ -3460,109 +3460,47 @@ static void S9xUpdateHVTimerPosition (void)
 			PPU.VTimerPosition = 0;
 	}
 
-	if (PPU.HTimerPosition < CPU.Cycles)
+	/* If the timer was before the next event it is not any longer... */
+	switch (CPU.WhichEvent)
 	{
-		switch (CPU.WhichEvent)
-		{
-			case HC_IRQ_1_3_EVENT:
-				CPU.WhichEvent = HC_HDMA_START_EVENT;
-				CPU.NextEvent  = Timings.HDMAStart;
-				break;
+		case HC_IRQ_1_3_EVENT:
+			CPU.WhichEvent = HC_HDMA_START_EVENT;
+			CPU.NextEvent  = Timings.HDMAStart;
+			break;
 
-			case HC_IRQ_3_5_EVENT:
-				CPU.WhichEvent = HC_HCOUNTER_MAX_EVENT;
-				CPU.NextEvent  = Timings.H_Max;
-				break;
+		case HC_IRQ_3_5_EVENT:
+			CPU.WhichEvent = HC_HCOUNTER_MAX_EVENT;
+			CPU.NextEvent  = Timings.H_Max;
+			break;
 
-			case HC_IRQ_5_7_EVENT:
-				CPU.WhichEvent = HC_HDMA_INIT_EVENT;
-				CPU.NextEvent  = Timings.HDMAInit;
-				break;
+		case HC_IRQ_5_7_EVENT:
+			CPU.WhichEvent = HC_HDMA_INIT_EVENT;
+			CPU.NextEvent  = Timings.HDMAInit;
+			break;
 
-			case HC_IRQ_7_9_EVENT:
-				CPU.WhichEvent = HC_RENDER_EVENT;
-				CPU.NextEvent  = Timings.RenderPos;
-				break;
+		case HC_IRQ_7_9_EVENT:
+			CPU.WhichEvent = HC_RENDER_EVENT;
+			CPU.NextEvent  = Timings.RenderPos;
+			break;
 
-			case HC_IRQ_9_A_EVENT:
-				CPU.WhichEvent = HC_WRAM_REFRESH_EVENT;
-				CPU.NextEvent  = Timings.WRAMRefreshPos;
-				break;
+		case HC_IRQ_9_A_EVENT:
+			CPU.WhichEvent = HC_WRAM_REFRESH_EVENT;
+			CPU.NextEvent  = Timings.WRAMRefreshPos;
+			break;
 
-			case HC_IRQ_A_1_EVENT:
-				CPU.WhichEvent = HC_HBLANK_START_EVENT;
-				CPU.NextEvent  = Timings.HBlankStart;
-				break;
-		}
-	}
-	else
-	if ((PPU.HTimerPosition < CPU.NextEvent) || (!(CPU.WhichEvent & 1) && (PPU.HTimerPosition == CPU.NextEvent)))
-	{
-		CPU.NextEvent = PPU.HTimerPosition;
-
-		switch (CPU.WhichEvent)
-		{
-			case HC_HDMA_START_EVENT:
-				CPU.WhichEvent = HC_IRQ_1_3_EVENT;
-				break;
-
-			case HC_HCOUNTER_MAX_EVENT:
-				CPU.WhichEvent = HC_IRQ_3_5_EVENT;
-				break;
-
-			case HC_HDMA_INIT_EVENT:
-				CPU.WhichEvent = HC_IRQ_5_7_EVENT;
-				break;
-
-			case HC_RENDER_EVENT:
-				CPU.WhichEvent = HC_IRQ_7_9_EVENT;
-				break;
-
-			case HC_WRAM_REFRESH_EVENT:
-				CPU.WhichEvent = HC_IRQ_9_A_EVENT;
-				break;
-
-			case HC_HBLANK_START_EVENT:
-				CPU.WhichEvent = HC_IRQ_A_1_EVENT;
-				break;
-		}
-	}
-	else
-	{
-		switch (CPU.WhichEvent)
-		{
-			case HC_IRQ_1_3_EVENT:
-				CPU.WhichEvent = HC_HDMA_START_EVENT;
-				CPU.NextEvent  = Timings.HDMAStart;
-				break;
-
-			case HC_IRQ_3_5_EVENT:
-				CPU.WhichEvent = HC_HCOUNTER_MAX_EVENT;
-				CPU.NextEvent  = Timings.H_Max;
-				break;
-
-			case HC_IRQ_5_7_EVENT:
-				CPU.WhichEvent = HC_HDMA_INIT_EVENT;
-				CPU.NextEvent  = Timings.HDMAInit;
-				break;
-
-			case HC_IRQ_7_9_EVENT:
-				CPU.WhichEvent = HC_RENDER_EVENT;
-				CPU.NextEvent  = Timings.RenderPos;
-				break;
-
-			case HC_IRQ_9_A_EVENT:
-				CPU.WhichEvent = HC_WRAM_REFRESH_EVENT;
-				CPU.NextEvent  = Timings.WRAMRefreshPos;
-				break;
-
-			case HC_IRQ_A_1_EVENT:
-				CPU.WhichEvent = HC_HBLANK_START_EVENT;
-				CPU.NextEvent  = Timings.HBlankStart;
-				break;
-		}
+		case HC_IRQ_A_1_EVENT:
+			CPU.WhichEvent = HC_HBLANK_START_EVENT;
+			CPU.NextEvent  = Timings.HBlankStart;
+			break;
 	}
 
+	/* ...and it is if that is where it is now.  Its events have the number before
+	 * that of what they come before, but for the first. */
+	if (PPU.HTimerPosition >= CPU.Cycles && PPU.HTimerPosition < CPU.NextEvent)
+	{
+		CPU.WhichEvent = (CPU.WhichEvent == HC_HBLANK_START_EVENT) ? HC_IRQ_A_1_EVENT : CPU.WhichEvent - 1;
+		CPU.NextEvent  = PPU.HTimerPosition;
+	}
 }
 
 uint8_t brightness_cap[64];
