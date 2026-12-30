@@ -569,16 +569,9 @@ struct SRenderRegs
    uint8_t   DoInterlace;
    uint8_t   InterlaceFrame;
 
-   /* Whether this span has to rebuild the object lists before it draws,
-    * and the line whose range-over flags it accumulates. That line is
-    * the end of the span before it, which is what the accumulation has
-    * always used; S9X_RTO_NONE when the lines after it belong to the
-    * same accumulation. */
+   /* Whether this span has to rebuild the object lists before it draws. */
    uint8_t   SetupOBJ;
-   uint32_t  RTOLine;
 };
-
-#define S9X_RTO_NONE 0xffffffff
 
 #define S9xRenderFillRAM(addr) (S9xCurRenderRegs->FillRAM[(addr) - 0x2100])
 

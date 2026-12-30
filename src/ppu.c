@@ -462,9 +462,6 @@ void SetupOBJ (void)
 
 			S = (S + 1) & 0x7f;
 		} while (S != FirstSprite);
-
-		for (Y_two = 1; Y_two < SNES_HEIGHT_EXTENDED; Y_two++)
-			GFX.OBJLines[Y_two].RTOFlags |= GFX.OBJLines[Y_two - 1].RTOFlags;
 	}
 	else /* evil FirstSprite+Y case*/
 	{
@@ -528,7 +525,7 @@ void SetupOBJ (void)
 			uint8_t FirstSprite;
 			int	j;
 
-			GFX.OBJLines[Y_two].RTOFlags = Y_two ? GFX.OBJLines[Y_two - 1].RTOFlags : 0;
+			GFX.OBJLines[Y_two].RTOFlags = 0;
 			GFX.OBJLines[Y_two].Tiles = (reduce_sprite_flicker ? 60 : 34);
 
 			FirstSprite = (S9xCurRenderRegs->FirstSprite + Y_two) & 0x7f;
@@ -2668,6 +2665,21 @@ static void S9xComputeClipWindows (void)
 	}
 }
 
+/* Each pixel of the first rows of a field factor times */
+static void S9xWidenRows (uint16_t *row, uint32_t rows, int factor)
+{
+	for (; rows; rows--, row += GFX.PPL)
+	{
+		const uint16_t *p = row + 255;
+		uint16_t       *q = row + 256 * factor - 1;
+		int             x, i;
+
+		for (x = 255; x >= 0; x--, p--)
+			for (i = 0; i < factor; i++, q--)
+				*q = *p;
+	}
+}
+
 /* Mid-frame resolution promotion.
  *
  * Kept apart from the drawing because none of it belongs to a rendered
@@ -2684,34 +2696,29 @@ static void S9xPromoteResolution (void)
 		if (!IPPU.DoubleWidthPixels && (PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.PseudoHires
 				|| (Settings.Mode7Hires && PPU.BGMode == 7)))
 		{
-			register uint32_t y;
-			register int x;
 			/* Promote to 4x when this is Mode 7 with the 4x setting,
 			   otherwise to 2x as on hardware / 2x Mode 7 hires. */
 			int factor = (PPU.BGMode == 7 && Settings.Mode7Hires == 4) ? 4 : 2;
 
-			/* May move the frame to a buffer that is wide enough, with
-			   what has been drawn.  In the second field of an
-			   interlaced frame that is all of the first. */
-			S9xRenderDrain();  /* rewrites pixels already drawn */
-			S9xLibretroSwFbGrow(SNES_WIDTH * factor, IPPU.RenderedScreenHeight,
-					IPPU.DoubleHeightPixels ? IPPU.RenderedScreenHeight : (int) GFX.StartY);
-
-			/* Have to back out of the regular speed hack */
-			for ( y = 0; y < GFX.StartY; y++)
+			if (IPPU.RenderThisFrame)
 			{
-				register uint16_t *p, *q;
-				int i;
+				uint16_t	*field;
 
-				p = GFX.Screen + y * GFX.PPL + 255;
-				q = GFX.Screen + y * GFX.PPL + 256 * factor - 1;
+				/* May move the frame to a buffer that is wide enough, with
+				   what has been drawn.  In the second field of an
+				   interlaced frame that is all of the first. */
+				S9xRenderDrain();  /* rewrites pixels already drawn */
+				S9xLibretroSwFbGrow(SNES_WIDTH * factor, IPPU.RenderedScreenHeight,
+						IPPU.DoubleHeightPixels ? IPPU.RenderedScreenHeight : (int) GFX.StartY);
 
-				for ( x = 255; x >= 0; x--, p--)
+				/* Have to back out of the regular speed hack */
+				field = GFX.Screen;
+				if (GFX.DoInterlace && GFX.InterlaceFrame)
 				{
-					/* Replicate p's value 'factor' times into q, q-1, ... */
-					for (i = 0; i < factor; i++, q--)
-						*q = *p;
+					S9xWidenRows(field, IPPU.RenderedScreenHeight >> 1, factor);
+					field += GFX.RealPPL;
 				}
+				S9xWidenRows(field, GFX.StartY, factor);
 			}
 
 			IPPU.DoubleWidthPixels = TRUE;
@@ -2730,18 +2737,25 @@ static void S9xPromoteResolution (void)
 
 		if (!IPPU.DoubleHeightPixels && IPPU.Interlace && (PPU.BGMode == 5 || PPU.BGMode == 6))
 		{
-			register int32_t y;
-
-			S9xRenderDrain();  /* rewrites pixels already drawn */
-			S9xLibretroSwFbGrow(IPPU.RenderedScreenWidth, PPU.ScreenHeight << 1, (int) GFX.StartY);
+			if (IPPU.RenderThisFrame)
+			{
+				S9xRenderDrain();  /* rewrites pixels already drawn */
+				S9xLibretroSwFbGrow(IPPU.RenderedScreenWidth, PPU.ScreenHeight << 1, (int) GFX.StartY);
+			}
 
 			IPPU.DoubleHeightPixels = TRUE;
 			IPPU.RenderedScreenHeight = PPU.ScreenHeight << 1;
 			GFX.PPL = GFX.RealPPL << 1;
 			GFX.DoInterlace = 2;
+			GFX.InterlaceFrame = FALSE; /* the second field is still to come */
 
-			for ( y = (int32_t) GFX.StartY - 1; y >= 0; y--)
-				memmove(GFX.Screen + y * GFX.PPL, GFX.Screen + y * GFX.RealPPL, IPPU.RenderedScreenWidth * sizeof(uint16_t));
+			if (IPPU.RenderThisFrame)
+			{
+				int32_t y;
+
+				for ( y = (int32_t) GFX.StartY - 1; y >= 0; y--)
+					memmove(GFX.Screen + y * GFX.PPL, GFX.Screen + y * GFX.RealPPL, IPPU.RenderedScreenWidth * sizeof(uint16_t));
+			}
 		}
 		}
 }
@@ -2800,6 +2814,16 @@ static void S9xFxHiresSpan (int layer)
 	S9xFxHiresCompose();
 }
 
+/* The sprite limits that lines first to last went over. */
+static void S9xCountSprites (uint32_t first, uint32_t last)
+{
+	uint8_t	flags = 0;
+
+	for (; first <= last; first++)
+		flags |= GFX.OBJLines[first].RTOFlags;
+	PPU.RangeTimeOver |= flags;
+}
+
 static void S9xRenderSpan (void)
 {
 	/* clip and Offset are referenced from inside the
@@ -2816,8 +2840,7 @@ static void S9xRenderSpan (void)
 		SetupOBJ();
 
 	/* XXX: Check ForceBlank? Or anything else? */
-	if (S9xCurRenderRegs->RTOLine != S9X_RTO_NONE)
-		PPU.RangeTimeOver |= GFX.OBJLines[S9xCurRenderRegs->RTOLine].RTOFlags;
+	S9xCountSprites(S9xCurRenderRegs->StartY, S9xCurRenderRegs->EndY);
 
 	if (!S9xCurRenderRegs->ForcedBlanking)
 	{
@@ -3084,14 +3107,58 @@ void S9xRenderDrain (void)
    S9xCurRenderRegs = &S9xRenderRegs;
 }
 
-/* The line whose range-over flags the next span accumulates. */
-static uint32_t rto_line;
+/* The lines since the last span */
+static void S9xNextSpan (void)
+{
+	GFX.StartY = IPPU.PreviousLine;
+	if ((GFX.EndY = IPPU.CurrentLine - 1) >= PPU.ScreenHeight)
+		GFX.EndY = PPU.ScreenHeight - 1;
+}
 
-/* Record the lines since the last span.  ahead is set when nothing ended
- * the span but the wish to have it drawn early: the lines after it go on
- * under the same registers, and what is counted once a span, the
- * range-over accumulation, waits for the span that ends them. */
-static void S9xRecordSpan (bool ahead)
+/* The picture can get taller while it is drawn, but not less tall. */
+static void S9xSetScreenHeight (int height)
+{
+	int	rows = height << (IPPU.DoubleHeightPixels ? 1 : 0);
+
+	FLUSH_REDRAW();
+	if (rows > IPPU.RenderedScreenHeight)
+	{
+		if (IPPU.RenderThisFrame)
+		{
+			S9xRenderDrain();
+			S9xLibretroSwFbGrow(IPPU.RenderedScreenWidth, rows,
+					IPPU.DoubleHeightPixels ? IPPU.RenderedScreenHeight : (int) IPPU.CurrentLine);
+		}
+		IPPU.RenderedScreenHeight = rows;
+	}
+	PPU.ScreenHeight = height;
+}
+
+/* What is left of a span in a frame that is not drawn: the sprite limits a
+ * game can read, and whether the frame has become one of two fields. */
+static void S9xPassSpan (void)
+{
+	S9xNextSpan();
+	S9xRenderDrain();
+
+	if (IPPU.OBJChanged || IPPU.InterlaceOBJ)
+	{
+		S9xSnapshotRenderRegs(&S9xRenderRegs);
+		S9xSnapshotRenderGeometry(&S9xRenderRegs);
+		S9xApplyRenderUpdates(S9xRenderRegs.UpdateAt);
+		SetupOBJ();
+		IPPU.OBJChanged = FALSE;
+	}
+	S9xCountSprites(GFX.StartY, GFX.EndY);
+
+	if (!PPU.ForcedBlanking)
+		S9xPromoteResolution();
+
+	IPPU.PreviousLine = IPPU.CurrentLine;
+}
+
+/* Record the lines since the last span. */
+static void S9xRecordSpan (void)
 {
    /* Taken here for now, so the snapshot and the live registers are
     * the same thing and the change is provably inert.  It moves to the
@@ -3104,19 +3171,12 @@ static void S9xRecordSpan (bool ahead)
 	if (!PPU.ForcedBlanking)
 		PPU.RecomputeClipWindows = FALSE;
 
-	/* Both of these used to happen here and now happen when the span is
-	   drawn, so what they depend on is latched instead.  The range-over
-	   line is the end of the previous span, which is what the
-	   accumulation has always used. */
+	/* This used to happen here and now happens when the span is drawn, so
+	   what it depends on is latched instead. */
 	S9xRenderRegs.SetupOBJ = (IPPU.OBJChanged || IPPU.InterlaceOBJ);
-	S9xRenderRegs.RTOLine  = ahead ? S9X_RTO_NONE : rto_line;
 	IPPU.OBJChanged        = FALSE;
 
-	GFX.StartY = IPPU.PreviousLine;
-	if ((GFX.EndY = IPPU.CurrentLine - 1) >= PPU.ScreenHeight)
-		GFX.EndY = PPU.ScreenHeight - 1;
-	if (!ahead)
-		rto_line = GFX.EndY;
+	S9xNextSpan();
 
 	if (!PPU.ForcedBlanking)
 		S9xPromoteResolution();
@@ -3176,7 +3236,10 @@ static void S9xRecordSpan (bool ahead)
 
 void S9xUpdateScreen (void)
 {
-	S9xRecordSpan(FALSE);
+	if (IPPU.RenderThisFrame)
+		S9xRecordSpan();
+	else
+		S9xPassSpan();
 }
 
 #if defined(HAVE_THREADS)
@@ -3185,7 +3248,7 @@ void S9xRenderAhead (uint32_t line)
 {
 	if (rt_running && rt_ahead && (line % S9X_RT_LINES) == 0
 			&& IPPU.PreviousLine != IPPU.CurrentLine)
-		S9xRecordSpan(TRUE);
+		S9xRecordSpan();
 }
 #endif
 
@@ -4398,16 +4461,8 @@ void S9xSetPPU (uint8_t Byte, uint16_t Address)
 						IPPU.PseudoHires = Byte & 8;
 					}
 
-					if (Byte & 0x04)
-					{
-						PPU.ScreenHeight = SNES_HEIGHT_EXTENDED;
-						if (IPPU.DoubleHeightPixels)
-							IPPU.RenderedScreenHeight = PPU.ScreenHeight << 1;
-						else
-							IPPU.RenderedScreenHeight = PPU.ScreenHeight;
-					}
-					else
-						PPU.ScreenHeight = SNES_HEIGHT;
+					if ((Memory.FillRAM[MEM_PPU_SETINI] ^ Byte) & 4)
+						S9xSetScreenHeight((Byte & 4) ? SNES_HEIGHT_EXTENDED : SNES_HEIGHT);
 
 					if ((Memory.FillRAM[MEM_PPU_SETINI] ^ Byte) & 3)
 					{

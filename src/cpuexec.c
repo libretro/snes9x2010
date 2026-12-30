@@ -214,6 +214,9 @@ static uint8_t AcquireLate = FALSE;
 /* Whether the vertical blank of this frame has begun. */
 static uint8_t FrameEnded = FALSE;
 
+/* How many rows the first field of the picture has had. */
+static int FirstFieldRows;
+
 /* What an opcode may do inside a loop that is collapsed.  1: it reads
  * memory or works on registers, and writes nothing - loads, compares,
  * arithmetic on A, register transfers, flag changes other than I, NOP,
@@ -761,6 +764,16 @@ static INLINE void speedhacks_manager (void)
    }
 }
 
+/* The rows of a field that no line was drawn in, when the height has changed
+ * in the picture */
+static void S9xClearRows (int field, int row)
+{
+	uint16_t	*at = GFX.Screen + row * GFX.PPL + (field ? GFX.RealPPL : 0);
+
+	for (; row < IPPU.RenderedScreenHeight >> (IPPU.DoubleHeightPixels ? 1 : 0); row++, at += GFX.PPL)
+		memset(at, 0, IPPU.RenderedScreenWidth * sizeof(uint16_t));
+}
+
 static void S9xEndScreenRefresh (void)
 {
 	FrameEnded = TRUE;
@@ -781,9 +794,17 @@ static void S9xEndScreenRefresh (void)
 	if (Settings.BS)
 		S9xBSFlashTick();
 
+	FLUSH_REDRAW();
+	if (!IPPU.DoubleHeightPixels || !GFX.InterlaceFrame)
+		FirstFieldRows = IPPU.CurrentLine;
 	if (IPPU.RenderThisFrame)
 	{
-		FLUSH_REDRAW();
+		if (!GFX.DoInterlace || GFX.InterlaceFrame)
+		{
+			S9xClearRows(0, FirstFieldRows);
+			if (IPPU.DoubleHeightPixels)
+				S9xClearRows(1, IPPU.CurrentLine);
+		}
 		/* M7 vertical-2x post-pass: if armed by frame-start setup or
 		 * the mid-frame mode-switch hook in ppu.c, expand the 224-row
 		 * frame in place to 448 rows. Bumps IPPU.RenderedScreenHeight
@@ -828,8 +849,6 @@ static void S9xStartScreenRefresh (void)
 		/* S9x Start Screen Refresh */
 		uint8_t cond_1, cond_2, cond_q;
 
-		GFX.DoInterlace -= (GFX.DoInterlace == TRUE);
-
 		IPPU.Interlace    = Memory.FillRAM[0x2133] & 1;
 		IPPU.InterlaceOBJ = Memory.FillRAM[0x2133] & 2;
 		IPPU.PseudoHires = Memory.FillRAM[0x2133] & 8;
@@ -860,7 +879,10 @@ static void S9xStartScreenRefresh (void)
 		IPPU.DoubleHeightPixels = cond_2;
 
 		GFX.PPL = GFX.RealPPL << cond_2;
-		GFX.DoInterlace += cond_2;
+		/* A picture of two fields starts with the first. */
+		if (cond_2)
+			GFX.InterlaceFrame = FALSE;
+		GFX.DoInterlace = cond_2;
 
 		/* M7 vertical-2x post-pass: arm if the user opted
 		 * in and the frame begins in BG mode 7 with hires
@@ -897,7 +919,8 @@ static void S9xStartScreenRefresh (void)
 	PPU.RecomputeClipWindows = TRUE;
 	IPPU.PreviousLine = IPPU.CurrentLine = 0;
 #if defined(HAVE_THREADS)
-	S9xRenderFrameBegin();
+	if (IPPU.RenderThisFrame)
+		S9xRenderFrameBegin();
 #endif
 }
 
@@ -908,45 +931,43 @@ static S9X_ALWAYS_INLINE void RenderLine (uint8_t C)
 {
 	if (IPPU.RenderThisFrame)
 	{
+		int	i;
+
 #if defined(HAVE_THREADS)
 		S9xRenderAhead(C);
 #endif
 
-		LineData[C].BG[0].VOffset = PPU.BG[0].VOffset + 1;
-		LineData[C].BG[0].HOffset = PPU.BG[0].HOffset;
-		LineData[C].BG[1].VOffset = PPU.BG[1].VOffset + 1;
-		LineData[C].BG[1].HOffset = PPU.BG[1].HOffset;
-
-		if (PPU.BGMode == 7)
+		/* From where the last one was, if lines were left out when the height
+		   was changed. */
+		for (i = (IPPU.CurrentLine < C) ? IPPU.CurrentLine : C; i <= C; i++)
 		{
-			struct SLineMatrixData *p = &LineMatrixData[C];
-			p->MatrixA = PPU.MatrixA;
-			p->MatrixB = PPU.MatrixB;
-			p->MatrixC = PPU.MatrixC;
-			p->MatrixD = PPU.MatrixD;
-			p->CentreX = PPU.CentreX;
-			p->CentreY = PPU.CentreY;
-			p->M7HOFS  = PPU.M7HOFS;
-			p->M7VOFS  = PPU.M7VOFS;
-		}
-		else
-		{
-			LineData[C].BG[2].VOffset = PPU.BG[2].VOffset + 1;
-			LineData[C].BG[2].HOffset = PPU.BG[2].HOffset;
-			LineData[C].BG[3].VOffset = PPU.BG[3].VOffset + 1;
-			LineData[C].BG[3].HOffset = PPU.BG[3].HOffset;
-		}
+			LineData[i].BG[0].VOffset = PPU.BG[0].VOffset + 1;
+			LineData[i].BG[0].HOffset = PPU.BG[0].HOffset;
+			LineData[i].BG[1].VOffset = PPU.BG[1].VOffset + 1;
+			LineData[i].BG[1].HOffset = PPU.BG[1].HOffset;
 
-		IPPU.CurrentLine = C + 1;
+			if (PPU.BGMode == 7)
+			{
+				struct SLineMatrixData *p = &LineMatrixData[i];
+				p->MatrixA = PPU.MatrixA;
+				p->MatrixB = PPU.MatrixB;
+				p->MatrixC = PPU.MatrixC;
+				p->MatrixD = PPU.MatrixD;
+				p->CentreX = PPU.CentreX;
+				p->CentreY = PPU.CentreY;
+				p->M7HOFS  = PPU.M7HOFS;
+				p->M7VOFS  = PPU.M7VOFS;
+			}
+			else
+			{
+				LineData[i].BG[2].VOffset = PPU.BG[2].VOffset + 1;
+				LineData[i].BG[2].HOffset = PPU.BG[2].HOffset;
+				LineData[i].BG[3].VOffset = PPU.BG[3].VOffset + 1;
+				LineData[i].BG[3].HOffset = PPU.BG[3].HOffset;
+			}
+		}
 	}
-	else
-	{
-		/* if we're not rendering this frame, we still need to update this
-		   XXX: Check ForceBlank? Or anything else? */
-		if (IPPU.OBJChanged)
-			SetupOBJ();
-		PPU.RangeTimeOver |= GFX.OBJLines[C].RTOFlags;
-	}
+	IPPU.CurrentLine = C + 1;
 }
 
 /* Takes up the picture of a state that was saved in the middle of a frame,
@@ -957,19 +978,29 @@ static S9X_ALWAYS_INLINE void RenderLine (uint8_t C)
 void S9xResumeScreenRefresh (void)
 {
 	uint8_t	mosaic_start = PPU.MosaicStart;
+	uint8_t	interlace    = GFX.DoInterlace;
+	uint8_t	field        = GFX.InterlaceFrame;
+	uint8_t	setini       = Memory.FillRAM[0x2133];
 	int	lines = CPU.V_Counter - FIRST_VISIBLE_LINE;
 	int	i;
 
-	if (lines < 0 || lines >= PPU.ScreenHeight)
+	if (lines < 0 || lines >= PPU.ScreenHeight || FrameEnded)
 		return;
 
 	/* The current line as well if its time to be drawn has passed. */
 	if (CPU.NextEvent > Timings.RenderPos)
 		lines++;
 
+	/* Two fields only if it was that by then. */
+	Memory.FillRAM[0x2133] = (setini & ~1) | (interlace != 0);
+	GFX.InterlaceFrame = TRUE;
 	AfterOp |= AFTER_FRAME; /* no buffer outside of a run */
 	S9xStartScreenRefresh();
 	AfterOp &= ~AFTER_FRAME;
+	Memory.FillRAM[0x2133] = setini;
+	GFX.DoInterlace    = interlace;
+	GFX.InterlaceFrame = field;
+	IPPU.Interlace     = setini & 1;
 	PPU.MosaicStart = mosaic_start;
 
 	for (i = 0; i < lines; i++)
@@ -1634,8 +1665,10 @@ static INLINE void S9xDoNextEvent (void)
 
 			if (CPU.V_Counter == PPU.ScreenHeight + FIRST_VISIBLE_LINE) /* VBlank starts from V=225(240). */
 			{
-				S9xEndScreenRefresh();
-					
+				/* More lines can be asked for when it has ended already. */
+				if (!FrameEnded)
+					S9xEndScreenRefresh();
+
 				PPU.HDMA = 0;
 				/* Bits 7 and 6 of $4212 are computed when read in S9xGetPPU. */
 				PPU.ForcedBlanking = (Memory.FillRAM[0x2100] >> 7) & 1;
@@ -1678,10 +1711,7 @@ static INLINE void S9xDoNextEvent (void)
 
 			/* V = 1 */
 			if (CPU.V_Counter == FIRST_VISIBLE_LINE)
-			{
-				if (IPPU.RenderThisFrame)
-					S9xStartScreenRefresh();
-			}
+				S9xStartScreenRefresh();
 
 			CPU.NextEvent = -1;
 			if (CPU.V_Counter == 0 || (AfterOp & AFTER_SPEEDHACK))
@@ -1710,7 +1740,7 @@ static INLINE void S9xDoNextEvent (void)
 			break;
 
 		case HC_RENDER_EVENT:
-			if (CPU.V_Counter >= FIRST_VISIBLE_LINE && CPU.V_Counter <= PPU.ScreenHeight)
+			if (CPU.V_Counter >= FIRST_VISIBLE_LINE && CPU.V_Counter <= PPU.ScreenHeight && !FrameEnded)
 				RenderLine((uint8_t) (CPU.V_Counter - FIRST_VISIBLE_LINE));
 
 			if (PPU.HTimerPosition == Timings.RenderPos)
