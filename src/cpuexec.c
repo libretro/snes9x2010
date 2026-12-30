@@ -475,6 +475,30 @@ static bool S9xIdleLoopFind (void)
 	return pc == Registers.PCw;
 }
 
+/* Whether the H timer, the V timer or both have an interrupt in this line, at
+ * PPU.HTimerPosition. */
+static INLINE bool S9xTimerInLine (void)
+{
+	return PPU.VTimerEnabled ? CPU.V_Counter == PPU.VTimerPosition : PPU.HTimerEnabled != 0;
+}
+
+/* Until when in this scanline no event can make a difference to a loop that only
+ * reads.  Drawing the line, the start of the H-blank and an HDMA that has no
+ * channels do nothing that it could see, and the refresh of the RAM takes time.
+ * It is the end of the line, or the H timer or HDMA before that. */
+static INLINE int32_t S9xIdleLoopQuiet (void)
+{
+	int32_t	until = Timings.H_Max;
+
+	if (CPU.V_Counter == 0)	/* HDMA is set up in it */
+		return 0;
+	if (PPU.HDMA && CPU.V_Counter <= PPU.ScreenHeight && CPU.Cycles <= Timings.HDMAStart)
+		until = Timings.HDMAStart;
+	if (S9xTimerInLine() && PPU.HTimerPosition >= CPU.Cycles && PPU.HTimerPosition < until)
+		until = PPU.HTimerPosition;
+	return until;
+}
+
 /* Called before each instruction while IDLE_PROBE_FLAG is up.
  *
  * The first call finds the loop the CPU is in, if it is in one, and
@@ -484,8 +508,9 @@ static bool S9xIdleLoopFind (void)
  * as long, and so does every one after it until the clock reaches the
  * next event, or the point where a status register read in the trip
  * could answer differently.  All the trips that end before that are
- * added to the clock.  The one that reaches it is executed, so an event
- * is taken at the access it has always been taken at.
+ * added to the clock.  So is one that reaches an event of no interest to
+ * it, which is then run here.  One that reaches any other is executed, so
+ * that is taken at the access it has always been taken at.
  *
  * The flag stays up for as long as the CPU stays in the loop.  An event
  * starts a new recording, unless the trip is known to be the same after
@@ -528,7 +553,7 @@ static void S9xIdleLoopProbe (void)
 	else if (IdleLoop.Effects == IdleLoop.HeadEffects && S9xIdleLoopSameState())
 	{
 		int32_t trip = CPU.Cycles - IdleLoop.HeadCycles;
-		int32_t until;
+		int32_t quiet;
 
 		if (IdleLoop.HeadEvent != CPU.WhichEvent)
 		{
@@ -552,10 +577,21 @@ static void S9xIdleLoopProbe (void)
 		else
 			IdleLoop.Trip = 0;
 
-		until = CPU.NextEvent < IdleLoop.Limit ? CPU.NextEvent : IdleLoop.Limit;
+		quiet = S9xIdleLoopQuiet();
+		if (quiet > IdleLoop.Limit)
+			quiet = IdleLoop.Limit;
+		while (trip > 0)
+		{
+			const int32_t until = CPU.NextEvent < IdleLoop.Limit ? CPU.NextEvent : IdleLoop.Limit;
 
-		if (trip > 0 && CPU.Cycles < until)
+			if (CPU.Cycles >= until)
+				break;
 			CPU.Cycles += ((until - 1 - CPU.Cycles) / trip) * trip;
+			if (CPU.Cycles + trip + SNES_WRAM_REFRESH_CYCLES >= quiet)
+				break;
+			CPU.Cycles += trip;
+			S9xDoHEventProcessing();
+		}
 
 		IdleLoop.Misses = 0;
 		S9xIdleLoopHead();
@@ -1090,13 +1126,6 @@ void S9xResumeScreenRefresh (void)
 
 	for (i = 0; i < lines; i++)
 		RenderLine((uint8_t) i);
-}
-
-/* Whether the H timer, the V timer or both have an interrupt in this line, at
- * PPU.HTimerPosition. */
-static INLINE bool S9xTimerInLine (void)
-{
-	return PPU.VTimerEnabled ? CPU.V_Counter == PPU.VTimerPosition : PPU.HTimerEnabled != 0;
 }
 
 /* The next event, unless the H timer comes before it.  A write to a register of
