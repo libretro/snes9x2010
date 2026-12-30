@@ -1406,7 +1406,9 @@ uint8_t S9xFreezeGame (void)
 	size_t	len;
 
 	/* The renderer writes state a snapshot saves, so it must have
-	   finished before one is taken or loaded. */
+	   finished before one is taken or loaded.  That goes for the lines it
+	   has not been given too: with the thread it may have been. */
+	FLUSH_REDRAW();
 	S9xRenderDrain();
 
 	S9xPackStatus();
