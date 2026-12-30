@@ -4949,6 +4949,58 @@ static uint8_t special_chips_active = FALSE;
 #pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
 #endif
 
+/* How many of the bytes of a DMA end before the next event */
+static INLINE int32_t S9xBeforeEvent (int32_t bytes)
+{
+	const int32_t	fit = (CPU.NextEvent - 1 - CPU.Cycles) / SLOW_ONE_CYCLE;
+
+	return ((bytes > fit) ? fit : bytes);
+}
+
+/* Most of the sprites and colours that a game writes for each frame are what is
+ * there already.  These go past those at the start of a DMA, as many words as end
+ * before the next event, and say how many bytes that was. */
+static int32_t S9xSameObjects (const uint8_t *from, int32_t bytes)
+{
+	const uint8_t	*to = PPU.OAMData + (PPU.OAMAddr << 1);
+	int32_t	n = 0;
+
+	/* with rotation the address is the sprite in front */
+	if ((PPU.OAMFlip & 1) || PPU.OAMPriorityRotation || PPU.OAMAddr >= 0x100)
+		return (0);
+
+	bytes = S9xBeforeEvent(bytes);
+	if (bytes > (0x100 - PPU.OAMAddr) << 1)
+		bytes = (0x100 - PPU.OAMAddr) << 1;
+	while (n + 1 < bytes && from[n] == to[n] && from[n + 1] == to[n + 1])
+		n += 2;
+
+	if (n)
+	{
+		PPU.OAMWriteRegister = from[n - 2] | (from[n - 1] << 8);
+		PPU.OAMAddr += n >> 1;
+	}
+	return (n);
+}
+
+static int32_t S9xSameColours (const uint8_t *from, int32_t bytes)
+{
+	uint8_t	at = PPU.CGADD;
+	int32_t	n = 0;
+
+	if (PPU.CGFLIP)
+		return (0);
+
+	bytes = S9xBeforeEvent(bytes);
+	while (n + 1 < bytes && PPU.CGDATA[at] == (from[n] | ((from[n + 1] & 0x7f) << 8)))
+	{
+		at++;
+		n += 2;
+	}
+	PPU.CGADD = at;
+	return (n);
+}
+
 static void S9xDoDMA (void)
 {
 	uint8_t Channel;
@@ -5219,6 +5271,14 @@ static void S9xDoDMA (void)
 
 
 			/* 8 cycles per byte */
+#define PASS_BYTES(n) \
+			d->TransferBytes -= (n); \
+			d->AAddress      += (n); \
+			p                += (n); \
+			CPU.Cycles       += (n) * SLOW_ONE_CYCLE; \
+			CPU.HDMARanInDMA  = 0; \
+			count            -= (n)
+
 #define	UPDATE_COUNTERS \
 			d->TransferBytes--; \
 			d->AAddress += inc; \
@@ -5350,6 +5410,18 @@ static void S9xDoDMA (void)
 							case 0x04: /* OAMDATA */
 								do
 								{
+									if (inc == 1)
+									{
+										const int32_t	same = S9xSameObjects(base + p, count);
+
+										if (same)
+										{
+											PASS_BYTES(same);
+											if (count <= 0)
+												break;
+										}
+									}
+
 									Work = *(base + p);
 									REGISTER_2104(Work);
 									UPDATE_COUNTERS;
@@ -5388,6 +5460,18 @@ static void S9xDoDMA (void)
 							case 0x22: /* CGDATA*/
 								do
 								{
+									if (inc == 1)
+									{
+										const int32_t	same = S9xSameColours(base + p, count);
+
+										if (same)
+										{
+											PASS_BYTES(same);
+											if (count <= 0)
+												break;
+										}
+									}
+
 									Work = *(base + p);
 									REGISTER_2122(Work);
 									UPDATE_COUNTERS;
@@ -5442,22 +5526,13 @@ static void S9xDoDMA (void)
 										{
 											if (inc == 1 && PPU.VMA.High && PPU.VMA.Increment == 1 && !PPU.VMA.FullGraphicCount)
 											{
-												/* all that end before the next event */
-												int32_t	bytes = (CPU.NextEvent - 1 - CPU.Cycles) / SLOW_ONE_CYCLE;
+												const int32_t	bytes = S9xBeforeEvent(count) & ~1;
 
-												if (bytes > count)
-													bytes = count;
-												bytes &= ~1;
 												if (bytes > 0)
 												{
 													if (CHECK_INBLANK)
 														S9xWriteVRAM(base + p, bytes);
-													d->TransferBytes -= bytes;
-													d->AAddress      += bytes;
-													p                += bytes;
-													CPU.Cycles       += bytes * SLOW_ONE_CYCLE;
-													CPU.HDMARanInDMA  = 0;
-													count            -= bytes;
+													PASS_BYTES(bytes);
 													continue;
 												}
 											}
@@ -5585,6 +5660,7 @@ static void S9xDoDMA (void)
 						(d->ABank == 0x7e || d->ABank == 0x7f || (!(d->ABank & 0x40) && d->AAddress < 0x2000)));
 			}while(1);
 
+#undef PASS_BYTES
 #undef UPDATE_COUNTERS
 		}
 		else
