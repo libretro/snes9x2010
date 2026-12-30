@@ -12,7 +12,7 @@
  * state, with tools/state_test.c.
  *
  *   cc -O2 -o gen_event_rom tools/gen_event_rom.c
- *   ./gen_event_rom seed out.sfc [title [all|waits]]
+ *   ./gen_event_rom seed out.sfc [title [all|waits|any]]
  *
  * With "SUPER MARIOWORLD" for a title it runs with that game's speedhack, and has
  * a loop where that waits.
@@ -23,7 +23,11 @@
  *
  * With "waits" it has more of the loops that S9xIdleLoopProbe does not execute, some
  * of them in RAM, and HDMA that writes to what a loop reads or to the loop itself.
- * For these, compare with a build that never sets IDLE_PROBE_FLAG. */
+ * For these, compare with a build that never sets IDLE_PROBE_FLAG.
+ *
+ * With "any" the program is any bytes at all but STP.  In each frame the NMI goes
+ * on at another place, with other widths of the registers.  Every instruction is
+ * run with any operands and at any time, which is for changes to the CPU. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -124,14 +128,22 @@ int main (int argc, char **argv)
 	static const unsigned char	blanks[]  = { 0xad, 0x12, 0x42, 0x30, 0xfb, 0xad, 0x12, 0x42, 0x10, 0xfb, 0x60 };
 	static const unsigned char	delay[]   = { 0xa2, 0x40, 0x00, 0xca, 0xd0, 0xfd };
 	const int	waits = argc > 4 && !strcmp(argv[4], "waits");
-	const int	all = argc > 4 && !waits;
+	const int	any = argc > 4 && !strcmp(argv[4], "any");
+	const int	all = argc > 4 && !waits && !any;
+	/* A program that goes on somewhere else.  To native mode with 16 bits, and a
+	   new stack, direct page and data bank: */
+	static const unsigned char	jump[]    = { 0x18, 0xfb, 0xc2, 0x38, 0xa2, 0xff, 0x1f, 0x9a, 0xa9, 0x00, 0x00, 0x5b, 0x4b, 0xab,
+	/* the count of frames is the place in two tables, for the status and the address */
+		0xa5, 0x10, 0x1a, 0x85, 0x10, 0x29, 0xff, 0x00, 0x0a, 0xaa, 0xe2, 0x20, 0xa9, 0x81, 0x8d, 0x00, 0x42, 0xad, 0x10, 0x42,
+		0xbd, 0x00, 0xf0, 0x85, 0x30, 0xbd, 0x01, 0xf0, 0x85, 0x31, 0xa9, 0x5c, 0x85, 0x2f, 0x64, 0x32,
+		0xbd, 0x00, 0xf2, 0x48, 0x28, 0x5c, 0x2f, 0x00, 0x00 };
 	unsigned	i, enabled = 0;
 	unsigned long	sum = 0;
 	FILE	*f;
 
 	if (argc < 3)
 	{
-		printf("usage: %s seed out.sfc [title [all|waits]]\n", argv[0]);
+		printf("usage: %s seed out.sfc [title [all|waits|any]]\n", argv[0]);
 		return 1;
 	}
 	rng = (strtoul(argv[1], NULL, 0) + 1) * 2654435761UL & 0xffffffffUL;
@@ -302,6 +314,26 @@ int main (int argc, char **argv)
 
 	for (i = TABLES; i < 0x7f00; i++)
 		rom[i] = (unsigned char) (!rnd(50) ? 0 : rnd(2) ? rnd(256) : PICK(counts));
+	if (any)
+	{
+		for (i = 0x300; i < sizeof(rom); i++)
+			if (i < CODE_END || i >= 0x8000)
+				while ((rom[i] = (unsigned char) rnd(256)) == 0xdb)
+					;
+		for (i = 0; i < 0x100; i++)
+		{
+			const unsigned	to = 0x8300 + rnd(CODE_END - 0x300);
+
+			rom[TABLES + i * 2]     = (unsigned char) to;
+			rom[TABLES + i * 2 + 1] = (unsigned char) (to >> 8);
+			rom[TABLES + 0x200 + i * 2] = (unsigned char) (rnd(256) & 0xf7);
+		}
+		memcpy(rom + 0x6e00, jump, sizeof(jump));
+		at = 0x300;
+		set(0x4200, 0x81);
+		PUT(wai);
+	}
+
 	/* one byte in each line */
 	for (i = TO_RAM; waits && i < 0x7fb0; i++)
 		rom[i] = (unsigned char) (1 + rnd(255));
@@ -319,6 +351,10 @@ int main (int argc, char **argv)
 	vector(0x7ffa, 0x6f40);
 	vector(0x7ffe, 0x6f00);
 	vector(0x7ffc, 0);
+	if (any)
+		for (i = 0x7fe4; i < 0x7ffc; i += 2)
+			if (i != 0x7fec && i != 0x7ff0 && i != 0x7ff2)
+				vector(i, 0x6e00);
 	for (i = 0; i < sizeof(rom); i++)
 		sum += rom[i];
 	sum += 2 * 0xff;

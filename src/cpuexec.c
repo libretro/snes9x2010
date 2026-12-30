@@ -704,6 +704,8 @@ void S9xMainLoop (void)
 		{
 			register uint8_t	Op;
 			register struct	SOpcodes *Opcodes;
+			uint32_t	pc;
+			int32_t	now;
 
 			if (CPU.Flags)
 			{
@@ -757,32 +759,35 @@ void S9xMainLoop (void)
 
 			Opcodes = S9xOpcodesSlow;
 
-			CPU.PrevCycles = CPU.Cycles;
+			now = CPU.PrevCycles = CPU.Cycles;
+			pc  = Registers.PCw;
 
 			if (CPU.PCBase)
 			{
-				Op = CPU.PCBase[Registers.PCw];
-				CPU.Cycles += CPU.MemSpeed;
+				Op = CPU.PCBase[pc];
+				CPU.Cycles = now += CPU.MemSpeed;
 				Opcodes = ICPU.S9xOpcodes;
 			}
 			else
 			{
 				Op = S9xGetByte(Registers.PBPC);
 				OpenBus = Op;
+				now = CPU.Cycles;
 			}
 
-			if (OP_NEAR_BLOCK_END(Registers.PCw)
-					&& (Registers.PCw & MEMMAP_MASK) + ICPU.S9xOpLengths[Op] >= MEMMAP_BLOCK_SIZE)
+			if (OP_NEAR_BLOCK_END(pc)
+					&& (pc & MEMMAP_MASK) + ICPU.S9xOpLengths[Op] >= MEMMAP_BLOCK_SIZE)
 			{
 				uint8_t	*oldPCBase = CPU.PCBase;
 
-				CPU.PCBase = S9xGetBasePointer(ICPU.ShiftedPB + ((uint16_t) (Registers.PCw + 4)));
-				if (oldPCBase != CPU.PCBase || (Registers.PCw & ~MEMMAP_MASK) == (0xffff & ~MEMMAP_MASK))
+				CPU.PCBase = S9xGetBasePointer(ICPU.ShiftedPB + ((uint16_t) (pc + 4)));
+				if (oldPCBase != CPU.PCBase || (pc & ~MEMMAP_MASK) == (0xffff & ~MEMMAP_MASK))
 					Opcodes = S9xOpcodesSlow;
 			}
 
-			Registers.PCw++;
-			(*Opcodes[Op].S9xOpcode)();
+			pc = (uint16_t) (pc + 1);
+			Registers.PCw = pc;
+			(*Opcodes[Op].S9xOpcode)(pc, now);
 
 			if (AfterOp)
 			{

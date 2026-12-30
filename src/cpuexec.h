@@ -184,9 +184,14 @@
 
 #include "ppu.h"
 
+/* Where the program goes on after the opcode, and what the time is.  Both are in
+ * Registers.PCw and CPU.Cycles as well, but most instructions add to them, and in
+ * a register there is no wait for what the main loop has only just stored. */
+#define OP_ARGS	uint32_t pc, int32_t now
+
 struct SOpcodes
 {
-	void (*S9xOpcode) (void);
+	void (*S9xOpcode) (OP_ARGS);
 };
 
 struct SICPU

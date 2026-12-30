@@ -1435,6 +1435,6 @@ void S9xSA1MainLoop (void)
 		}
 
 		Registers.PCw++;
-		(*Opcodes[Op].S9xOpcode)();
+		(*Opcodes[Op].S9xOpcode)(Registers.PCw, 0);
 	}
 }

@@ -187,14 +187,14 @@
  * the addressing functions are stripped at preprocess time instead of
  * relying on the optimiser's constant propagation. See cpuaddr.h. */
 #define rOP8(OP, ADDR, WRAP, FUNC) \
-static void Op##OP (void) \
+static void Op##OP (OP_ARGS) \
 { \
 	uint8_t	val = OpenBus = S9xGetByte(ADDR##_R()); \
 	FUNC##8(val); \
 }
 
 #define rOP16(OP, ADDR, WRAP, FUNC) \
-static void Op##OP (void) \
+static void Op##OP (OP_ARGS) \
 { \
 	uint16_t	val = S9xGetWord(ADDR##_R(), WRAP); \
 	OpenBus = (uint8_t) (val >> 8); \
@@ -202,7 +202,7 @@ static void Op##OP (void) \
 }
 
 #define rOPC(OP, COND, ADDR, WRAP, FUNC) \
-static void Op##OP (void) \
+static S9X_NOINLINE void Op##OP (OP_ARGS) \
 { \
 	if (Check##COND()) \
 	{ \
@@ -224,19 +224,19 @@ rOPC(OP, Memory, ADDR, WRAP, FUNC)
 rOPC(OP, Index, ADDR, WRAP, FUNC)
 
 #define wOP8(OP, ADDR, WRAP, FUNC) \
-static void Op##OP (void) \
+static void Op##OP (OP_ARGS) \
 { \
 	FUNC##8(ADDR##_W()); \
 }
 
 #define wOP16(OP, ADDR, WRAP, FUNC) \
-static void Op##OP (void) \
+static void Op##OP (OP_ARGS) \
 { \
 	FUNC##16(ADDR##_W(), WRAP); \
 }
 
 #define wOPC(OP, COND, ADDR, WRAP, FUNC) \
-static void Op##OP (void) \
+static S9X_NOINLINE void Op##OP (OP_ARGS) \
 { \
 	if (Check##COND()) \
 		FUNC##8(ADDR##_W()); \
@@ -251,19 +251,19 @@ wOPC(OP, Memory, ADDR, WRAP, FUNC)
 wOPC(OP, Index, ADDR, WRAP, FUNC)
 
 #define mOP8(OP, ADDR, WRAP, FUNC) \
-static void Op##OP (void) \
+static void Op##OP (OP_ARGS) \
 { \
 	FUNC##8(ADDR##_M()); \
 }
 
 #define mOP16(OP, ADDR, WRAP, FUNC) \
-static void Op##OP (void) \
+static void Op##OP (OP_ARGS) \
 { \
 	FUNC##16(ADDR##_M(), WRAP); \
 }
 
 #define mOPC(OP, COND, ADDR, WRAP, FUNC) \
-static void Op##OP (void) \
+static S9X_NOINLINE void Op##OP (OP_ARGS) \
 { \
 	if (Check##COND()) \
 		FUNC##8(ADDR##_M()); \
@@ -288,7 +288,7 @@ mOPC(OP, Memory, ADDR, WRAP, FUNC)
 #define BRANCH_PCH_CHECK(E, newPC) BRANCH_PCH_CHECK_##E(newPC)
 
 #define bOP(OP, REL, COND, CHK, E) \
-static void Op##OP (void) \
+static void Op##OP (OP_ARGS) \
 { \
 	pair	newPC; \
 	newPC.W = REL##_J(); \
@@ -304,7 +304,7 @@ static void Op##OP (void) \
 }
 
 #define bOPSlow(OP, REL, COND, CHK, E) \
-static void Op##OP (void) \
+static S9X_NOINLINE void Op##OP (OP_ARGS) \
 { \
 	pair	newPC; \
 	newPC.W = REL##_J(); \
@@ -320,17 +320,356 @@ static void Op##OP (void) \
 	} \
 }
 
+/* The short way of an instruction.  Nothing in the machine changes between its
+ * memory accesses unless an event comes in between, so if all of it ends before
+ * the next one, and what it accesses is plain memory, it can be done at once: the
+ * cycles are added up first, and nothing is called.  In any other case it goes to
+ * the function that looks after each access, Op..Events.
+ *
+ * QUICK_* are the bytes, the cycles and the address of each way of addressing. */
+#ifdef SA1_OPCODES
+
+/* It has no events. */
+#define iOP8Q(OP, FUNC) \
+static void Op##OP (OP_ARGS) \
+{ \
+	FUNC##8(Immediate8_R()); \
+}
+
+#define iOP16Q(OP, FUNC) \
+static void Op##OP (OP_ARGS) \
+{ \
+	FUNC##16(Immediate16_R()); \
+}
+
+#define QUICK_OP(OP, CYCLES, COND, BODY) \
+static void Op##OP (OP_ARGS) \
+{ \
+	BODY \
+}
+
+#define QUICK_IMMEDIATE8()	Immediate8_R()
+#define QUICK_IMMEDIATE16()	Immediate16_JSR()
+#define QUICK_IMMEDIATE24()	AbsoluteLong_JSR()
+
+#define rOP8Q	rOP8
+#define rOP16Q	rOP16
+#define wOP8Q	wOP8
+#define wOP16Q	wOP16
+#define mOP8Q	mOP8
+#define mOP16Q	mOP16
+#define bOPQ	bOP
+
+#else
+
+/* An instruction with all the accesses to the stack and cycles that it has, which
+ * take no longer than CYCLES, where COND says that they are to plain memory */
+#define QUICK_OP(OP, CYCLES, COND, BODY) \
+static S9X_NOINLINE void Op##OP##Events (OP_ARGS) \
+{ \
+	BODY \
+} \
+static void Op##OP (OP_ARGS) \
+{ \
+	if (now + (CYCLES) < CPU.NextEvent && (COND)) \
+	{ \
+		enum { S9xQuiet = 1 }; \
+		CPU.Cycles    = now; \
+		Registers.PCw = (uint16_t) pc; \
+		{ \
+			BODY \
+		} \
+	} \
+	else \
+		Op##OP##Events(pc, now); \
+}
+
+/* Three bytes up or down from here are RAM. */
+#define QUICK_STACK	((uint16_t) (Registers.S.W - 4) < 0x1ff0)
+
+static S9X_ALWAYS_INLINE uint8_t S9xQuietImmediate8 (OP_ARGS)
+{
+	OpenBus     = CPU.PCBase[pc];
+	CPU.Cycles    = now + CPU.MemSpeed;
+	Registers.PCw = (uint16_t) (pc + 1);
+	return (OpenBus);
+}
+
+static S9X_ALWAYS_INLINE uint16_t S9xQuietImmediate16 (OP_ARGS)
+{
+	const uint16_t	val = READ_WORD(CPU.PCBase + pc);
+
+	CPU.Cycles    = now + CPU.MemSpeedx2;
+	Registers.PCw = (uint16_t) (pc + 2);
+	return (val);
+}
+
+static S9X_ALWAYS_INLINE uint32_t S9xQuietImmediate24 (OP_ARGS)
+{
+	const uint32_t	val = READ_3WORD(CPU.PCBase + pc);
+
+	CPU.Cycles    = now + CPU.MemSpeedx2 + CPU.MemSpeed;
+	Registers.PCw = (uint16_t) (pc + 3);
+	return (val);
+}
+
+/* The open bus is only of interest after the first of them: the others are for
+ * JSR and JSL, which write to the stack next. */
+#define QUICK_IMMEDIATE8()	(S9xQuiet ? S9xQuietImmediate8(pc, now)  : Immediate8_R())
+#define QUICK_IMMEDIATE16()	(S9xQuiet ? S9xQuietImmediate16(pc, now) : Immediate16_JSR())
+#define QUICK_IMMEDIATE24()	(S9xQuiet ? S9xQuietImmediate24(pc, now) : AbsoluteLong_JSR())
+
+/* An index that is added costs a cycle, but not for a read with 8 bits that stays
+ * in the page. */
+#define QUICK_INDEX_R(code, index)	((*(code) + (index) >= 0x100) ? ONE_CYCLE : 0)
+#define QUICK_INDEX_W(code, index)	ONE_CYCLE
+
+#define QUICK_BYTES_Direct		1
+#define QUICK_CYCLES_Direct(mode)	(CPU.MemSpeed + (Registers.DL ? ONE_CYCLE : 0))
+#define QUICK_ADDRESS_Direct(code)	((uint16_t) (*(code) + Registers.D.W))
+
+#define QUICK_BYTES_DirectIndexedXE0	1
+#define QUICK_CYCLES_DirectIndexedXE0(mode) (QUICK_CYCLES_Direct(mode) + ONE_CYCLE)
+#define QUICK_ADDRESS_DirectIndexedXE0(code) ((uint16_t) (*(code) + Registers.D.W + Registers.X.W))
+
+#define QUICK_BYTES_Absolute		2
+#define QUICK_CYCLES_Absolute(mode)	CPU.MemSpeedx2
+#define QUICK_ADDRESS_Absolute(code)	(ICPU.ShiftedDB | READ_WORD(code))
+
+#define QUICK_BYTES_AbsoluteIndexedXX0	2
+#define QUICK_CYCLES_AbsoluteIndexedXX0(mode) (CPU.MemSpeedx2 + ONE_CYCLE)
+#define QUICK_ADDRESS_AbsoluteIndexedXX0(code) (QUICK_ADDRESS_Absolute(code) + Registers.X.W)
+
+#define QUICK_BYTES_AbsoluteIndexedYX0	2
+#define QUICK_CYCLES_AbsoluteIndexedYX0(mode) (CPU.MemSpeedx2 + ONE_CYCLE)
+#define QUICK_ADDRESS_AbsoluteIndexedYX0(code) (QUICK_ADDRESS_Absolute(code) + Registers.Y.W)
+
+#define QUICK_BYTES_AbsoluteIndexedXX1	2
+#define QUICK_CYCLES_AbsoluteIndexedXX1(mode) (CPU.MemSpeedx2 + QUICK_INDEX_##mode(code, Registers.XL))
+#define QUICK_ADDRESS_AbsoluteIndexedXX1(code) QUICK_ADDRESS_AbsoluteIndexedXX0(code)
+
+#define QUICK_BYTES_AbsoluteIndexedYX1	2
+#define QUICK_CYCLES_AbsoluteIndexedYX1(mode) (CPU.MemSpeedx2 + QUICK_INDEX_##mode(code, Registers.YL))
+#define QUICK_ADDRESS_AbsoluteIndexedYX1(code) QUICK_ADDRESS_AbsoluteIndexedYX0(code)
+
+#define QUICK_BYTES_AbsoluteLong	3
+#define QUICK_CYCLES_AbsoluteLong(mode)	(CPU.MemSpeedx2 + CPU.MemSpeed)
+#define QUICK_ADDRESS_AbsoluteLong(code) READ_3WORD(code)
+
+#define QUICK_BYTES_AbsoluteLongIndexedX 3
+#define QUICK_CYCLES_AbsoluteLongIndexedX(mode) QUICK_CYCLES_AbsoluteLong(mode)
+#define QUICK_ADDRESS_AbsoluteLongIndexedX(code) (READ_3WORD(code) + Registers.X.W)
+
+/* What a store writes */
+#define QUICK_STA8	Registers.AL
+#define QUICK_STA16	Registers.A.W
+#define QUICK_STX8	Registers.XL
+#define QUICK_STX16	Registers.X.W
+#define QUICK_STY8	Registers.YL
+#define QUICK_STY16	Registers.Y.W
+#define QUICK_STZ8	0
+#define QUICK_STZ16	0
+
+#define QUICK_INC	+ 1
+#define QUICK_DEC	- 1
+
+#define QUICK_WHERE(ADDR) \
+	const uint8_t	*const code = CPU.PCBase + pc; \
+	const uint32_t	address = QUICK_ADDRESS_##ADDR(code); \
+	const int	block = (address & 0xffffff) >> MEMMAP_SHIFT; \
+	const int32_t	speed = memory_speed_block(block, address)
+
+#define QUICK_DONE(bytes, bus) \
+	OpenBus       = (uint8_t) (bus); \
+	CPU.Cycles    = cycles; \
+	Registers.PCw = (uint16_t) (pc + (bytes))
+
+#define iOP8Q(OP, FUNC) \
+static S9X_NOINLINE void Op##OP##Events (OP_ARGS) \
+{ \
+	FUNC##8(Immediate8_R()); \
+} \
+static void Op##OP (OP_ARGS) \
+{ \
+	const int32_t	cycles = now + CPU.MemSpeed; \
+	if (cycles < CPU.NextEvent) \
+	{ \
+		const uint8_t	val = CPU.PCBase[pc]; \
+		QUICK_DONE(1, val); \
+		FUNC##8(val); \
+	} \
+	else \
+		Op##OP##Events(pc, now); \
+}
+
+#define iOP16Q(OP, FUNC) \
+static S9X_NOINLINE void Op##OP##Events (OP_ARGS) \
+{ \
+	FUNC##16(Immediate16_R()); \
+} \
+static void Op##OP (OP_ARGS) \
+{ \
+	const int32_t	cycles = now + CPU.MemSpeedx2; \
+	if (cycles < CPU.NextEvent) \
+	{ \
+		const uint16_t	val = READ_WORD(CPU.PCBase + pc); \
+		QUICK_DONE(2, val >> 8); \
+		FUNC##16(val); \
+	} \
+	else \
+		Op##OP##Events(pc, now); \
+}
+
+#define rOP8Q(OP, ADDR, WRAP, FUNC) \
+static S9X_NOINLINE void Op##OP##Events (OP_ARGS); \
+rOP8(OP##Events, ADDR, WRAP, FUNC) \
+static void Op##OP (OP_ARGS) \
+{ \
+	QUICK_WHERE(ADDR); \
+	const uint8_t	*const from = Memory.Map[block]; \
+	const int32_t	cycles = now + QUICK_CYCLES_##ADDR(R) + speed; \
+	if (from >= (uint8_t *) MAP_LAST && cycles < CPU.NextEvent) \
+	{ \
+		const uint8_t	val = from[address & 0xffff]; \
+		QUICK_DONE(QUICK_BYTES_##ADDR, val); \
+		FUNC##8(val); \
+	} \
+	else \
+		Op##OP##Events(pc, now); \
+}
+
+#define rOP16Q(OP, ADDR, WRAP, FUNC) \
+static S9X_NOINLINE void Op##OP##Events (OP_ARGS); \
+rOP16(OP##Events, ADDR, WRAP, FUNC) \
+static void Op##OP (OP_ARGS) \
+{ \
+	QUICK_WHERE(ADDR); \
+	const uint8_t	*const from = Memory.Map[block]; \
+	const int32_t	cycles = now + QUICK_CYCLES_##ADDR(R) + speed * 2; \
+	if (from >= (uint8_t *) MAP_LAST && cycles < CPU.NextEvent && !S9X_CROSSES(address, WRAP)) \
+	{ \
+		const uint16_t	val = READ_WORD(from + (address & 0xffff)); \
+		QUICK_DONE(QUICK_BYTES_##ADDR, val >> 8); \
+		FUNC(val); \
+	} \
+	else \
+		Op##OP##Events(pc, now); \
+}
+
+#define wOP8Q(OP, ADDR, WRAP, FUNC) \
+static S9X_NOINLINE void Op##OP##Events (OP_ARGS); \
+wOP8(OP##Events, ADDR, WRAP, FUNC) \
+static void Op##OP (OP_ARGS) \
+{ \
+	QUICK_WHERE(ADDR); \
+	uint8_t	*const to = Memory.WriteMap[block]; \
+	const int32_t	cycles = now + QUICK_CYCLES_##ADDR(W) + speed; \
+	if (to >= (uint8_t *) MAP_LAST && cycles < CPU.NextEvent) \
+	{ \
+		QUICK_DONE(QUICK_BYTES_##ADDR, QUICK_##FUNC##8); \
+		to[address & 0xffff] = QUICK_##FUNC##8; \
+	} \
+	else \
+		Op##OP##Events(pc, now); \
+}
+
+#define wOP16Q(OP, ADDR, WRAP, FUNC) \
+static S9X_NOINLINE void Op##OP##Events (OP_ARGS); \
+wOP16(OP##Events, ADDR, WRAP, FUNC) \
+static void Op##OP (OP_ARGS) \
+{ \
+	QUICK_WHERE(ADDR); \
+	uint8_t	*const to = Memory.WriteMap[block]; \
+	const int32_t	cycles = now + QUICK_CYCLES_##ADDR(W) + speed * 2; \
+	if (to >= (uint8_t *) MAP_LAST && cycles < CPU.NextEvent && !S9X_CROSSES(address, WRAP)) \
+	{ \
+		QUICK_DONE(QUICK_BYTES_##ADDR, QUICK_##FUNC##16 >> 8); \
+		WRITE_WORD(to + (address & 0xffff), QUICK_##FUNC##16); \
+	} \
+	else \
+		Op##OP##Events(pc, now); \
+}
+
+/* INC and DEC */
+#define mOP8Q(OP, ADDR, WRAP, FUNC) \
+static S9X_NOINLINE void Op##OP##Events (OP_ARGS); \
+mOP8(OP##Events, ADDR, WRAP, FUNC) \
+static void Op##OP (OP_ARGS) \
+{ \
+	QUICK_WHERE(ADDR); \
+	uint8_t	*const at = Memory.WriteMap[block]; \
+	const int32_t	cycles = now + QUICK_CYCLES_##ADDR(W) + speed * 2 + ONE_CYCLE; \
+	if (at >= (uint8_t *) MAP_LAST && at == Memory.Map[block] && cycles < CPU.NextEvent) \
+	{ \
+		const uint8_t	val = (uint8_t) (at[address & 0xffff] QUICK_##FUNC); \
+		QUICK_DONE(QUICK_BYTES_##ADDR, val); \
+		at[address & 0xffff] = val; \
+		SetZN8(val); \
+	} \
+	else \
+		Op##OP##Events(pc, now); \
+}
+
+#define mOP16Q(OP, ADDR, WRAP, FUNC) \
+static S9X_NOINLINE void Op##OP##Events (OP_ARGS); \
+mOP16(OP##Events, ADDR, WRAP, FUNC) \
+static void Op##OP (OP_ARGS) \
+{ \
+	QUICK_WHERE(ADDR); \
+	uint8_t	*const at = Memory.WriteMap[block]; \
+	const int32_t	cycles = now + QUICK_CYCLES_##ADDR(W) + speed * 4 + ONE_CYCLE; \
+	if (at >= (uint8_t *) MAP_LAST && at == Memory.Map[block] && cycles < CPU.NextEvent \
+			&& !S9X_CROSSES(address, WRAP)) \
+	{ \
+		const uint16_t	val = (uint16_t) (READ_WORD(at + (address & 0xffff)) QUICK_##FUNC); \
+		QUICK_DONE(QUICK_BYTES_##ADDR, val); \
+		WRITE_WORD(at + (address & 0xffff), val); \
+		SetZN16(val); \
+	} \
+	else \
+		Op##OP##Events(pc, now); \
+}
+
+#define BRANCH_PCH_CYCLE_0(from, to)	0
+#define BRANCH_PCH_CYCLE_1(from, to)	((((from) ^ (to)) & 0xff00) ? ONE_CYCLE : 0)
+
+#define bOPQ(OP, REL, COND, CHK, E) \
+static S9X_NOINLINE void Op##OP##Events (OP_ARGS); \
+bOP(OP##Events, REL, COND, CHK, E) \
+static void Op##OP (OP_ARGS) \
+{ \
+	const uint8_t	offset = CPU.PCBase[pc]; \
+	const uint16_t	next = (uint16_t) (pc + 1); \
+	int32_t	cycles = now + CPU.MemSpeed; \
+	uint16_t	to = next; \
+	if (COND) \
+	{ \
+		to      = (uint16_t) (next + (int8_t) offset); \
+		cycles += ONE_CYCLE + BRANCH_PCH_CYCLE_##E(next, to); \
+	} \
+	if (cycles < CPU.NextEvent && !((next ^ to) & ~MEMMAP_MASK)) \
+	{ \
+		OpenBus       = offset; \
+		CPU.Cycles    = cycles; \
+		Registers.PCw = to; \
+	} \
+	else \
+		Op##OP##Events(pc, now); \
+}
+
+#endif
+
 /* JMP-family templates. The 16-bit form (jOP) keeps the existing PB
  * and OR's in a 16-bit destination. The long form (jOPL) takes a
  * 24-bit destination that already encodes the new bank. */
 #define jOP(OP, ADDR) \
-static void Op##OP (void) \
+static void Op##OP (OP_ARGS) \
 { \
 	S9xSetPCBase(ICPU.ShiftedPB + ((uint16_t) ADDR##_J())); \
 }
 
 #define jOPL(OP, ADDR) \
-static void Op##OP (void) \
+static void Op##OP (OP_ARGS) \
 { \
 	S9xSetPCBase(ADDR##_J()); \
 }

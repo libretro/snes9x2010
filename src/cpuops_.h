@@ -180,10 +180,17 @@
 
 /* for "Magic WDM" features */
 
+/* S9xQuiet is 1 in what QUICK_OP has found to end before the next event, and is
+ * known when this is compiled. */
 #ifdef SA1_OPCODES
 #define AddCycles(n)	{ }
+#define AddCyclesAfter(n)	{ }
 #else
-#define AddCycles(n)	{ CPU.Cycles += (n); if (CPU.Cycles >= CPU.NextEvent) S9xDoHEventProcessing(); }
+/* Where there was nothing that took cycles before */
+#define AddCyclesAfter(n)	{ CPU.Cycles = now + (n); if (CPU.Cycles >= CPU.NextEvent) S9xDoHEventProcessing(); }
+enum { S9xQuiet = 0 };
+#define AddCycles(n)	{ CPU.Cycles += (n); if (!S9xQuiet && CPU.Cycles >= CPU.NextEvent) S9xDoHEventProcessing(); }
+#define addCyclesOfStack(n)	AddCycles(n)
 #endif
 
 #include "cpuaddr.h"
@@ -193,17 +200,10 @@
 
 /* ADC ********************************************************************* */
 
-static void Op69M1 (void)
-{
-	ADC8(Immediate8_R());
-}
+iOP8Q (69M1, ADC)
+iOP16Q(69M0, ADC)
 
-static void Op69M0 (void)
-{
-	ADC16(Immediate16_R());
-}
-
-static void Op69Slow (void)
+static S9X_NOINLINE void Op69Slow (OP_ARGS)
 {
 	if (CheckMemory())
 		ADC8(Immediate8Slow_R());
@@ -211,13 +211,13 @@ static void Op69Slow (void)
 		ADC16(Immediate16Slow_R());
 }
 
-rOP8 (65M1,     Direct,                           WRAP_BANK, ADC)
-rOP16(65M0,     Direct,                           WRAP_BANK, ADC16)
+rOP8Q (65M1,     Direct,                           WRAP_BANK, ADC)
+rOP16Q(65M0,     Direct,                           WRAP_BANK, ADC16)
 rOPM (65Slow,   DirectSlow,                       WRAP_BANK, ADC)
 
 rOP8 (75E1,     DirectIndexedXE1,                 WRAP_BANK, ADC)
-rOP8 (75E0M1,   DirectIndexedXE0,                 WRAP_BANK, ADC)
-rOP16(75E0M0,   DirectIndexedXE0,                 WRAP_BANK, ADC16)
+rOP8Q (75E0M1,   DirectIndexedXE0,                 WRAP_BANK, ADC)
+rOP16Q(75E0M0,   DirectIndexedXE0,                 WRAP_BANK, ADC16)
 rOPM (75Slow,   DirectIndexedXSlow,               WRAP_BANK, ADC)
 
 rOP8 (72E1,     DirectIndirectE1,                 WRAP_NONE, ADC)
@@ -245,28 +245,28 @@ rOP8 (77M1,     DirectIndirectIndexedLong,        WRAP_NONE, ADC)
 rOP16(77M0,     DirectIndirectIndexedLong,        WRAP_NONE, ADC16)
 rOPM (77Slow,   DirectIndirectIndexedLongSlow,    WRAP_NONE, ADC)
 
-rOP8 (6DM1,     Absolute,                         WRAP_NONE, ADC)
-rOP16(6DM0,     Absolute,                         WRAP_NONE, ADC16)
+rOP8Q (6DM1,     Absolute,                         WRAP_NONE, ADC)
+rOP16Q(6DM0,     Absolute,                         WRAP_NONE, ADC16)
 rOPM (6DSlow,   AbsoluteSlow,                     WRAP_NONE, ADC)
 
-rOP8 (7DM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, ADC)
-rOP16(7DM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, ADC16)
-rOP8 (7DM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, ADC)
-rOP16(7DM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, ADC16)
+rOP8Q (7DM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, ADC)
+rOP16Q(7DM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, ADC16)
+rOP8Q (7DM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, ADC)
+rOP16Q(7DM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, ADC16)
 rOPM (7DSlow,   AbsoluteIndexedXSlow,             WRAP_NONE, ADC)
 
-rOP8 (79M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, ADC)
-rOP16(79M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, ADC16)
-rOP8 (79M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, ADC)
-rOP16(79M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, ADC16)
+rOP8Q (79M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, ADC)
+rOP16Q(79M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, ADC16)
+rOP8Q (79M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, ADC)
+rOP16Q(79M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, ADC16)
 rOPM (79Slow,   AbsoluteIndexedYSlow,             WRAP_NONE, ADC)
 
-rOP8 (6FM1,     AbsoluteLong,                     WRAP_NONE, ADC)
-rOP16(6FM0,     AbsoluteLong,                     WRAP_NONE, ADC16)
+rOP8Q (6FM1,     AbsoluteLong,                     WRAP_NONE, ADC)
+rOP16Q(6FM0,     AbsoluteLong,                     WRAP_NONE, ADC16)
 rOPM (6FSlow,   AbsoluteLongSlow,                 WRAP_NONE, ADC)
 
-rOP8 (7FM1,     AbsoluteLongIndexedX,             WRAP_NONE, ADC)
-rOP16(7FM0,     AbsoluteLongIndexedX,             WRAP_NONE, ADC16)
+rOP8Q (7FM1,     AbsoluteLongIndexedX,             WRAP_NONE, ADC)
+rOP16Q(7FM0,     AbsoluteLongIndexedX,             WRAP_NONE, ADC16)
 rOPM (7FSlow,   AbsoluteLongIndexedXSlow,         WRAP_NONE, ADC)
 
 rOP8 (63M1,     StackRelative,                    WRAP_NONE, ADC)
@@ -279,19 +279,10 @@ rOPM (73Slow,   StackRelativeIndirectIndexedSlow, WRAP_NONE, ADC)
 
 /* AND ********************************************************************* */
 
-static void Op29M1 (void)
-{
-	Registers.AL &= Immediate8_R();
-	SetZN8(Registers.AL);
-}
+iOP8Q (29M1, AND)
+iOP16Q(29M0, AND)
 
-static void Op29M0 (void)
-{
-	Registers.A.W &= Immediate16_R();
-	SetZN16(Registers.A.W);
-}
-
-static void Op29Slow (void)
+static S9X_NOINLINE void Op29Slow (OP_ARGS)
 {
 	if (CheckMemory())
 	{
@@ -305,13 +296,13 @@ static void Op29Slow (void)
 	}
 }
 
-rOP8 (25M1,     Direct,                           WRAP_BANK, AND)
-rOP16(25M0,     Direct,                           WRAP_BANK, AND16)
+rOP8Q (25M1,     Direct,                           WRAP_BANK, AND)
+rOP16Q(25M0,     Direct,                           WRAP_BANK, AND16)
 rOPM (25Slow,   DirectSlow,                       WRAP_BANK, AND)
 
 rOP8 (35E1,     DirectIndexedXE1,                 WRAP_BANK, AND)
-rOP8 (35E0M1,   DirectIndexedXE0,                 WRAP_BANK, AND)
-rOP16(35E0M0,   DirectIndexedXE0,                 WRAP_BANK, AND16)
+rOP8Q (35E0M1,   DirectIndexedXE0,                 WRAP_BANK, AND)
+rOP16Q(35E0M0,   DirectIndexedXE0,                 WRAP_BANK, AND16)
 rOPM (35Slow,   DirectIndexedXSlow,               WRAP_BANK, AND)
 
 rOP8 (32E1,     DirectIndirectE1,                 WRAP_NONE, AND)
@@ -339,28 +330,28 @@ rOP8 (37M1,     DirectIndirectIndexedLong,        WRAP_NONE, AND)
 rOP16(37M0,     DirectIndirectIndexedLong,        WRAP_NONE, AND16)
 rOPM (37Slow,   DirectIndirectIndexedLongSlow,    WRAP_NONE, AND)
 
-rOP8 (2DM1,     Absolute,                         WRAP_NONE, AND)
-rOP16(2DM0,     Absolute,                         WRAP_NONE, AND16)
+rOP8Q (2DM1,     Absolute,                         WRAP_NONE, AND)
+rOP16Q(2DM0,     Absolute,                         WRAP_NONE, AND16)
 rOPM (2DSlow,   AbsoluteSlow,                     WRAP_NONE, AND)
 
-rOP8 (3DM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, AND)
-rOP16(3DM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, AND16)
-rOP8 (3DM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, AND)
-rOP16(3DM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, AND16)
+rOP8Q (3DM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, AND)
+rOP16Q(3DM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, AND16)
+rOP8Q (3DM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, AND)
+rOP16Q(3DM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, AND16)
 rOPM (3DSlow,   AbsoluteIndexedXSlow,             WRAP_NONE, AND)
 
-rOP8 (39M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, AND)
-rOP16(39M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, AND16)
-rOP8 (39M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, AND)
-rOP16(39M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, AND16)
+rOP8Q (39M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, AND)
+rOP16Q(39M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, AND16)
+rOP8Q (39M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, AND)
+rOP16Q(39M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, AND16)
 rOPM (39Slow,   AbsoluteIndexedYSlow,             WRAP_NONE, AND)
 
-rOP8 (2FM1,     AbsoluteLong,                     WRAP_NONE, AND)
-rOP16(2FM0,     AbsoluteLong,                     WRAP_NONE, AND16)
+rOP8Q (2FM1,     AbsoluteLong,                     WRAP_NONE, AND)
+rOP16Q(2FM0,     AbsoluteLong,                     WRAP_NONE, AND16)
 rOPM (2FSlow,   AbsoluteLongSlow,                 WRAP_NONE, AND)
 
-rOP8 (3FM1,     AbsoluteLongIndexedX,             WRAP_NONE, AND)
-rOP16(3FM0,     AbsoluteLongIndexedX,             WRAP_NONE, AND16)
+rOP8Q (3FM1,     AbsoluteLongIndexedX,             WRAP_NONE, AND)
+rOP16Q(3FM0,     AbsoluteLongIndexedX,             WRAP_NONE, AND16)
 rOPM (3FSlow,   AbsoluteLongIndexedXSlow,         WRAP_NONE, AND)
 
 rOP8 (23M1,     StackRelative,                    WRAP_NONE, AND)
@@ -373,23 +364,23 @@ rOPM (33Slow,   StackRelativeIndirectIndexedSlow, WRAP_NONE, AND)
 
 /* ASL ********************************************************************* */
 
-static void Op0AM1 (void)
+static void Op0AM1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	ICPU._Carry = (Registers.AL & 0x80) != 0;
 	Registers.AL <<= 1;
 	SetZN8(Registers.AL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op0AM0 (void)
+static void Op0AM0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	ICPU._Carry = (Registers.AH & 0x80) != 0;
 	Registers.A.W <<= 1;
 	SetZN16(Registers.A.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op0ASlow (void)
+static S9X_NOINLINE void Op0ASlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -428,17 +419,17 @@ mOPM (1ESlow,   AbsoluteIndexedXSlow,             WRAP_NONE, ASL)
 
 /* BIT ********************************************************************* */
 
-static void Op89M1 (void)
+static void Op89M1 (OP_ARGS)
 {
 	ICPU._Zero = Registers.AL & Immediate8_R();
 }
 
-static void Op89M0 (void)
+static void Op89M0 (OP_ARGS)
 {
 	ICPU._Zero = (Registers.A.W & Immediate16_R()) != 0;
 }
 
-static void Op89Slow (void)
+static S9X_NOINLINE void Op89Slow (OP_ARGS)
 {
 	if (CheckMemory())
 		ICPU._Zero = Registers.AL & Immediate8Slow_R();
@@ -446,46 +437,31 @@ static void Op89Slow (void)
 		ICPU._Zero = (Registers.A.W & Immediate16Slow_R()) != 0;
 }
 
-rOP8 (24M1,     Direct,                           WRAP_BANK, BIT)
-rOP16(24M0,     Direct,                           WRAP_BANK, BIT16)
+rOP8Q (24M1,     Direct,                           WRAP_BANK, BIT)
+rOP16Q(24M0,     Direct,                           WRAP_BANK, BIT16)
 rOPM (24Slow,   DirectSlow,                       WRAP_BANK, BIT)
 
 rOP8 (34E1,     DirectIndexedXE1,                 WRAP_BANK, BIT)
-rOP8 (34E0M1,   DirectIndexedXE0,                 WRAP_BANK, BIT)
-rOP16(34E0M0,   DirectIndexedXE0,                 WRAP_BANK, BIT16)
+rOP8Q (34E0M1,   DirectIndexedXE0,                 WRAP_BANK, BIT)
+rOP16Q(34E0M0,   DirectIndexedXE0,                 WRAP_BANK, BIT16)
 rOPM (34Slow,   DirectIndexedXSlow,               WRAP_BANK, BIT)
 
-rOP8 (2CM1,     Absolute,                         WRAP_NONE, BIT)
-rOP16(2CM0,     Absolute,                         WRAP_NONE, BIT16)
+rOP8Q (2CM1,     Absolute,                         WRAP_NONE, BIT)
+rOP16Q(2CM0,     Absolute,                         WRAP_NONE, BIT16)
 rOPM (2CSlow,   AbsoluteSlow,                     WRAP_NONE, BIT)
 
-rOP8 (3CM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, BIT)
-rOP16(3CM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, BIT16)
-rOP8 (3CM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, BIT)
-rOP16(3CM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, BIT16)
+rOP8Q (3CM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, BIT)
+rOP16Q(3CM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, BIT16)
+rOP8Q (3CM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, BIT)
+rOP16Q(3CM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, BIT16)
 rOPM (3CSlow,   AbsoluteIndexedXSlow,             WRAP_NONE, BIT)
 
 /* CMP ********************************************************************* */
 
-static void OpC9M1 (void)
-{
-	int16_t Int16;
+iOP8Q (C9M1, CMP)
+iOP16Q(C9M0, CMP)
 
-	Int16 = (int16_t) Registers.AL - (int16_t) Immediate8_R();
-	ICPU._Carry = Int16 >= 0;
-	SetZN8((uint8_t) Int16);
-}
-
-static void OpC9M0 (void)
-{
-	int32_t Int32;
-
-	Int32 = (int32_t) Registers.A.W - (int32_t) Immediate16_R();
-	ICPU._Carry = Int32 >= 0;
-	SetZN16((uint16_t) Int32);
-}
-
-static void OpC9Slow (void)
+static S9X_NOINLINE void OpC9Slow (OP_ARGS)
 {
 	if (CheckMemory())
 	{
@@ -501,13 +477,13 @@ static void OpC9Slow (void)
 	}
 }
 
-rOP8 (C5M1,     Direct,                           WRAP_BANK, CMP)
-rOP16(C5M0,     Direct,                           WRAP_BANK, CMP16)
+rOP8Q (C5M1,     Direct,                           WRAP_BANK, CMP)
+rOP16Q(C5M0,     Direct,                           WRAP_BANK, CMP16)
 rOPM (C5Slow,   DirectSlow,                       WRAP_BANK, CMP)
 
 rOP8 (D5E1,     DirectIndexedXE1,                 WRAP_BANK, CMP)
-rOP8 (D5E0M1,   DirectIndexedXE0,                 WRAP_BANK, CMP)
-rOP16(D5E0M0,   DirectIndexedXE0,                 WRAP_BANK, CMP16)
+rOP8Q (D5E0M1,   DirectIndexedXE0,                 WRAP_BANK, CMP)
+rOP16Q(D5E0M0,   DirectIndexedXE0,                 WRAP_BANK, CMP16)
 rOPM (D5Slow,   DirectIndexedXSlow,               WRAP_BANK, CMP)
 
 rOP8 (D2E1,     DirectIndirectE1,                 WRAP_NONE, CMP)
@@ -535,28 +511,28 @@ rOP8 (D7M1,     DirectIndirectIndexedLong,        WRAP_NONE, CMP)
 rOP16(D7M0,     DirectIndirectIndexedLong,        WRAP_NONE, CMP16)
 rOPM (D7Slow,   DirectIndirectIndexedLongSlow,    WRAP_NONE, CMP)
 
-rOP8 (CDM1,     Absolute,                         WRAP_NONE, CMP)
-rOP16(CDM0,     Absolute,                         WRAP_NONE, CMP16)
+rOP8Q (CDM1,     Absolute,                         WRAP_NONE, CMP)
+rOP16Q(CDM0,     Absolute,                         WRAP_NONE, CMP16)
 rOPM (CDSlow,   AbsoluteSlow,                     WRAP_NONE, CMP)
 
-rOP8 (DDM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, CMP)
-rOP16(DDM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, CMP16)
-rOP8 (DDM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, CMP)
-rOP16(DDM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, CMP16)
+rOP8Q (DDM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, CMP)
+rOP16Q(DDM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, CMP16)
+rOP8Q (DDM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, CMP)
+rOP16Q(DDM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, CMP16)
 rOPM (DDSlow,   AbsoluteIndexedXSlow,             WRAP_NONE, CMP)
 
-rOP8 (D9M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, CMP)
-rOP16(D9M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, CMP16)
-rOP8 (D9M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, CMP)
-rOP16(D9M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, CMP16)
+rOP8Q (D9M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, CMP)
+rOP16Q(D9M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, CMP16)
+rOP8Q (D9M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, CMP)
+rOP16Q(D9M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, CMP16)
 rOPM (D9Slow,   AbsoluteIndexedYSlow,             WRAP_NONE, CMP)
 
-rOP8 (CFM1,     AbsoluteLong,                     WRAP_NONE, CMP)
-rOP16(CFM0,     AbsoluteLong,                     WRAP_NONE, CMP16)
+rOP8Q (CFM1,     AbsoluteLong,                     WRAP_NONE, CMP)
+rOP16Q(CFM0,     AbsoluteLong,                     WRAP_NONE, CMP16)
 rOPM (CFSlow,   AbsoluteLongSlow,                 WRAP_NONE, CMP)
 
-rOP8 (DFM1,     AbsoluteLongIndexedX,             WRAP_NONE, CMP)
-rOP16(DFM0,     AbsoluteLongIndexedX,             WRAP_NONE, CMP16)
+rOP8Q (DFM1,     AbsoluteLongIndexedX,             WRAP_NONE, CMP)
+rOP16Q(DFM0,     AbsoluteLongIndexedX,             WRAP_NONE, CMP16)
 rOPM (DFSlow,   AbsoluteLongIndexedXSlow,         WRAP_NONE, CMP)
 
 rOP8 (C3M1,     StackRelative,                    WRAP_NONE, CMP)
@@ -569,21 +545,10 @@ rOPM (D3Slow,   StackRelativeIndirectIndexedSlow, WRAP_NONE, CMP)
 
 /* CPX ********************************************************************* */
 
-static void OpE0X1 (void)
-{
-	int16_t	Int16 = (int16_t) Registers.XL - (int16_t) Immediate8_R();
-	ICPU._Carry = Int16 >= 0;
-	SetZN8((uint8_t) Int16);
-}
+iOP8Q (E0X1, CPX)
+iOP16Q(E0X0, CPX)
 
-static void OpE0X0 (void)
-{
-	int32_t	Int32 = (int32_t) Registers.X.W - (int32_t) Immediate16_R();
-	ICPU._Carry = Int32 >= 0;
-	SetZN16((uint16_t) Int32);
-}
-
-static void OpE0Slow (void)
+static S9X_NOINLINE void OpE0Slow (OP_ARGS)
 {
 	if (CheckIndex())
 	{
@@ -599,31 +564,20 @@ static void OpE0Slow (void)
 	}
 }
 
-rOP8 (E4X1,     Direct,                           WRAP_BANK, CPX)
-rOP16(E4X0,     Direct,                           WRAP_BANK, CPX16)
+rOP8Q (E4X1,     Direct,                           WRAP_BANK, CPX)
+rOP16Q(E4X0,     Direct,                           WRAP_BANK, CPX16)
 rOPX (E4Slow,   DirectSlow,                       WRAP_BANK, CPX)
 
-rOP8 (ECX1,     Absolute,                         WRAP_NONE, CPX)
-rOP16(ECX0,     Absolute,                         WRAP_NONE, CPX16)
+rOP8Q (ECX1,     Absolute,                         WRAP_NONE, CPX)
+rOP16Q(ECX0,     Absolute,                         WRAP_NONE, CPX16)
 rOPX (ECSlow,   AbsoluteSlow,                     WRAP_NONE, CPX)
 
 /* CPY ********************************************************************* */
 
-static void OpC0X1 (void)
-{
-	int16_t	Int16 = (int16_t) Registers.YL - (int16_t) Immediate8_R();
-	ICPU._Carry = Int16 >= 0;
-	SetZN8((uint8_t) Int16);
-}
+iOP8Q (C0X1, CPY)
+iOP16Q(C0X0, CPY)
 
-static void OpC0X0 (void)
-{
-	int32_t	Int32 = (int32_t) Registers.Y.W - (int32_t) Immediate16_R();
-	ICPU._Carry = Int32 >= 0;
-	SetZN16((uint16_t) Int32);
-}
-
-static void OpC0Slow (void)
+static S9X_NOINLINE void OpC0Slow (OP_ARGS)
 {
 	if (CheckIndex())
 	{
@@ -639,31 +593,31 @@ static void OpC0Slow (void)
 	}
 }
 
-rOP8 (C4X1,     Direct,                           WRAP_BANK, CPY)
-rOP16(C4X0,     Direct,                           WRAP_BANK, CPY16)
+rOP8Q (C4X1,     Direct,                           WRAP_BANK, CPY)
+rOP16Q(C4X0,     Direct,                           WRAP_BANK, CPY16)
 rOPX (C4Slow,   DirectSlow,                       WRAP_BANK, CPY)
 
-rOP8 (CCX1,     Absolute,                         WRAP_NONE, CPY)
-rOP16(CCX0,     Absolute,                         WRAP_NONE, CPY16)
+rOP8Q (CCX1,     Absolute,                         WRAP_NONE, CPY)
+rOP16Q(CCX0,     Absolute,                         WRAP_NONE, CPY16)
 rOPX (CCSlow,   AbsoluteSlow,                     WRAP_NONE, CPY)
 
 /* DEC ********************************************************************* */
 
-static void Op3AM1 (void)
+static void Op3AM1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.AL--;
 	SetZN8(Registers.AL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op3AM0 (void)
+static void Op3AM0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.A.W--;
 	SetZN16(Registers.A.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op3ASlow (void)
+static S9X_NOINLINE void Op3ASlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -679,8 +633,8 @@ static void Op3ASlow (void)
 	}
 }
 
-mOP8 (C6M1,     Direct,                           WRAP_BANK, DEC)
-mOP16(C6M0,     Direct,                           WRAP_BANK, DEC)
+mOP8Q (C6M1,     Direct,                           WRAP_BANK, DEC)
+mOP16Q(C6M0,     Direct,                           WRAP_BANK, DEC)
 mOPM (C6Slow,   DirectSlow,                       WRAP_BANK, DEC)
 
 mOP8 (D6E1,     DirectIndexedXE1,                 WRAP_BANK, DEC)
@@ -688,8 +642,8 @@ mOP8 (D6E0M1,   DirectIndexedXE0,                 WRAP_BANK, DEC)
 mOP16(D6E0M0,   DirectIndexedXE0,                 WRAP_BANK, DEC)
 mOPM (D6Slow,   DirectIndexedXSlow,               WRAP_BANK, DEC)
 
-mOP8 (CEM1,     Absolute,                         WRAP_NONE, DEC)
-mOP16(CEM0,     Absolute,                         WRAP_NONE, DEC)
+mOP8Q (CEM1,     Absolute,                         WRAP_NONE, DEC)
+mOP16Q(CEM0,     Absolute,                         WRAP_NONE, DEC)
 mOPM (CESlow,   AbsoluteSlow,                     WRAP_NONE, DEC)
 
 mOP8 (DEM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, DEC)
@@ -700,19 +654,10 @@ mOPM (DESlow,   AbsoluteIndexedXSlow,             WRAP_NONE, DEC)
 
 /* EOR ********************************************************************* */
 
-static void Op49M1 (void)
-{
-	Registers.AL ^= Immediate8_R();
-	SetZN8(Registers.AL);
-}
+iOP8Q (49M1, EOR)
+iOP16Q(49M0, EOR)
 
-static void Op49M0 (void)
-{
-	Registers.A.W ^= Immediate16_R();
-	SetZN16(Registers.A.W);
-}
-
-static void Op49Slow (void)
+static S9X_NOINLINE void Op49Slow (OP_ARGS)
 {
 	if (CheckMemory())
 	{
@@ -726,13 +671,13 @@ static void Op49Slow (void)
 	}
 }
 
-rOP8 (45M1,     Direct,                           WRAP_BANK, EOR)
-rOP16(45M0,     Direct,                           WRAP_BANK, EOR16)
+rOP8Q (45M1,     Direct,                           WRAP_BANK, EOR)
+rOP16Q(45M0,     Direct,                           WRAP_BANK, EOR16)
 rOPM (45Slow,   DirectSlow,                       WRAP_BANK, EOR)
 
 rOP8 (55E1,     DirectIndexedXE1,                 WRAP_BANK, EOR)
-rOP8 (55E0M1,   DirectIndexedXE0,                 WRAP_BANK, EOR)
-rOP16(55E0M0,   DirectIndexedXE0,                 WRAP_BANK, EOR16)
+rOP8Q (55E0M1,   DirectIndexedXE0,                 WRAP_BANK, EOR)
+rOP16Q(55E0M0,   DirectIndexedXE0,                 WRAP_BANK, EOR16)
 rOPM (55Slow,   DirectIndexedXSlow,               WRAP_BANK, EOR)
 
 rOP8 (52E1,     DirectIndirectE1,                 WRAP_NONE, EOR)
@@ -760,28 +705,28 @@ rOP8 (57M1,     DirectIndirectIndexedLong,        WRAP_NONE, EOR)
 rOP16(57M0,     DirectIndirectIndexedLong,        WRAP_NONE, EOR16)
 rOPM (57Slow,   DirectIndirectIndexedLongSlow,    WRAP_NONE, EOR)
 
-rOP8 (4DM1,     Absolute,                         WRAP_NONE, EOR)
-rOP16(4DM0,     Absolute,                         WRAP_NONE, EOR16)
+rOP8Q (4DM1,     Absolute,                         WRAP_NONE, EOR)
+rOP16Q(4DM0,     Absolute,                         WRAP_NONE, EOR16)
 rOPM (4DSlow,   AbsoluteSlow,                     WRAP_NONE, EOR)
 
-rOP8 (5DM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, EOR)
-rOP16(5DM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, EOR16)
-rOP8 (5DM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, EOR)
-rOP16(5DM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, EOR16)
+rOP8Q (5DM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, EOR)
+rOP16Q(5DM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, EOR16)
+rOP8Q (5DM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, EOR)
+rOP16Q(5DM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, EOR16)
 rOPM (5DSlow,   AbsoluteIndexedXSlow,             WRAP_NONE, EOR)
 
-rOP8 (59M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, EOR)
-rOP16(59M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, EOR16)
-rOP8 (59M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, EOR)
-rOP16(59M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, EOR16)
+rOP8Q (59M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, EOR)
+rOP16Q(59M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, EOR16)
+rOP8Q (59M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, EOR)
+rOP16Q(59M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, EOR16)
 rOPM (59Slow,   AbsoluteIndexedYSlow,             WRAP_NONE, EOR)
 
-rOP8 (4FM1,     AbsoluteLong,                     WRAP_NONE, EOR)
-rOP16(4FM0,     AbsoluteLong,                     WRAP_NONE, EOR16)
+rOP8Q (4FM1,     AbsoluteLong,                     WRAP_NONE, EOR)
+rOP16Q(4FM0,     AbsoluteLong,                     WRAP_NONE, EOR16)
 rOPM (4FSlow,   AbsoluteLongSlow,                 WRAP_NONE, EOR)
 
-rOP8 (5FM1,     AbsoluteLongIndexedX,             WRAP_NONE, EOR)
-rOP16(5FM0,     AbsoluteLongIndexedX,             WRAP_NONE, EOR16)
+rOP8Q (5FM1,     AbsoluteLongIndexedX,             WRAP_NONE, EOR)
+rOP16Q(5FM0,     AbsoluteLongIndexedX,             WRAP_NONE, EOR16)
 rOPM (5FSlow,   AbsoluteLongIndexedXSlow,         WRAP_NONE, EOR)
 
 rOP8 (43M1,     StackRelative,                    WRAP_NONE, EOR)
@@ -794,21 +739,21 @@ rOPM (53Slow,   StackRelativeIndirectIndexedSlow, WRAP_NONE, EOR)
 
 /* INC ********************************************************************* */
 
-static void Op1AM1 (void)
+static void Op1AM1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.AL++;
 	SetZN8(Registers.AL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op1AM0 (void)
+static void Op1AM0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.A.W++;
 	SetZN16(Registers.A.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op1ASlow (void)
+static S9X_NOINLINE void Op1ASlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -824,8 +769,8 @@ static void Op1ASlow (void)
 	}
 }
 
-mOP8 (E6M1,     Direct,                           WRAP_BANK, INC)
-mOP16(E6M0,     Direct,                           WRAP_BANK, INC)
+mOP8Q (E6M1,     Direct,                           WRAP_BANK, INC)
+mOP16Q(E6M0,     Direct,                           WRAP_BANK, INC)
 mOPM (E6Slow,   DirectSlow,                       WRAP_BANK, INC)
 
 mOP8 (F6E1,     DirectIndexedXE1,                 WRAP_BANK, INC)
@@ -833,8 +778,8 @@ mOP8 (F6E0M1,   DirectIndexedXE0,                 WRAP_BANK, INC)
 mOP16(F6E0M0,   DirectIndexedXE0,                 WRAP_BANK, INC)
 mOPM (F6Slow,   DirectIndexedXSlow,               WRAP_BANK, INC)
 
-mOP8 (EEM1,     Absolute,                         WRAP_NONE, INC)
-mOP16(EEM0,     Absolute,                         WRAP_NONE, INC)
+mOP8Q (EEM1,     Absolute,                         WRAP_NONE, INC)
+mOP16Q(EEM0,     Absolute,                         WRAP_NONE, INC)
 mOPM (EESlow,   AbsoluteSlow,                     WRAP_NONE, INC)
 
 mOP8 (FEM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, INC)
@@ -845,19 +790,10 @@ mOPM (FESlow,   AbsoluteIndexedXSlow,             WRAP_NONE, INC)
 
 /* LDA ********************************************************************* */
 
-static void OpA9M1 (void)
-{
-	Registers.AL = Immediate8_R();
-	SetZN8(Registers.AL);
-}
+iOP8Q (A9M1, LDA)
+iOP16Q(A9M0, LDA)
 
-static void OpA9M0 (void)
-{
-	Registers.A.W = Immediate16_R();
-	SetZN16(Registers.A.W);
-}
-
-static void OpA9Slow (void)
+static S9X_NOINLINE void OpA9Slow (OP_ARGS)
 {
 	if (CheckMemory())
 	{
@@ -871,13 +807,13 @@ static void OpA9Slow (void)
 	}
 }
 
-rOP8 (A5M1,     Direct,                           WRAP_BANK, LDA)
-rOP16(A5M0,     Direct,                           WRAP_BANK, LDA16)
+rOP8Q (A5M1,     Direct,                           WRAP_BANK, LDA)
+rOP16Q(A5M0,     Direct,                           WRAP_BANK, LDA16)
 rOPM (A5Slow,   DirectSlow,                       WRAP_BANK, LDA)
 
 rOP8 (B5E1,     DirectIndexedXE1,                 WRAP_BANK, LDA)
-rOP8 (B5E0M1,   DirectIndexedXE0,                 WRAP_BANK, LDA)
-rOP16(B5E0M0,   DirectIndexedXE0,                 WRAP_BANK, LDA16)
+rOP8Q (B5E0M1,   DirectIndexedXE0,                 WRAP_BANK, LDA)
+rOP16Q(B5E0M0,   DirectIndexedXE0,                 WRAP_BANK, LDA16)
 rOPM (B5Slow,   DirectIndexedXSlow,               WRAP_BANK, LDA)
 
 rOP8 (B2E1,     DirectIndirectE1,                 WRAP_NONE, LDA)
@@ -905,28 +841,28 @@ rOP8 (B7M1,     DirectIndirectIndexedLong,        WRAP_NONE, LDA)
 rOP16(B7M0,     DirectIndirectIndexedLong,        WRAP_NONE, LDA16)
 rOPM (B7Slow,   DirectIndirectIndexedLongSlow,    WRAP_NONE, LDA)
 
-rOP8 (ADM1,     Absolute,                         WRAP_NONE, LDA)
-rOP16(ADM0,     Absolute,                         WRAP_NONE, LDA16)
+rOP8Q (ADM1,     Absolute,                         WRAP_NONE, LDA)
+rOP16Q(ADM0,     Absolute,                         WRAP_NONE, LDA16)
 rOPM (ADSlow,   AbsoluteSlow,                     WRAP_NONE, LDA)
 
-rOP8 (BDM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, LDA)
-rOP16(BDM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, LDA16)
-rOP8 (BDM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, LDA)
-rOP16(BDM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, LDA16)
+rOP8Q (BDM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, LDA)
+rOP16Q(BDM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, LDA16)
+rOP8Q (BDM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, LDA)
+rOP16Q(BDM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, LDA16)
 rOPM (BDSlow,   AbsoluteIndexedXSlow,             WRAP_NONE, LDA)
 
-rOP8 (B9M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, LDA)
-rOP16(B9M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, LDA16)
-rOP8 (B9M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, LDA)
-rOP16(B9M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, LDA16)
+rOP8Q (B9M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, LDA)
+rOP16Q(B9M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, LDA16)
+rOP8Q (B9M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, LDA)
+rOP16Q(B9M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, LDA16)
 rOPM (B9Slow,   AbsoluteIndexedYSlow,             WRAP_NONE, LDA)
 
-rOP8 (AFM1,     AbsoluteLong,                     WRAP_NONE, LDA)
-rOP16(AFM0,     AbsoluteLong,                     WRAP_NONE, LDA16)
+rOP8Q (AFM1,     AbsoluteLong,                     WRAP_NONE, LDA)
+rOP16Q(AFM0,     AbsoluteLong,                     WRAP_NONE, LDA16)
 rOPM (AFSlow,   AbsoluteLongSlow,                 WRAP_NONE, LDA)
 
-rOP8 (BFM1,     AbsoluteLongIndexedX,             WRAP_NONE, LDA)
-rOP16(BFM0,     AbsoluteLongIndexedX,             WRAP_NONE, LDA16)
+rOP8Q (BFM1,     AbsoluteLongIndexedX,             WRAP_NONE, LDA)
+rOP16Q(BFM0,     AbsoluteLongIndexedX,             WRAP_NONE, LDA16)
 rOPM (BFSlow,   AbsoluteLongIndexedXSlow,         WRAP_NONE, LDA)
 
 rOP8 (A3M1,     StackRelative,                    WRAP_NONE, LDA)
@@ -939,19 +875,10 @@ rOPM (B3Slow,   StackRelativeIndirectIndexedSlow, WRAP_NONE, LDA)
 
 /* LDX ********************************************************************* */
 
-static void OpA2X1 (void)
-{
-	Registers.XL = Immediate8_R();
-	SetZN8(Registers.XL);
-}
+iOP8Q (A2X1, LDX)
+iOP16Q(A2X0, LDX)
 
-static void OpA2X0 (void)
-{
-	Registers.X.W = Immediate16_R();
-	SetZN16(Registers.X.W);
-}
-
-static void OpA2Slow (void)
+static S9X_NOINLINE void OpA2Slow (OP_ARGS)
 {
 	if (CheckIndex())
 	{
@@ -965,8 +892,8 @@ static void OpA2Slow (void)
 	}
 }
 
-rOP8 (A6X1,     Direct,                           WRAP_BANK, LDX)
-rOP16(A6X0,     Direct,                           WRAP_BANK, LDX16)
+rOP8Q (A6X1,     Direct,                           WRAP_BANK, LDX)
+rOP16Q(A6X0,     Direct,                           WRAP_BANK, LDX16)
 rOPX (A6Slow,   DirectSlow,                       WRAP_BANK, LDX)
 
 rOP8 (B6E1,     DirectIndexedYE1,                 WRAP_BANK, LDX)
@@ -974,29 +901,20 @@ rOP8 (B6E0X1,   DirectIndexedYE0,                 WRAP_BANK, LDX)
 rOP16(B6E0X0,   DirectIndexedYE0,                 WRAP_BANK, LDX16)
 rOPX (B6Slow,   DirectIndexedYSlow,               WRAP_BANK, LDX)
 
-rOP8 (AEX1,     Absolute,                         WRAP_BANK, LDX)
-rOP16(AEX0,     Absolute,                         WRAP_BANK, LDX16)
+rOP8Q (AEX1,     Absolute,                         WRAP_BANK, LDX)
+rOP16Q(AEX0,     Absolute,                         WRAP_BANK, LDX16)
 rOPX (AESlow,   AbsoluteSlow,                     WRAP_BANK, LDX)
 
-rOP8 (BEX1,     AbsoluteIndexedYX1,               WRAP_BANK, LDX)
-rOP16(BEX0,     AbsoluteIndexedYX0,               WRAP_BANK, LDX16)
+rOP8Q (BEX1,     AbsoluteIndexedYX1,               WRAP_BANK, LDX)
+rOP16Q(BEX0,     AbsoluteIndexedYX0,               WRAP_BANK, LDX16)
 rOPX (BESlow,   AbsoluteIndexedYSlow,             WRAP_BANK, LDX)
 
 /* LDY ********************************************************************* */
 
-static void OpA0X1 (void)
-{
-	Registers.YL = Immediate8_R();
-	SetZN8(Registers.YL);
-}
+iOP8Q (A0X1, LDY)
+iOP16Q(A0X0, LDY)
 
-static void OpA0X0 (void)
-{
-	Registers.Y.W = Immediate16_R();
-	SetZN16(Registers.Y.W);
-}
-
-static void OpA0Slow (void)
+static S9X_NOINLINE void OpA0Slow (OP_ARGS)
 {
 	if (CheckIndex())
 	{
@@ -1010,42 +928,42 @@ static void OpA0Slow (void)
 	}
 }
 
-rOP8 (A4X1,     Direct,                           WRAP_BANK, LDY)
-rOP16(A4X0,     Direct,                           WRAP_BANK, LDY16)
+rOP8Q (A4X1,     Direct,                           WRAP_BANK, LDY)
+rOP16Q(A4X0,     Direct,                           WRAP_BANK, LDY16)
 rOPX (A4Slow,   DirectSlow,                       WRAP_BANK, LDY)
 
 rOP8 (B4E1,     DirectIndexedXE1,                 WRAP_BANK, LDY)
-rOP8 (B4E0X1,   DirectIndexedXE0,                 WRAP_BANK, LDY)
-rOP16(B4E0X0,   DirectIndexedXE0,                 WRAP_BANK, LDY16)
+rOP8Q (B4E0X1,   DirectIndexedXE0,                 WRAP_BANK, LDY)
+rOP16Q(B4E0X0,   DirectIndexedXE0,                 WRAP_BANK, LDY16)
 rOPX (B4Slow,   DirectIndexedXSlow,               WRAP_BANK, LDY)
 
-rOP8 (ACX1,     Absolute,                         WRAP_BANK, LDY)
-rOP16(ACX0,     Absolute,                         WRAP_BANK, LDY16)
+rOP8Q (ACX1,     Absolute,                         WRAP_BANK, LDY)
+rOP16Q(ACX0,     Absolute,                         WRAP_BANK, LDY16)
 rOPX (ACSlow,   AbsoluteSlow,                     WRAP_BANK, LDY)
 
-rOP8 (BCX1,     AbsoluteIndexedXX1,               WRAP_BANK, LDY)
-rOP16(BCX0,     AbsoluteIndexedXX0,               WRAP_BANK, LDY16)
+rOP8Q (BCX1,     AbsoluteIndexedXX1,               WRAP_BANK, LDY)
+rOP16Q(BCX0,     AbsoluteIndexedXX0,               WRAP_BANK, LDY16)
 rOPX (BCSlow,   AbsoluteIndexedXSlow,             WRAP_BANK, LDY)
 
 /* LSR ********************************************************************* */
 
-static void Op4AM1 (void)
+static void Op4AM1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	ICPU._Carry = Registers.AL & 1;
 	Registers.AL >>= 1;
 	SetZN8(Registers.AL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op4AM0 (void)
+static void Op4AM0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	ICPU._Carry = Registers.A.W & 1;
 	Registers.A.W >>= 1;
 	SetZN16(Registers.A.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op4ASlow (void)
+static S9X_NOINLINE void Op4ASlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -1084,19 +1002,10 @@ mOPM (5ESlow,   AbsoluteIndexedXSlow,             WRAP_NONE, LSR)
 
 /* ORA ********************************************************************* */
 
-static void Op09M1 (void)
-{
-	Registers.AL |= Immediate8_R();
-	SetZN8(Registers.AL);
-}
+iOP8Q (09M1, ORA)
+iOP16Q(09M0, ORA)
 
-static void Op09M0 (void)
-{
-	Registers.A.W |= Immediate16_R();
-	SetZN16(Registers.A.W);
-}
-
-static void Op09Slow (void)
+static S9X_NOINLINE void Op09Slow (OP_ARGS)
 {
 	if (CheckMemory())
 	{
@@ -1110,13 +1019,13 @@ static void Op09Slow (void)
 	}
 }
 
-rOP8 (05M1,     Direct,                           WRAP_BANK, ORA)
-rOP16(05M0,     Direct,                           WRAP_BANK, ORA16)
+rOP8Q (05M1,     Direct,                           WRAP_BANK, ORA)
+rOP16Q(05M0,     Direct,                           WRAP_BANK, ORA16)
 rOPM (05Slow,   DirectSlow,                       WRAP_BANK, ORA)
 
 rOP8 (15E1,     DirectIndexedXE1,                 WRAP_BANK, ORA)
-rOP8 (15E0M1,   DirectIndexedXE0,                 WRAP_BANK, ORA)
-rOP16(15E0M0,   DirectIndexedXE0,                 WRAP_BANK, ORA16)
+rOP8Q (15E0M1,   DirectIndexedXE0,                 WRAP_BANK, ORA)
+rOP16Q(15E0M0,   DirectIndexedXE0,                 WRAP_BANK, ORA16)
 rOPM (15Slow,   DirectIndexedXSlow,               WRAP_BANK, ORA)
 
 rOP8 (12E1,     DirectIndirectE1,                 WRAP_NONE, ORA)
@@ -1144,28 +1053,28 @@ rOP8 (17M1,     DirectIndirectIndexedLong,        WRAP_NONE, ORA)
 rOP16(17M0,     DirectIndirectIndexedLong,        WRAP_NONE, ORA16)
 rOPM (17Slow,   DirectIndirectIndexedLongSlow,    WRAP_NONE, ORA)
 
-rOP8 (0DM1,     Absolute,                         WRAP_NONE, ORA)
-rOP16(0DM0,     Absolute,                         WRAP_NONE, ORA16)
+rOP8Q (0DM1,     Absolute,                         WRAP_NONE, ORA)
+rOP16Q(0DM0,     Absolute,                         WRAP_NONE, ORA16)
 rOPM (0DSlow,   AbsoluteSlow,                     WRAP_NONE, ORA)
 
-rOP8 (1DM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, ORA)
-rOP16(1DM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, ORA16)
-rOP8 (1DM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, ORA)
-rOP16(1DM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, ORA16)
+rOP8Q (1DM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, ORA)
+rOP16Q(1DM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, ORA16)
+rOP8Q (1DM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, ORA)
+rOP16Q(1DM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, ORA16)
 rOPM (1DSlow,   AbsoluteIndexedXSlow,             WRAP_NONE, ORA)
 
-rOP8 (19M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, ORA)
-rOP16(19M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, ORA16)
-rOP8 (19M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, ORA)
-rOP16(19M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, ORA16)
+rOP8Q (19M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, ORA)
+rOP16Q(19M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, ORA16)
+rOP8Q (19M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, ORA)
+rOP16Q(19M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, ORA16)
 rOPM (19Slow,   AbsoluteIndexedYSlow,             WRAP_NONE, ORA)
 
-rOP8 (0FM1,     AbsoluteLong,                     WRAP_NONE, ORA)
-rOP16(0FM0,     AbsoluteLong,                     WRAP_NONE, ORA16)
+rOP8Q (0FM1,     AbsoluteLong,                     WRAP_NONE, ORA)
+rOP16Q(0FM0,     AbsoluteLong,                     WRAP_NONE, ORA16)
 rOPM (0FSlow,   AbsoluteLongSlow,                 WRAP_NONE, ORA)
 
-rOP8 (1FM1,     AbsoluteLongIndexedX,             WRAP_NONE, ORA)
-rOP16(1FM0,     AbsoluteLongIndexedX,             WRAP_NONE, ORA16)
+rOP8Q (1FM1,     AbsoluteLongIndexedX,             WRAP_NONE, ORA)
+rOP16Q(1FM0,     AbsoluteLongIndexedX,             WRAP_NONE, ORA16)
 rOPM (1FSlow,   AbsoluteLongIndexedXSlow,         WRAP_NONE, ORA)
 
 rOP8 (03M1,     StackRelative,                    WRAP_NONE, ORA)
@@ -1178,7 +1087,7 @@ rOPM (13Slow,   StackRelativeIndirectIndexedSlow, WRAP_NONE, ORA)
 
 /* ROL ********************************************************************* */
 
-static void Op2AM1 (void)
+static void Op2AM1 (OP_ARGS)
 {
 	uint16_t w;
 	AddCycles(ONE_CYCLE);
@@ -1188,7 +1097,7 @@ static void Op2AM1 (void)
 	SetZN8(Registers.AL);
 }
 
-static void Op2AM0 (void)
+static void Op2AM0 (OP_ARGS)
 {
 	uint32_t w;
 	AddCycles(ONE_CYCLE);
@@ -1198,7 +1107,7 @@ static void Op2AM0 (void)
 	SetZN16(Registers.A.W);
 }
 
-static void Op2ASlow (void)
+static S9X_NOINLINE void Op2ASlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -1239,7 +1148,7 @@ mOPM (3ESlow,   AbsoluteIndexedXSlow,             WRAP_NONE, ROL)
 
 /* ROR ********************************************************************* */
 
-static void Op6AM1 (void)
+static void Op6AM1 (OP_ARGS)
 {
 	uint16_t w;
 	AddCycles(ONE_CYCLE);
@@ -1250,7 +1159,7 @@ static void Op6AM1 (void)
 	SetZN8(Registers.AL);
 }
 
-static void Op6AM0 (void)
+static void Op6AM0 (OP_ARGS)
 {
 	uint32_t w;
 	AddCycles(ONE_CYCLE);
@@ -1261,7 +1170,7 @@ static void Op6AM0 (void)
 	SetZN16(Registers.A.W);
 }
 
-static void Op6ASlow (void)
+static S9X_NOINLINE void Op6ASlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -1304,17 +1213,10 @@ mOPM (7ESlow,   AbsoluteIndexedXSlow,             WRAP_NONE, ROR)
 
 /* SBC ********************************************************************* */
 
-static void OpE9M1 (void)
-{
-	SBC8(Immediate8_R());
-}
+iOP8Q (E9M1, SBC)
+iOP16Q(E9M0, SBC)
 
-static void OpE9M0 (void)
-{
-	SBC16(Immediate16_R());
-}
-
-static void OpE9Slow (void)
+static S9X_NOINLINE void OpE9Slow (OP_ARGS)
 {
 	if (CheckMemory())
 		SBC8(Immediate8Slow_R());
@@ -1322,13 +1224,13 @@ static void OpE9Slow (void)
 		SBC16(Immediate16Slow_R());
 }
 
-rOP8 (E5M1,     Direct,                           WRAP_BANK, SBC)
-rOP16(E5M0,     Direct,                           WRAP_BANK, SBC16)
+rOP8Q (E5M1,     Direct,                           WRAP_BANK, SBC)
+rOP16Q(E5M0,     Direct,                           WRAP_BANK, SBC16)
 rOPM (E5Slow,   DirectSlow,                       WRAP_BANK, SBC)
 
 rOP8 (F5E1,     DirectIndexedXE1,                 WRAP_BANK, SBC)
-rOP8 (F5E0M1,   DirectIndexedXE0,                 WRAP_BANK, SBC)
-rOP16(F5E0M0,   DirectIndexedXE0,                 WRAP_BANK, SBC16)
+rOP8Q (F5E0M1,   DirectIndexedXE0,                 WRAP_BANK, SBC)
+rOP16Q(F5E0M0,   DirectIndexedXE0,                 WRAP_BANK, SBC16)
 rOPM (F5Slow,   DirectIndexedXSlow,               WRAP_BANK, SBC)
 
 rOP8 (F2E1,     DirectIndirectE1,                 WRAP_NONE, SBC)
@@ -1356,28 +1258,28 @@ rOP8 (F7M1,     DirectIndirectIndexedLong,        WRAP_NONE, SBC)
 rOP16(F7M0,     DirectIndirectIndexedLong,        WRAP_NONE, SBC16)
 rOPM (F7Slow,   DirectIndirectIndexedLongSlow,    WRAP_NONE, SBC)
 
-rOP8 (EDM1,     Absolute,                         WRAP_NONE, SBC)
-rOP16(EDM0,     Absolute,                         WRAP_NONE, SBC16)
+rOP8Q (EDM1,     Absolute,                         WRAP_NONE, SBC)
+rOP16Q(EDM0,     Absolute,                         WRAP_NONE, SBC16)
 rOPM (EDSlow,   AbsoluteSlow,                     WRAP_NONE, SBC)
 
-rOP8 (FDM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, SBC)
-rOP16(FDM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, SBC16)
-rOP8 (FDM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, SBC)
-rOP16(FDM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, SBC16)
+rOP8Q (FDM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, SBC)
+rOP16Q(FDM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, SBC16)
+rOP8Q (FDM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, SBC)
+rOP16Q(FDM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, SBC16)
 rOPM (FDSlow,   AbsoluteIndexedXSlow,             WRAP_NONE, SBC)
 
-rOP8 (F9M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, SBC)
-rOP16(F9M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, SBC16)
-rOP8 (F9M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, SBC)
-rOP16(F9M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, SBC16)
+rOP8Q (F9M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, SBC)
+rOP16Q(F9M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, SBC16)
+rOP8Q (F9M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, SBC)
+rOP16Q(F9M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, SBC16)
 rOPM (F9Slow,   AbsoluteIndexedYSlow,             WRAP_NONE, SBC)
 
-rOP8 (EFM1,     AbsoluteLong,                     WRAP_NONE, SBC)
-rOP16(EFM0,     AbsoluteLong,                     WRAP_NONE, SBC16)
+rOP8Q (EFM1,     AbsoluteLong,                     WRAP_NONE, SBC)
+rOP16Q(EFM0,     AbsoluteLong,                     WRAP_NONE, SBC16)
 rOPM (EFSlow,   AbsoluteLongSlow,                 WRAP_NONE, SBC)
 
-rOP8 (FFM1,     AbsoluteLongIndexedX,             WRAP_NONE, SBC)
-rOP16(FFM0,     AbsoluteLongIndexedX,             WRAP_NONE, SBC16)
+rOP8Q (FFM1,     AbsoluteLongIndexedX,             WRAP_NONE, SBC)
+rOP16Q(FFM0,     AbsoluteLongIndexedX,             WRAP_NONE, SBC16)
 rOPM (FFSlow,   AbsoluteLongIndexedXSlow,         WRAP_NONE, SBC)
 
 rOP8 (E3M1,     StackRelative,                    WRAP_NONE, SBC)
@@ -1390,13 +1292,13 @@ rOPM (F3Slow,   StackRelativeIndirectIndexedSlow, WRAP_NONE, SBC)
 
 /* STA ********************************************************************* */
 
-wOP8 (85M1,     Direct,                           WRAP_BANK, STA)
-wOP16(85M0,     Direct,                           WRAP_BANK, STA)
+wOP8Q (85M1,     Direct,                           WRAP_BANK, STA)
+wOP16Q(85M0,     Direct,                           WRAP_BANK, STA)
 wOPM (85Slow,   DirectSlow,                       WRAP_BANK, STA)
 
 wOP8 (95E1,     DirectIndexedXE1,                 WRAP_BANK, STA)
-wOP8 (95E0M1,   DirectIndexedXE0,                 WRAP_BANK, STA)
-wOP16(95E0M0,   DirectIndexedXE0,                 WRAP_BANK, STA)
+wOP8Q (95E0M1,   DirectIndexedXE0,                 WRAP_BANK, STA)
+wOP16Q(95E0M0,   DirectIndexedXE0,                 WRAP_BANK, STA)
 wOPM (95Slow,   DirectIndexedXSlow,               WRAP_BANK, STA)
 
 wOP8 (92E1,     DirectIndirectE1,                 WRAP_NONE, STA)
@@ -1424,28 +1326,28 @@ wOP8 (97M1,     DirectIndirectIndexedLong,        WRAP_NONE, STA)
 wOP16(97M0,     DirectIndirectIndexedLong,        WRAP_NONE, STA)
 wOPM (97Slow,   DirectIndirectIndexedLongSlow,    WRAP_NONE, STA)
 
-wOP8 (8DM1,     Absolute,                         WRAP_NONE, STA)
-wOP16(8DM0,     Absolute,                         WRAP_NONE, STA)
+wOP8Q (8DM1,     Absolute,                         WRAP_NONE, STA)
+wOP16Q(8DM0,     Absolute,                         WRAP_NONE, STA)
 wOPM (8DSlow,   AbsoluteSlow,                     WRAP_NONE, STA)
 
-wOP8 (9DM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, STA)
-wOP16(9DM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, STA)
-wOP8 (9DM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, STA)
-wOP16(9DM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, STA)
+wOP8Q (9DM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, STA)
+wOP16Q(9DM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, STA)
+wOP8Q (9DM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, STA)
+wOP16Q(9DM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, STA)
 wOPM (9DSlow,   AbsoluteIndexedXSlow,             WRAP_NONE, STA)
 
-wOP8 (99M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, STA)
-wOP16(99M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, STA)
-wOP8 (99M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, STA)
-wOP16(99M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, STA)
+wOP8Q (99M1X1,   AbsoluteIndexedYX1,               WRAP_NONE, STA)
+wOP16Q(99M0X1,   AbsoluteIndexedYX1,               WRAP_NONE, STA)
+wOP8Q (99M1X0,   AbsoluteIndexedYX0,               WRAP_NONE, STA)
+wOP16Q(99M0X0,   AbsoluteIndexedYX0,               WRAP_NONE, STA)
 wOPM (99Slow,   AbsoluteIndexedYSlow,             WRAP_NONE, STA)
 
-wOP8 (8FM1,     AbsoluteLong,                     WRAP_NONE, STA)
-wOP16(8FM0,     AbsoluteLong,                     WRAP_NONE, STA)
+wOP8Q (8FM1,     AbsoluteLong,                     WRAP_NONE, STA)
+wOP16Q(8FM0,     AbsoluteLong,                     WRAP_NONE, STA)
 wOPM (8FSlow,   AbsoluteLongSlow,                 WRAP_NONE, STA)
 
-wOP8 (9FM1,     AbsoluteLongIndexedX,             WRAP_NONE, STA)
-wOP16(9FM0,     AbsoluteLongIndexedX,             WRAP_NONE, STA)
+wOP8Q (9FM1,     AbsoluteLongIndexedX,             WRAP_NONE, STA)
+wOP16Q(9FM0,     AbsoluteLongIndexedX,             WRAP_NONE, STA)
 wOPM (9FSlow,   AbsoluteLongIndexedXSlow,         WRAP_NONE, STA)
 
 wOP8 (83M1,     StackRelative,                    WRAP_NONE, STA)
@@ -1458,8 +1360,8 @@ wOPM (93Slow,   StackRelativeIndirectIndexedSlow, WRAP_NONE, STA)
 
 /* STX ********************************************************************* */
 
-wOP8 (86X1,     Direct,                           WRAP_BANK, STX)
-wOP16(86X0,     Direct,                           WRAP_BANK, STX)
+wOP8Q (86X1,     Direct,                           WRAP_BANK, STX)
+wOP16Q(86X0,     Direct,                           WRAP_BANK, STX)
 wOPX (86Slow,   DirectSlow,                       WRAP_BANK, STX)
 
 wOP8 (96E1,     DirectIndexedYE1,                 WRAP_BANK, STX)
@@ -1467,44 +1369,44 @@ wOP8 (96E0X1,   DirectIndexedYE0,                 WRAP_BANK, STX)
 wOP16(96E0X0,   DirectIndexedYE0,                 WRAP_BANK, STX)
 wOPX (96Slow,   DirectIndexedYSlow,               WRAP_BANK, STX)
 
-wOP8 (8EX1,     Absolute,                         WRAP_BANK, STX)
-wOP16(8EX0,     Absolute,                         WRAP_BANK, STX)
+wOP8Q (8EX1,     Absolute,                         WRAP_BANK, STX)
+wOP16Q(8EX0,     Absolute,                         WRAP_BANK, STX)
 wOPX (8ESlow,   AbsoluteSlow,                     WRAP_BANK, STX)
 
 /* STY ********************************************************************* */
 
-wOP8 (84X1,     Direct,                           WRAP_BANK, STY)
-wOP16(84X0,     Direct,                           WRAP_BANK, STY)
+wOP8Q (84X1,     Direct,                           WRAP_BANK, STY)
+wOP16Q(84X0,     Direct,                           WRAP_BANK, STY)
 wOPX (84Slow,   DirectSlow,                       WRAP_BANK, STY)
 
 wOP8 (94E1,     DirectIndexedXE1,                 WRAP_BANK, STY)
-wOP8 (94E0X1,   DirectIndexedXE0,                 WRAP_BANK, STY)
-wOP16(94E0X0,   DirectIndexedXE0,                 WRAP_BANK, STY)
+wOP8Q (94E0X1,   DirectIndexedXE0,                 WRAP_BANK, STY)
+wOP16Q(94E0X0,   DirectIndexedXE0,                 WRAP_BANK, STY)
 wOPX (94Slow,   DirectIndexedXSlow,               WRAP_BANK, STY)
 
-wOP8 (8CX1,     Absolute,                         WRAP_BANK, STY)
-wOP16(8CX0,     Absolute,                         WRAP_BANK, STY)
+wOP8Q (8CX1,     Absolute,                         WRAP_BANK, STY)
+wOP16Q(8CX0,     Absolute,                         WRAP_BANK, STY)
 wOPX (8CSlow,   AbsoluteSlow,                     WRAP_BANK, STY)
 
 /* STZ ********************************************************************* */
 
-wOP8 (64M1,     Direct,                           WRAP_BANK, STZ)
-wOP16(64M0,     Direct,                           WRAP_BANK, STZ)
+wOP8Q (64M1,     Direct,                           WRAP_BANK, STZ)
+wOP16Q(64M0,     Direct,                           WRAP_BANK, STZ)
 wOPM (64Slow,   DirectSlow,                       WRAP_BANK, STZ)
 
 wOP8 (74E1,     DirectIndexedXE1,                 WRAP_BANK, STZ)
-wOP8 (74E0M1,   DirectIndexedXE0,                 WRAP_BANK, STZ)
-wOP16(74E0M0,   DirectIndexedXE0,                 WRAP_BANK, STZ)
+wOP8Q (74E0M1,   DirectIndexedXE0,                 WRAP_BANK, STZ)
+wOP16Q(74E0M0,   DirectIndexedXE0,                 WRAP_BANK, STZ)
 wOPM (74Slow,   DirectIndexedXSlow,               WRAP_BANK, STZ)
 
-wOP8 (9CM1,     Absolute,                         WRAP_NONE, STZ)
-wOP16(9CM0,     Absolute,                         WRAP_NONE, STZ)
+wOP8Q (9CM1,     Absolute,                         WRAP_NONE, STZ)
+wOP16Q(9CM0,     Absolute,                         WRAP_NONE, STZ)
 wOPM (9CSlow,   AbsoluteSlow,                     WRAP_NONE, STZ)
 
-wOP8 (9EM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, STZ)
-wOP16(9EM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, STZ)
-wOP8 (9EM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, STZ)
-wOP16(9EM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, STZ)
+wOP8Q (9EM1X1,   AbsoluteIndexedXX1,               WRAP_NONE, STZ)
+wOP16Q(9EM0X1,   AbsoluteIndexedXX1,               WRAP_NONE, STZ)
+wOP8Q (9EM1X0,   AbsoluteIndexedXX0,               WRAP_NONE, STZ)
+wOP16Q(9EM0X0,   AbsoluteIndexedXX0,               WRAP_NONE, STZ)
 wOPM (9ESlow,   AbsoluteIndexedXSlow,             WRAP_NONE, STZ)
 
 /* TRB ********************************************************************* */
@@ -1530,48 +1432,48 @@ mOPM (0CSlow,   AbsoluteSlow,                     WRAP_BANK, TSB)
 /* Branch Instructions ***************************************************** */
 
 /* BCC */
-bOP(90E0,   Relative,     !CheckCarry(),    0, 0)
-bOP(90E1,   Relative,     !CheckCarry(),    0, 1)
+bOPQ(90E0,   Relative,     !CheckCarry(),    0, 0)
+bOPQ(90E1,   Relative,     !CheckCarry(),    0, 1)
 bOPSlow(90Slow, RelativeSlow, !CheckCarry(),    0, CheckEmulation())
 
 /* BCS*/
-bOP(B0E0,   Relative,      CheckCarry(),    0, 0)
-bOP(B0E1,   Relative,      CheckCarry(),    0, 1)
+bOPQ(B0E0,   Relative,      CheckCarry(),    0, 0)
+bOPQ(B0E1,   Relative,      CheckCarry(),    0, 1)
 bOPSlow(B0Slow, RelativeSlow,  CheckCarry(),    0, CheckEmulation())
 
 /* BEQ*/
-bOP(F0E0,   Relative,      CheckZero(),     2, 0)
-bOP(F0E1,   Relative,      CheckZero(),     2, 1)
+bOPQ(F0E0,   Relative,      CheckZero(),     2, 0)
+bOPQ(F0E1,   Relative,      CheckZero(),     2, 1)
 bOPSlow(F0Slow, RelativeSlow,  CheckZero(),     2, CheckEmulation())
 
 /* BMI*/
-bOP(30E0,   Relative,      CheckNegative(), 1, 0)
-bOP(30E1,   Relative,      CheckNegative(), 1, 1)
+bOPQ(30E0,   Relative,      CheckNegative(), 1, 0)
+bOPQ(30E1,   Relative,      CheckNegative(), 1, 1)
 bOPSlow(30Slow, RelativeSlow,  CheckNegative(), 1, CheckEmulation())
 
 /* BNE*/
-bOP(D0E0,   Relative,     !CheckZero(),     1, 0)
-bOP(D0E1,   Relative,     !CheckZero(),     1, 1)
+bOPQ(D0E0,   Relative,     !CheckZero(),     1, 0)
+bOPQ(D0E1,   Relative,     !CheckZero(),     1, 1)
 bOPSlow(D0Slow, RelativeSlow, !CheckZero(),     1, CheckEmulation())
 
 /* BPL*/
-bOP(10E0,   Relative,     !CheckNegative(), 1, 0)
-bOP(10E1,   Relative,     !CheckNegative(), 1, 1)
+bOPQ(10E0,   Relative,     !CheckNegative(), 1, 0)
+bOPQ(10E1,   Relative,     !CheckNegative(), 1, 1)
 bOPSlow(10Slow, RelativeSlow, !CheckNegative(), 1, CheckEmulation())
 
 /* BRA*/
-bOP(80E0,   Relative,     1,                X, 0)
-bOP(80E1,   Relative,     1,                X, 1)
+bOPQ(80E0,   Relative,     1,                X, 0)
+bOPQ(80E1,   Relative,     1,                X, 1)
 bOPSlow(80Slow, RelativeSlow, 1,                X, CheckEmulation())
 
 /* BVC*/
-bOP(50E0,   Relative,     !CheckOverflow(), 0, 0)
-bOP(50E1,   Relative,     !CheckOverflow(), 0, 1)
+bOPQ(50E0,   Relative,     !CheckOverflow(), 0, 0)
+bOPQ(50E1,   Relative,     !CheckOverflow(), 0, 1)
 bOPSlow(50Slow, RelativeSlow, !CheckOverflow(), 0, CheckEmulation())
 
 /* BVS*/
-bOP(70E0,   Relative,      CheckOverflow(), 0, 0)
-bOP(70E1,   Relative,      CheckOverflow(), 0, 1)
+bOPQ(70E0,   Relative,      CheckOverflow(), 0, 0)
+bOPQ(70E1,   Relative,      CheckOverflow(), 0, 1)
 bOPSlow(70Slow, RelativeSlow,  CheckOverflow(), 0, CheckEmulation())
 
 /* BRL*/
@@ -1581,71 +1483,71 @@ jOP(82Slow, RelativeLongSlow)
 /* Flag Instructions ******************************************************* */
 
 /* CLC*/
-static void Op18 (void)
+static void Op18 (OP_ARGS)
 {
 	ClearCarry();
-	AddCycles(ONE_CYCLE);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
 /* SEC*/
-static void Op38 (void)
+static void Op38 (OP_ARGS)
 {
 	SetCarry();
-	AddCycles(ONE_CYCLE);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
 /* CLD*/
-static void OpD8 (void)
+static void OpD8 (OP_ARGS)
 {
 	ClearDecimal();
-	AddCycles(ONE_CYCLE);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
 /* SED*/
-static void OpF8 (void)
+static void OpF8 (OP_ARGS)
 {
 	SetDecimal();
-	AddCycles(ONE_CYCLE);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
 /* CLI*/
-static void Op58 (void)
+static void Op58 (OP_ARGS)
 {
 	ClearIRQ();
 	AddCycles(ONE_CYCLE);
 }
 
 /* SEI*/
-static void Op78 (void)
+static void Op78 (OP_ARGS)
 {
 	SetIRQ();
 	AddCycles(ONE_CYCLE);
 }
 
 /* CLV*/
-static void OpB8 (void)
+static void OpB8 (OP_ARGS)
 {
 	ClearOverflow();
-	AddCycles(ONE_CYCLE);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
 /* DEX/DEY ***************************************************************** */
 
-static void OpCAX1 (void)
+static void OpCAX1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.XL--;
 	SetZN8(Registers.XL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpCAX0 (void)
+static void OpCAX0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.X.W--;
 	SetZN16(Registers.X.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpCASlow (void)
+static S9X_NOINLINE void OpCASlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -1661,21 +1563,21 @@ static void OpCASlow (void)
 	}
 }
 
-static void Op88X1 (void)
+static void Op88X1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.YL--;
 	SetZN8(Registers.YL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op88X0 (void)
+static void Op88X0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.Y.W--;
 	SetZN16(Registers.Y.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op88Slow (void)
+static S9X_NOINLINE void Op88Slow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -1693,21 +1595,21 @@ static void Op88Slow (void)
 
 /* INX/INY ***************************************************************** */
 
-static void OpE8X1 (void)
+static void OpE8X1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.XL++;
 	SetZN8(Registers.XL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpE8X0 (void)
+static void OpE8X0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.X.W++;
 	SetZN16(Registers.X.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpE8Slow (void)
+static S9X_NOINLINE void OpE8Slow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -1723,21 +1625,21 @@ static void OpE8Slow (void)
 	}
 }
 
-static void OpC8X1 (void)
+static void OpC8X1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.YL++;
 	SetZN8(Registers.YL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpC8X0 (void)
+static void OpC8X0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.Y.W++;
 	SetZN16(Registers.Y.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpC8Slow (void)
+static S9X_NOINLINE void OpC8Slow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -1755,9 +1657,9 @@ static void OpC8Slow (void)
 
 /* NOP ********************************************************************* */
 
-static void OpEA (void)
+static void OpEA (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
 /* PUSH Instructions ******************************************************* */
@@ -1787,7 +1689,7 @@ static void OpEA (void)
 	if (Registers.S.W >= 1 && Registers.S.W <= 0x1FFF) { \
 		int32_t speed = SLOW_ONE_CYCLE; \
 		WRITE_WORD(Memory.RAM + (Registers.S.W - 1), _pw_val); \
-		addCyclesInMemoryAccess_x2; \
+		addCyclesOfStack(speed * 2) \
 		Registers.S.W -= 2; \
 	} else { \
 		S9xSetWord_Write1(_pw_val, Registers.S.W - 1, WRAP_BANK); \
@@ -1861,7 +1763,7 @@ static void OpEA (void)
 	if (Registers.S.W <= 0x1FFF) { \
 		int32_t speed = SLOW_ONE_CYCLE; \
 		Memory.RAM[Registers.S.W] = _pb_val; \
-		addCyclesInMemoryAccess; \
+		addCyclesOfStack(speed) \
 		Registers.S.W--; \
 	} else { \
 		S9xSetByte(_pb_val, Registers.S.W--); \
@@ -1945,14 +1847,14 @@ static void OpEA (void)
 #endif
 
 /* PEA*/
-static void OpF4E0 (void)
+static void OpF4E0 (OP_ARGS)
 {
 	uint16_t	val = (uint16_t) ABSOLUTE_MACRO(N);
 	PushW(val);
 	OpenBus = val & 0xff;
 }
 
-static void OpF4E1 (void)
+static void OpF4E1 (OP_ARGS)
 {
 	/* Note: PEA is a new instruction,*/
 	/* and so doesn't respect the emu-mode stack bounds.*/
@@ -1962,7 +1864,7 @@ static void OpF4E1 (void)
 	Registers.SH = 1;
 }
 
-static void OpF4Slow (void)
+static S9X_NOINLINE void OpF4Slow (OP_ARGS)
 {
 	uint16_t	val = (uint16_t) ABSOLUTESLOW_MACRO(N);
 	PushW(val);
@@ -1972,14 +1874,14 @@ static void OpF4Slow (void)
 }
 
 /* PEI*/
-static void OpD4E0 (void)
+static void OpD4E0 (OP_ARGS)
 {
 	uint16_t	val = (uint16_t) DirectIndirectE0_N();
 	PushW(val);
 	OpenBus = val & 0xff;
 }
 
-static void OpD4E1 (void)
+static void OpD4E1 (OP_ARGS)
 {
 	/* Note: PEI is a new instruction,*/
 	/* and so doesn't respect the emu-mode stack bounds.*/
@@ -1989,7 +1891,7 @@ static void OpD4E1 (void)
 	Registers.SH = 1;
 }
 
-static void OpD4Slow (void)
+static S9X_NOINLINE void OpD4Slow (OP_ARGS)
 {
 	uint16_t	val = (uint16_t) DirectIndirectSlow_N();
 	PushW(val);
@@ -1999,14 +1901,14 @@ static void OpD4Slow (void)
 }
 
 /* PER*/
-static void Op62E0 (void)
+static void Op62E0 (OP_ARGS)
 {
 	uint16_t	val = (uint16_t) RelativeLong_N();
 	PushW(val);
 	OpenBus = val & 0xff;
 }
 
-static void Op62E1 (void)
+static void Op62E1 (OP_ARGS)
 {
 	/* Note: PER is a new instruction,*/
 	/* and so doesn't respect the emu-mode stack bounds.*/
@@ -2016,7 +1918,7 @@ static void Op62E1 (void)
 	Registers.SH = 1;
 }
 
-static void Op62Slow (void)
+static S9X_NOINLINE void Op62Slow (OP_ARGS)
 {
 	uint16_t	val = (uint16_t) RelativeLongSlow_N();
 	PushW(val);
@@ -2026,28 +1928,26 @@ static void Op62Slow (void)
 }
 
 /* PHA*/
-static void Op48E1 (void)
+static void Op48E1 (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 	PushBE(Registers.AL);
 	OpenBus = Registers.AL;
 }
 
-static void Op48E0M1 (void)
-{
+QUICK_OP(48E0M1, ONE_CYCLE + SLOW_ONE_CYCLE, QUICK_STACK,
 	AddCycles(ONE_CYCLE);
 	PushB(Registers.AL);
 	OpenBus = Registers.AL;
-}
+)
 
-static void Op48E0M0 (void)
-{
+QUICK_OP(48E0M0, ONE_CYCLE + SLOW_ONE_CYCLE * 2, QUICK_STACK,
 	AddCycles(ONE_CYCLE);
 	PushW(Registers.A.W);
 	OpenBus = Registers.AL;
-}
+)
 
-static void Op48Slow (void)
+static S9X_NOINLINE void Op48Slow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -2069,21 +1969,20 @@ static void Op48Slow (void)
 }
 
 /* PHB*/
-static void Op8BE1 (void)
+static void Op8BE1 (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 	PushBE(Registers.DB);
 	OpenBus = Registers.DB;
 }
 
-static void Op8BE0 (void)
-{
+QUICK_OP(8BE0, ONE_CYCLE + SLOW_ONE_CYCLE, QUICK_STACK,
 	AddCycles(ONE_CYCLE);
 	PushB(Registers.DB);
 	OpenBus = Registers.DB;
-}
+)
 
-static void Op8BSlow (void)
+static S9X_NOINLINE void Op8BSlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -2100,14 +1999,13 @@ static void Op8BSlow (void)
 }
 
 /* PHD*/
-static void Op0BE0 (void)
-{
+QUICK_OP(0BE0, ONE_CYCLE + SLOW_ONE_CYCLE * 2, QUICK_STACK,
 	AddCycles(ONE_CYCLE);
 	PushW(Registers.D.W);
 	OpenBus = Registers.DL;
-}
+)
 
-static void Op0BE1 (void)
+static void Op0BE1 (OP_ARGS)
 {
 	/* Note: PHD is a new instruction,*/
 	/* and so doesn't respect the emu-mode stack bounds.*/
@@ -2117,7 +2015,7 @@ static void Op0BE1 (void)
 	Registers.SH = 1;
 }
 
-static void Op0BSlow (void)
+static S9X_NOINLINE void Op0BSlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 	PushW(Registers.D.W);
@@ -2127,21 +2025,20 @@ static void Op0BSlow (void)
 }
 
 /* PHK*/
-static void Op4BE1 (void)
+static void Op4BE1 (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 	PushBE(Registers.PB);
 	OpenBus = Registers.PB;
 }
 
-static void Op4BE0 (void)
-{
+QUICK_OP(4BE0, ONE_CYCLE + SLOW_ONE_CYCLE, QUICK_STACK,
 	AddCycles(ONE_CYCLE);
 	PushB(Registers.PB);
 	OpenBus = Registers.PB;
-}
+)
 
-static void Op4BSlow (void)
+static S9X_NOINLINE void Op4BSlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -2158,15 +2055,14 @@ static void Op4BSlow (void)
 }
 
 /* PHP*/
-static void Op08E0 (void)
-{
+QUICK_OP(08E0, ONE_CYCLE + SLOW_ONE_CYCLE, QUICK_STACK,
 	S9xPackStatus();
 	AddCycles(ONE_CYCLE);
 	PushB(Registers.PL);
 	OpenBus = Registers.PL;
-}
+)
 
-static void Op08E1 (void)
+static void Op08E1 (OP_ARGS)
 {
 	S9xPackStatus();
 	AddCycles(ONE_CYCLE);
@@ -2174,7 +2070,7 @@ static void Op08E1 (void)
 	OpenBus = Registers.PL;
 }
 
-static void Op08Slow (void)
+static S9X_NOINLINE void Op08Slow (OP_ARGS)
 {
 	S9xPackStatus();
 	AddCycles(ONE_CYCLE);
@@ -2192,28 +2088,26 @@ static void Op08Slow (void)
 }
 
 /* PHX*/
-static void OpDAE1 (void)
+static void OpDAE1 (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 	PushBE(Registers.XL);
 	OpenBus = Registers.XL;
 }
 
-static void OpDAE0X1 (void)
-{
+QUICK_OP(DAE0X1, ONE_CYCLE + SLOW_ONE_CYCLE, QUICK_STACK,
 	AddCycles(ONE_CYCLE);
 	PushB(Registers.XL);
 	OpenBus = Registers.XL;
-}
+)
 
-static void OpDAE0X0 (void)
-{
+QUICK_OP(DAE0X0, ONE_CYCLE + SLOW_ONE_CYCLE * 2, QUICK_STACK,
 	AddCycles(ONE_CYCLE);
 	PushW(Registers.X.W);
 	OpenBus = Registers.XL;
-}
+)
 
-static void OpDASlow (void)
+static S9X_NOINLINE void OpDASlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -2235,28 +2129,26 @@ static void OpDASlow (void)
 }
 
 /* PHY*/
-static void Op5AE1 (void)
+static void Op5AE1 (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 	PushBE(Registers.YL);
 	OpenBus = Registers.YL;
 }
 
-static void Op5AE0X1 (void)
-{
+QUICK_OP(5AE0X1, ONE_CYCLE + SLOW_ONE_CYCLE, QUICK_STACK,
 	AddCycles(ONE_CYCLE);
 	PushB(Registers.YL);
 	OpenBus = Registers.YL;
-}
+)
 
-static void Op5AE0X0 (void)
-{
+QUICK_OP(5AE0X0, ONE_CYCLE + SLOW_ONE_CYCLE * 2, QUICK_STACK,
 	AddCycles(ONE_CYCLE);
 	PushW(Registers.Y.W);
 	OpenBus = Registers.YL;
-}
+)
 
-static void Op5ASlow (void)
+static S9X_NOINLINE void Op5ASlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -2295,7 +2187,7 @@ static void Op5ASlow (void)
 	if (Registers.S.W <= 0x1FFD) { \
 		int32_t speed = SLOW_ONE_CYCLE; \
 		(w) = READ_WORD(Memory.RAM + Registers.S.W + 1); \
-		addCyclesInMemoryAccess_x2; \
+		addCyclesOfStack(speed * 2) \
 		Registers.S.W += 2; \
 	} else { \
 		(w) = S9xGetWord(Registers.S.W + 1, WRAP_BANK); \
@@ -2338,7 +2230,7 @@ static void Op5ASlow (void)
 	if (Registers.S.W <= 0x1FFF) { \
 		int32_t speed = SLOW_ONE_CYCLE; \
 		(b) = Memory.RAM[Registers.S.W]; \
-		addCyclesInMemoryAccess; \
+		addCyclesOfStack(speed) \
 	} else { \
 		(b) = S9xGetByte(Registers.S.W); \
 	} \
@@ -2361,7 +2253,7 @@ static void Op5ASlow (void)
 #endif
 
 /* PLA*/
-static void Op68E1 (void)
+static void Op68E1 (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 	PullBE(Registers.AL);
@@ -2369,23 +2261,21 @@ static void Op68E1 (void)
 	OpenBus = Registers.AL;
 }
 
-static void Op68E0M1 (void)
-{
+QUICK_OP(68E0M1, TWO_CYCLES + SLOW_ONE_CYCLE, QUICK_STACK,
 	AddCycles(TWO_CYCLES);
 	PullB(Registers.AL);
 	SetZN8(Registers.AL);
 	OpenBus = Registers.AL;
-}
+)
 
-static void Op68E0M0 (void)
-{
+QUICK_OP(68E0M0, TWO_CYCLES + SLOW_ONE_CYCLE * 2, QUICK_STACK,
 	AddCycles(TWO_CYCLES);
 	PullW(Registers.A.W);
 	SetZN16(Registers.A.W);
 	OpenBus = Registers.AH;
-}
+)
 
-static void Op68Slow (void)
+static S9X_NOINLINE void Op68Slow (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 
@@ -2411,7 +2301,7 @@ static void Op68Slow (void)
 }
 
 /* PLB*/
-static void OpABE1 (void)
+static void OpABE1 (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 	PullBE(Registers.DB);
@@ -2420,16 +2310,15 @@ static void OpABE1 (void)
 	OpenBus = Registers.DB;
 }
 
-static void OpABE0 (void)
-{
+QUICK_OP(ABE0, TWO_CYCLES + SLOW_ONE_CYCLE, QUICK_STACK,
 	AddCycles(TWO_CYCLES);
 	PullB(Registers.DB);
 	SetZN8(Registers.DB);
 	ICPU.ShiftedDB = Registers.DB << 16;
 	OpenBus = Registers.DB;
-}
+)
 
-static void OpABSlow (void)
+static S9X_NOINLINE void OpABSlow (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 
@@ -2448,15 +2337,14 @@ static void OpABSlow (void)
 }
 
 /* PLD*/
-static void Op2BE0 (void)
-{
+QUICK_OP(2BE0, TWO_CYCLES + SLOW_ONE_CYCLE * 2, QUICK_STACK,
 	AddCycles(TWO_CYCLES);
 	PullW(Registers.D.W);
 	SetZN16(Registers.D.W);
 	OpenBus = Registers.DH;
-}
+)
 
-static void Op2BE1 (void)
+static void Op2BE1 (OP_ARGS)
 {
 	/* Note: PLD is a new instruction,*/
 	/* and so doesn't respect the emu-mode stack bounds.*/
@@ -2467,7 +2355,7 @@ static void Op2BE1 (void)
 	Registers.SH = 1;
 }
 
-static void Op2BSlow (void)
+static S9X_NOINLINE void Op2BSlow (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 	PullW(Registers.D.W);
@@ -2478,7 +2366,7 @@ static void Op2BSlow (void)
 }
 
 /* PLP*/
-static void Op28E1 (void)
+static void Op28E1 (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 	PullBE(Registers.PL);
@@ -2488,8 +2376,7 @@ static void Op28E1 (void)
 	S9xFixCycles();
 }
 
-static void Op28E0 (void)
-{
+QUICK_OP(28E0, TWO_CYCLES + SLOW_ONE_CYCLE, QUICK_STACK,
 	AddCycles(TWO_CYCLES);
 	PullB(Registers.PL);
 	OpenBus = Registers.PL;
@@ -2502,9 +2389,9 @@ static void Op28E0 (void)
 	}
 
 	S9xFixCycles();
-}
+)
 
-static void Op28Slow (void)
+static S9X_NOINLINE void Op28Slow (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 
@@ -2532,7 +2419,7 @@ static void Op28Slow (void)
 }
 
 /* PLX*/
-static void OpFAE1 (void)
+static void OpFAE1 (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 	PullBE(Registers.XL);
@@ -2540,23 +2427,21 @@ static void OpFAE1 (void)
 	OpenBus = Registers.XL;
 }
 
-static void OpFAE0X1 (void)
-{
+QUICK_OP(FAE0X1, TWO_CYCLES + SLOW_ONE_CYCLE, QUICK_STACK,
 	AddCycles(TWO_CYCLES);
 	PullB(Registers.XL);
 	SetZN8(Registers.XL);
 	OpenBus = Registers.XL;
-}
+)
 
-static void OpFAE0X0 (void)
-{
+QUICK_OP(FAE0X0, TWO_CYCLES + SLOW_ONE_CYCLE * 2, QUICK_STACK,
 	AddCycles(TWO_CYCLES);
 	PullW(Registers.X.W);
 	SetZN16(Registers.X.W);
 	OpenBus = Registers.XH;
-}
+)
 
-static void OpFASlow (void)
+static S9X_NOINLINE void OpFASlow (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 
@@ -2582,7 +2467,7 @@ static void OpFASlow (void)
 }
 
 /* PLY*/
-static void Op7AE1 (void)
+static void Op7AE1 (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 	PullBE(Registers.YL);
@@ -2590,23 +2475,21 @@ static void Op7AE1 (void)
 	OpenBus = Registers.YL;
 }
 
-static void Op7AE0X1 (void)
-{
+QUICK_OP(7AE0X1, TWO_CYCLES + SLOW_ONE_CYCLE, QUICK_STACK,
 	AddCycles(TWO_CYCLES);
 	PullB(Registers.YL);
 	SetZN8(Registers.YL);
 	OpenBus = Registers.YL;
-}
+)
 
-static void Op7AE0X0 (void)
-{
+QUICK_OP(7AE0X0, TWO_CYCLES + SLOW_ONE_CYCLE * 2, QUICK_STACK,
 	AddCycles(TWO_CYCLES);
 	PullW(Registers.Y.W);
 	SetZN16(Registers.Y.W);
 	OpenBus = Registers.YH;
-}
+)
 
-static void Op7ASlow (void)
+static S9X_NOINLINE void Op7ASlow (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 
@@ -2634,21 +2517,21 @@ static void Op7ASlow (void)
 /* Transfer Instructions *************************************************** */
 
 /* TAX*/
-static void OpAAX1 (void)
+static void OpAAX1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.XL = Registers.AL;
 	SetZN8(Registers.XL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpAAX0 (void)
+static void OpAAX0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.X.W = Registers.A.W;
 	SetZN16(Registers.X.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpAASlow (void)
+static S9X_NOINLINE void OpAASlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -2665,21 +2548,21 @@ static void OpAASlow (void)
 }
 
 /* TAY*/
-static void OpA8X1 (void)
+static void OpA8X1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.YL = Registers.AL;
 	SetZN8(Registers.YL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpA8X0 (void)
+static void OpA8X0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.Y.W = Registers.A.W;
 	SetZN16(Registers.Y.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpA8Slow (void)
+static S9X_NOINLINE void OpA8Slow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -2696,54 +2579,54 @@ static void OpA8Slow (void)
 }
 
 /* TCD*/
-static void Op5B (void)
+static void Op5B (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.D.W = Registers.A.W;
 	SetZN16(Registers.D.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
 /* TCS*/
-static void Op1B (void)
+static void Op1B (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.S.W = Registers.A.W;
 	if (CheckEmulation())
 		Registers.SH = 1;
+	AddCyclesAfter(ONE_CYCLE);
 }
 
 /* TDC*/
-static void Op7B (void)
+static void Op7B (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.A.W = Registers.D.W;
 	SetZN16(Registers.A.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
 /* TSC*/
-static void Op3B (void)
+static void Op3B (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.A.W = Registers.S.W;
 	SetZN16(Registers.A.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
 /* TSX*/
-static void OpBAX1 (void)
+static void OpBAX1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.XL = Registers.SL;
 	SetZN8(Registers.XL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpBAX0 (void)
+static void OpBAX0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.X.W = Registers.S.W;
 	SetZN16(Registers.X.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpBASlow (void)
+static S9X_NOINLINE void OpBASlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -2760,21 +2643,21 @@ static void OpBASlow (void)
 }
 
 /* TXA*/
-static void Op8AM1 (void)
+static void Op8AM1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.AL = Registers.XL;
 	SetZN8(Registers.AL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op8AM0 (void)
+static void Op8AM0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.A.W = Registers.X.W;
 	SetZN16(Registers.A.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op8ASlow (void)
+static S9X_NOINLINE void Op8ASlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -2791,30 +2674,30 @@ static void Op8ASlow (void)
 }
 
 /* TXS*/
-static void Op9A (void)
+static void Op9A (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.S.W = Registers.X.W;
 	if (CheckEmulation())
 		Registers.SH = 1;
+	AddCyclesAfter(ONE_CYCLE);
 }
 
 /* TXY*/
-static void Op9BX1 (void)
+static void Op9BX1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.YL = Registers.XL;
 	SetZN8(Registers.YL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op9BX0 (void)
+static void Op9BX0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.Y.W = Registers.X.W;
 	SetZN16(Registers.Y.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op9BSlow (void)
+static S9X_NOINLINE void Op9BSlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -2831,21 +2714,21 @@ static void Op9BSlow (void)
 }
 
 /* TYA*/
-static void Op98M1 (void)
+static void Op98M1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.AL = Registers.YL;
 	SetZN8(Registers.AL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op98M0 (void)
+static void Op98M0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.A.W = Registers.Y.W;
 	SetZN16(Registers.A.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void Op98Slow (void)
+static S9X_NOINLINE void Op98Slow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -2862,21 +2745,21 @@ static void Op98Slow (void)
 }
 
 /* TYX*/
-static void OpBBX1 (void)
+static void OpBBX1 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.XL = Registers.YL;
 	SetZN8(Registers.XL);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpBBX0 (void)
+static void OpBBX0 (OP_ARGS)
 {
-	AddCycles(ONE_CYCLE);
 	Registers.X.W = Registers.Y.W;
 	SetZN16(Registers.X.W);
+	AddCyclesAfter(ONE_CYCLE);
 }
 
-static void OpBBSlow (void)
+static S9X_NOINLINE void OpBBSlow (OP_ARGS)
 {
 	AddCycles(ONE_CYCLE);
 
@@ -2894,7 +2777,7 @@ static void OpBBSlow (void)
 
 /* XCE ********************************************************************* */
 
-static void OpFB (void)
+static void OpFB (OP_ARGS)
 {
 	uint8_t A1, A2;
 	AddCycles(ONE_CYCLE);
@@ -2922,7 +2805,7 @@ static void OpFB (void)
 
 /* BRK ********************************************************************* */
 
-static void Op00 (void)
+static void Op00 (OP_ARGS)
 {
 	uint16_t addr;
 	AddCycles(CPU.MemSpeed);
@@ -3091,7 +2974,7 @@ void S9xOpcode_NMI (void)
 
 /* COP ********************************************************************* */
 
-static void Op02 (void)
+static void Op02 (OP_ARGS)
 {
 	uint16_t addr;
 	AddCycles(CPU.MemSpeed);
@@ -3142,7 +3025,7 @@ jOP(7CSlow, AbsoluteIndexedIndirectSlow)
 
 /* JSL/RTL ***************************************************************** */
 
-static void Op22E1 (void)
+static void Op22E1 (OP_ARGS)
 {
 	/* Note: JSL is a new instruction,*/
 	/* and so doesn't respect the emu-mode stack bounds.*/
@@ -3156,15 +3039,14 @@ static void Op22E1 (void)
 	S9xSetPCBase(addr);
 }
 
-static void Op22E0 (void)
-{
-	uint32_t	addr = AbsoluteLong_JSR();
+QUICK_OP(22E0, CPU.MemSpeedx2 + CPU.MemSpeed + ONE_CYCLE + SLOW_ONE_CYCLE * 3, QUICK_STACK,
+	uint32_t	addr = QUICK_IMMEDIATE24();
 	PushB(Registers.PB);
 	PushW(Registers.PCw - 1);
 	S9xSetPCBase(addr);
-}
+)
 
-static void Op22Slow (void)
+static S9X_NOINLINE void Op22Slow (OP_ARGS)
 {
 	uint32_t	addr = AbsoluteLongSlow_JSR();
 	PushB(Registers.PB);
@@ -3174,7 +3056,7 @@ static void Op22Slow (void)
 	S9xSetPCBase(addr);
 }
 
-static void Op6BE1 (void)
+static void Op6BE1 (OP_ARGS)
 {
 	/* Note: RTL is a new instruction,*/
 	/* and so doesn't respect the emu-mode stack bounds.*/
@@ -3190,16 +3072,15 @@ static void Op6BE1 (void)
 	S9xSetPCBase(Registers.PBPC);
 }
 
-static void Op6BE0 (void)
-{
+QUICK_OP(6BE0, TWO_CYCLES + SLOW_ONE_CYCLE * 3, QUICK_STACK,
 	AddCycles(TWO_CYCLES);
 	PullW(Registers.PCw);
 	PullB(Registers.PB);
 	Registers.PCw++;
 	S9xSetPCBase(Registers.PBPC);
-}
+)
 
-static void Op6BSlow (void)
+static S9X_NOINLINE void Op6BSlow (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 	PullW(Registers.PCw);
@@ -3212,7 +3093,7 @@ static void Op6BSlow (void)
 
 /* JSR/RTS ***************************************************************** */
 
-static void Op20E1 (void)
+static void Op20E1 (OP_ARGS)
 {
 	uint16_t	addr = ABSOLUTE_MACRO(JSR);
 	AddCycles(ONE_CYCLE);
@@ -3220,15 +3101,14 @@ static void Op20E1 (void)
 	S9xSetPCBase(ICPU.ShiftedPB + addr);
 }
 
-static void Op20E0 (void)
-{
-	uint16_t	addr = ABSOLUTE_MACRO(JSR);
+QUICK_OP(20E0, CPU.MemSpeedx2 + ONE_CYCLE + SLOW_ONE_CYCLE * 2, QUICK_STACK,
+	uint16_t	addr = ICPU.ShiftedDB | QUICK_IMMEDIATE16();
 	AddCycles(ONE_CYCLE);
 	PushW(Registers.PCw - 1);
 	S9xSetPCBase(ICPU.ShiftedPB + addr);
-}
+)
 
-static void Op20Slow (void)
+static S9X_NOINLINE void Op20Slow (OP_ARGS)
 {
 	uint16_t	addr = ABSOLUTESLOW_MACRO(JSR);
 
@@ -3246,7 +3126,7 @@ static void Op20Slow (void)
 	S9xSetPCBase(ICPU.ShiftedPB + addr);
 }
 
-static void OpFCE1 (void)
+static void OpFCE1 (OP_ARGS)
 {
 	/* Note: JSR (a,X) is a new instruction,*/
 	/* and so doesn't respect the emu-mode stack bounds.*/
@@ -3256,14 +3136,14 @@ static void OpFCE1 (void)
 	S9xSetPCBase(ICPU.ShiftedPB + addr);
 }
 
-static void OpFCE0 (void)
+static void OpFCE0 (OP_ARGS)
 {
 	uint16_t	addr = AbsoluteIndexedIndirect_JSR();
 	PushW(Registers.PCw - 1);
 	S9xSetPCBase(ICPU.ShiftedPB + addr);
 }
 
-static void OpFCSlow (void)
+static S9X_NOINLINE void OpFCSlow (OP_ARGS)
 {
 	uint16_t	addr = AbsoluteIndexedIndirectSlow_JSR();
 	PushW(Registers.PCw - 1);
@@ -3272,7 +3152,7 @@ static void OpFCSlow (void)
 	S9xSetPCBase(ICPU.ShiftedPB + addr);
 }
 
-static void Op60E1 (void)
+static void Op60E1 (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 	PullWE(Registers.PCw);
@@ -3281,16 +3161,15 @@ static void Op60E1 (void)
 	S9xSetPCBase(Registers.PBPC);
 }
 
-static void Op60E0 (void)
-{
+QUICK_OP(60E0, TWO_CYCLES + ONE_CYCLE + SLOW_ONE_CYCLE * 2, QUICK_STACK,
 	AddCycles(TWO_CYCLES);
 	PullW(Registers.PCw);
 	AddCycles(ONE_CYCLE);
 	Registers.PCw++;
 	S9xSetPCBase(Registers.PBPC);
-}
+)
 
-static void Op60Slow (void)
+static S9X_NOINLINE void Op60Slow (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 
@@ -3310,7 +3189,7 @@ static void Op60Slow (void)
 
 /* MVN/MVP ***************************************************************** */
 
-static void Op54X1 (void)
+static void Op54X1 (OP_ARGS)
 {
 	uint32_t	SrcBank;
 
@@ -3329,7 +3208,7 @@ static void Op54X1 (void)
 	AddCycles(TWO_CYCLES);
 }
 
-static void Op54X0 (void)
+static void Op54X0 (OP_ARGS)
 {
 	uint32_t	SrcBank;
 
@@ -3348,7 +3227,7 @@ static void Op54X0 (void)
 	AddCycles(TWO_CYCLES);
 }
 
-static void Op54Slow (void)
+static S9X_NOINLINE void Op54Slow (OP_ARGS)
 {
 	uint32_t	SrcBank;
 
@@ -3376,7 +3255,7 @@ static void Op54Slow (void)
 	AddCycles(TWO_CYCLES);
 }
 
-static void Op44X1 (void)
+static void Op44X1 (OP_ARGS)
 {
 	uint32_t	SrcBank;
 
@@ -3395,7 +3274,7 @@ static void Op44X1 (void)
 	AddCycles(TWO_CYCLES);
 }
 
-static void Op44X0 (void)
+static void Op44X0 (OP_ARGS)
 {
 	uint32_t	SrcBank;
 
@@ -3414,7 +3293,7 @@ static void Op44X0 (void)
 	AddCycles(TWO_CYCLES);
 }
 
-static void Op44Slow (void)
+static S9X_NOINLINE void Op44Slow (OP_ARGS)
 {
 	uint32_t	SrcBank;
 
@@ -3444,9 +3323,8 @@ static void Op44Slow (void)
 
 /* REP/SEP ***************************************************************** */
 
-static void OpC2 (void)
-{
-	uint8_t	Work8 = ~Immediate8_R();
+QUICK_OP(C2, CPU.MemSpeed + ONE_CYCLE, 1,
+	uint8_t	Work8 = ~QUICK_IMMEDIATE8();
 	Registers.PL &= Work8;
 	ICPU._Carry &= Work8;
 	ICPU._Overflow &= (Work8 >> 6);
@@ -3467,9 +3345,9 @@ static void OpC2 (void)
 	}
 
 	S9xFixCycles();
-}
+)
 
-static void OpC2Slow (void)
+static S9X_NOINLINE void OpC2Slow (OP_ARGS)
 {
 	uint8_t	Work8 = ~Immediate8Slow_R();
 	Registers.PL &= Work8;
@@ -3494,9 +3372,8 @@ static void OpC2Slow (void)
 	S9xFixCycles();
 }
 
-static void OpE2 (void)
-{
-	uint8_t	Work8 = Immediate8_R();
+QUICK_OP(E2, CPU.MemSpeed + ONE_CYCLE, 1,
+	uint8_t	Work8 = QUICK_IMMEDIATE8();
 	Registers.PL |= Work8;
 	ICPU._Carry |= Work8 & 1;
 	ICPU._Overflow |= (Work8 >> 6) & 1;
@@ -3518,9 +3395,9 @@ static void OpE2 (void)
 	}
 
 	S9xFixCycles();
-}
+)
 
-static void OpE2Slow (void)
+static S9X_NOINLINE void OpE2Slow (OP_ARGS)
 {
 	uint8_t	Work8 = Immediate8Slow_R();
 	Registers.PL |= Work8;
@@ -3548,18 +3425,18 @@ static void OpE2Slow (void)
 
 /* XBA ********************************************************************* */
 
-static void OpEB (void)
+static void OpEB (OP_ARGS)
 {
 	uint8_t	Work8 = Registers.AL;
 	Registers.AL = Registers.AH;
 	Registers.AH = Work8;
 	SetZN8(Registers.AL);
-	AddCycles(TWO_CYCLES);
+	AddCyclesAfter(TWO_CYCLES);
 }
 
 /* RTI ********************************************************************* */
 
-static void Op40Slow (void)
+static S9X_NOINLINE void Op40Slow (OP_ARGS)
 {
 	AddCycles(TWO_CYCLES);
 
@@ -3595,7 +3472,7 @@ static void Op40Slow (void)
 /* STP/WAI ***************************************************************** */
 
 /* WAI*/
-static void OpCB (void)
+static void OpCB (OP_ARGS)
 {
 	/* Ok, let's just C-ify the ASM versions separately.*/
 #ifdef SA1_OPCODES
@@ -3612,7 +3489,7 @@ static void OpCB (void)
 }
 
 /* STP*/
-static void OpDB (void)
+static void OpDB (OP_ARGS)
 {
 	Registers.PCw--;
 	CPU.Flags |= DEBUG_MODE_FLAG | HALTED_FLAG;
@@ -3622,7 +3499,7 @@ static void OpDB (void)
 /* WDM (Reserved S9xOpcode) ************************************************ */
 
 
-static void Op42 (void)
+static void Op42 (OP_ARGS)
 {
 	S9xGetWord(Registers.PBPC, WRAP_NONE);
 	Registers.PCw++;
