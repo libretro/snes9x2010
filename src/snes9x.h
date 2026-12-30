@@ -338,11 +338,15 @@ struct SCPUState
  * the earliest point on the clock at which one read in the last trip
  * could.
  *
+ * The loop is in ROM or in work RAM.
+ *
  * A trip that read nothing but memory takes as long after the next event
  * as before it.  Trip is kept until something other than the CPU writes to
- * memory, which HDMA can through $2180 or in reverse; those set it to 0.
- * One that read a status register is good for the rest of its scanline,
- * and one that read $4212 for as long as that gives the same answer. */
+ * memory, which HDMA can through $2180 or in reverse; those clear Armed, for
+ * a new look at the loop as well, which could be in that memory itself.
+ * One that read status registers is good for as long as they give the
+ * answers that it had.  The SuperFX writes to memory as well: with that, a
+ * trip is only kept if all it read were registers and work RAM. */
 struct SIdleLoop
 {
 	uint32_t	Effects;
@@ -353,10 +357,11 @@ struct SIdleLoop
 	int32_t	HeadCycles;
 	int32_t	Limit;
 	int32_t	Trip;		/* cycles, or 0 if it is not known */
-	int32_t	TripLine;	/* the scanline it is good for, or -1 for any */
 	uint32_t	Reads;		/* of status registers */
 	uint32_t	HeadReads;
-	uint32_t	WorkPC;
+	uint32_t	PakReads;	/* all in a trip but those of work RAM, or more */
+	uint32_t	WorkPC;		/* code that does work, and */
+	uint32_t	WorkBytes;	/* how much of it from there */
 	int32_t	WorkLines;
 	uint32_t	Flags;
 	int32_t	IRQPending;
@@ -368,13 +373,15 @@ struct SIdleLoop
 	uint8_t	HeadEvent;
 	uint8_t	Armed;
 	uint8_t	Misses;
-	uint8_t	Answer;		/* H-blank in $4212 as last read, or S9X_IDLE_NO_ANSWER */
-	uint8_t	TripAnswer;	/* and in the trip that was measured */
+	uint8_t	Sources;	/* S9X_IDLE_..., what the reads were of */
+	uint8_t	Answer[2];	/* of $4212 and $3030 as last read */
+	uint8_t	TripAnswer[2];	/* and in the trip that was measured */
 };
 
 #define S9X_IDLE_NO_LIMIT	0x7fffffff
-#define S9X_IDLE_NO_ANSWER	2
-#define S9X_IDLE_NO_PC		0x80000000
+#define S9X_IDLE_4210		1
+#define S9X_IDLE_4212		2
+#define S9X_IDLE_3030		4
 #define S9X_IDLE_WORK_LINES	262
 #define S9X_IDLE_REACH		24	/* longest loop, in bytes */
 

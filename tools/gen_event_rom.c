@@ -12,14 +12,18 @@
  * state, with tools/state_test.c.
  *
  *   cc -O2 -o gen_event_rom tools/gen_event_rom.c
- *   ./gen_event_rom seed out.sfc [title [all]]
+ *   ./gen_event_rom seed out.sfc [title [all|waits]]
  *
  * With "SUPER MARIOWORLD" for a title it runs with that game's speedhack, and has
  * a loop where that waits.
  *
- * With a fourth argument it writes to every register of the picture as well, at any
- * time.  Those before a change have to look as they did, so the frames are the same
- * with the render thread on. */
+ * With "all" it writes to every register of the picture as well, at any time.
+ * Those before a change have to look as they did, so the frames are the same with
+ * the render thread on.
+ *
+ * With "waits" it has more of the loops that S9xIdleLoopProbe does not execute, some
+ * of them in RAM, and HDMA that writes to what a loop reads or to the loop itself.
+ * For these, compare with a build that never sets IDLE_PROBE_FLAG. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +31,9 @@
 
 #define CODE_END	0x6800
 #define TABLES		0x7000	/* for HDMA */
+#define TO_RAM		0x7f00	/* the table of the HDMA to a loop */
+#define LOOPS		0x1000	/* where there are loops in RAM */
+#define LOOP_HDMA	0x1800	/* the one that HDMA writes to */
 
 static unsigned char	rom[0x40000];
 static unsigned	at;
@@ -59,6 +66,14 @@ static void set (unsigned address, unsigned value)
 	const unsigned char	code[5] = { 0xa9, (unsigned char) value, 0x8d, (unsigned char) address, (unsigned char) (address >> 8) };
 
 	PUT(code);
+}
+
+static void set_loop (unsigned address, const unsigned char *code, unsigned n)
+{
+	unsigned	i;
+
+	for (i = 0; i < n; i++)
+		set(address + i, code[i]);
 }
 
 static void vector (unsigned where, unsigned to)
@@ -100,14 +115,23 @@ int main (int argc, char **argv)
 		0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x22, 0x23, 0x24, 0x25,
 		0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33 };
 	const char	*title = (argc > 3) ? argv[3] : "EVENT TEST";
-	const int	all = argc > 4;
+	/* until $10, which the NMI counts, is not $2f any more, or $30 is not 0 */
+	static const unsigned char	count[]   = { 0xa5, 0x10, 0x85, 0x2f };
+	static const unsigned char	either[]  = { 0xa5, 0x10, 0x45, 0x2f, 0x05, 0x30, 0xf0, 0xf8, 0x60 };
+	/* the same with a number in the loop instead of $30 */
+	static const unsigned char	itself[]  = { 0xa5, 0x10, 0x45, 0x2f, 0x09, 0x00, 0xf0, 0xf8, 0x60 };
+	static const unsigned char	rdnmi[]   = { 0xad, 0x10, 0x42, 0x10, 0xfb, 0x60 };
+	static const unsigned char	blanks[]  = { 0xad, 0x12, 0x42, 0x30, 0xfb, 0xad, 0x12, 0x42, 0x10, 0xfb, 0x60 };
+	static const unsigned char	delay[]   = { 0xa2, 0x40, 0x00, 0xca, 0xd0, 0xfd };
+	const int	waits = argc > 4 && !strcmp(argv[4], "waits");
+	const int	all = argc > 4 && !waits;
 	unsigned	i, enabled = 0;
 	unsigned long	sum = 0;
 	FILE	*f;
 
 	if (argc < 3)
 	{
-		printf("usage: %s seed out.sfc [title [all]]\n", argv[0]);
+		printf("usage: %s seed out.sfc [title [all|waits]]\n", argv[0]);
 		return 1;
 	}
 	rng = (strtoul(argv[1], NULL, 0) + 1) * 2654435761UL & 0xffffffffUL;
@@ -131,7 +155,22 @@ int main (int argc, char **argv)
 		set(channel + 4, 0);
 		set(channel + 7, 0);
 	}
-	PUT(cli);
+	if (waits)
+	{
+		static const unsigned char	enter[] = { 0x4c, 0x00, 0x83 };
+
+		at = 0x6c00;
+		set_loop(LOOPS, rdnmi, sizeof(rdnmi));
+		set_loop(LOOPS + 0x10, blanks, sizeof(blanks));
+		set_loop(LOOPS + 0x20, either, sizeof(either));
+		PUT(cli);
+		PUT(enter);
+		rom[0x2f0] = 0x4c;
+		rom[0x2f1] = 0x00;
+		rom[0x2f2] = 0xec;
+	}
+	else
+		PUT(cli);
 	at = 0x300;
 
 	while (at < CODE_END)
@@ -144,6 +183,63 @@ int main (int argc, char **argv)
 
 			for (i = 1 + rnd(3); i; i--)
 				set(0x2100 + to, to ? rnd(256) : rnd(8) ? 1 + rnd(15) : 0x8f);
+			continue;
+		}
+		if (waits && !rnd(4))
+		{
+			unsigned char	call[3] = { 0x20, 0, LOOPS >> 8 };
+			const unsigned	kind = rnd(8);
+
+			if (!(enabled & 0x80))
+			{
+				set(0x4200, enabled = 0x80 | (rnd(4) << 4));
+				PUT(cli);
+			}
+			if (kind == 0)
+				put(rdnmi, sizeof(rdnmi) - 1);
+			else if (kind < 3)
+			{
+				/* where the NMI does not read it first */
+				set(0x4200, enabled &= 0x7f);
+				PUT(call);
+			}
+			else if (kind == 3)
+			{
+				call[1] = 0x10;
+				PUT(call);
+			}
+			else
+			{
+				const int	code = kind > 5;
+				const unsigned	to = code ? LOOP_HDMA + 5 : 0x30;
+
+				set(0x420c, 0);
+				set(0x4370, 0);
+				set(0x4371, 0x80);
+				set(0x4372, TO_RAM & 0xff);
+				set(0x4373, (TO_RAM + 0x8000) >> 8);
+				set(0x4374, 0);
+				PUT(count);
+				set(0x30, 0);
+				if (code)
+					set_loop(LOOP_HDMA, itself, sizeof(itself));
+				set(0x2181, to & 0xff);
+				set(0x2182, to >> 8);
+				set(0x2183, 0);
+				if (rnd(4))
+					set(0x420c, 0x80);
+				if (code || rnd(2))
+				{
+					call[1] = code ? 0 : 0x20;
+					call[2] = (unsigned char) ((code ? LOOP_HDMA : LOOPS) >> 8);
+					PUT(call);
+				}
+				else
+					put(either, sizeof(either) - 1);
+				set(0x420c, 0);
+			}
+			if (rnd(2))
+				PUT(delay);
 			continue;
 		}
 		if (what < 12)
@@ -206,6 +302,10 @@ int main (int argc, char **argv)
 
 	for (i = TABLES; i < 0x7f00; i++)
 		rom[i] = (unsigned char) (!rnd(50) ? 0 : rnd(2) ? rnd(256) : PICK(counts));
+	/* one byte in each line */
+	for (i = TO_RAM; waits && i < 0x7fb0; i++)
+		rom[i] = (unsigned char) (1 + rnd(255));
+	rom[TO_RAM] = waits ? 0xff : rom[TO_RAM];
 	memcpy(rom + 0x6f00, irq, sizeof(irq));
 	memcpy(rom + 0x6f40, nmi, sizeof(nmi));
 

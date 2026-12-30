@@ -248,7 +248,8 @@ void S9xIdleLoopReset (void)
 {
 	CPU.Flags         &= ~IDLE_PROBE_FLAG;
 	IdleLoop.LastPC    = 0;
-	IdleLoop.WorkPC    = S9X_IDLE_NO_PC;
+	IdleLoop.WorkPC    = 0;
+	IdleLoop.WorkBytes = 0;
 	IdleLoop.WorkLines = 0;
 	IdleLoop.Armed     = FALSE;
 }
@@ -304,53 +305,124 @@ static void S9xIdleLoopRecord (void)
 	IdleLoop.IRQActive   = CPU.IRQActive;
 	IdleLoop.WaitingForInterrupt = CPU.WaitingForInterrupt;
 	IdleLoop.Trip        = 0;
-	IdleLoop.Answer      = S9X_IDLE_NO_ANSWER;
+	IdleLoop.Sources     = 0;
 	S9xIdleLoopHead();
 }
 
-/* The H-blank bit of $4212 now, and in change the next time it is another. */
-static INLINE uint8_t S9xIdleLoopHBlank (int32_t *change)
+/* $4212 now, as REGISTER_4212 has it, and in change the next time in this
+ * scanline that it is another. */
+static INLINE uint8_t S9xIdleLoop4212 (int32_t *change)
 {
+	const int32_t	below = CPU.V_Counter - (PPU.ScreenHeight + FIRST_VISIBLE_LINE);
+	const uint8_t	lines = (below < 0) ? 0 : (below < 3) ? 0x81 : 0x80;
+
 	*change = S9X_IDLE_NO_LIMIT;
 	if (CPU.Cycles < Timings.HBlankEnd)
 	{
 		*change = Timings.HBlankEnd;
-		return 1;
+		return lines | 0x40;
 	}
 	if (CPU.Cycles < Timings.HBlankStart)
 	{
 		*change = Timings.HBlankStart;
-		return 0;
+		return lines;
 	}
-	return 1;
+	return lines | 0x40;
 }
 
 /* A read that leaves directly mapped memory, while a trip is being
- * watched.  Two status registers a game polls while it waits answer
- * from the clock and change nothing a second read would see.  Every
- * other access counts as an effect. */
+ * watched.  Three status registers a game polls while it waits only change
+ * with the clock or in an event, and a second read sees what the first did.
+ * Every other access counts as an effect. */
 void S9xIdleLoopRead (const uint8_t *GetAddress, uint32_t Address)
 {
 	if ((intptr_t) GetAddress == MAP_CPU && (Address & 0xffff) == 0x4212)
 	{
 		int32_t change;
 
-		IdleLoop.Answer = S9xIdleLoopHBlank(&change);
+		IdleLoop.Answer[0] = S9xIdleLoop4212(&change);
+		IdleLoop.Sources  |= S9X_IDLE_4212;
 		if (change < IdleLoop.Limit)
 			IdleLoop.Limit = change;
 		IdleLoop.Reads++;
 	}
-	else if ((intptr_t) GetAddress != MAP_CPU || (Address & 0xffff) != 0x4210
-			|| Memory.FillRAM[0x4210] != MAX_5A22_VERSION)
-		IdleLoop.Effects++;
-	else
+	else if ((intptr_t) GetAddress == MAP_CPU && (Address & 0xffff) == 0x4210
+			&& Memory.FillRAM[0x4210] == MAX_5A22_VERSION)
+	{
+		IdleLoop.Sources |= S9X_IDLE_4210;
 		IdleLoop.Reads++;
+	}
+	else if ((intptr_t) GetAddress == MAP_PPU && (Address & 0xffff) == 0x3030 && Settings.SuperFX)
+	{
+		/* the SuperFX runs once a scanline, in an event */
+		IdleLoop.Answer[1] = Memory.FillRAM[0x3030];
+		IdleLoop.Sources  |= S9X_IDLE_3030;
+		IdleLoop.Reads++;
+	}
+	else
+		IdleLoop.Effects++;
+}
+
+/* Would the reads of the trip that was measured have the same answers now?
+ * Sets the limit until when. */
+static bool S9xIdleLoopSameAnswers (void)
+{
+	IdleLoop.Limit = S9X_IDLE_NO_LIMIT;
+	if (!IdleLoop.Sources)
+		return TRUE;
+	if ((IdleLoop.Sources & S9X_IDLE_4212) && S9xIdleLoop4212(&IdleLoop.Limit) != IdleLoop.TripAnswer[0])
+		return FALSE;
+	if ((IdleLoop.Sources & S9X_IDLE_3030) && Memory.FillRAM[0x3030] != IdleLoop.TripAnswer[1])
+		return FALSE;
+	return !(IdleLoop.Sources & S9X_IDLE_4210) || Memory.FillRAM[0x4210] == MAX_5A22_VERSION;
+}
+
+/* How many reads of an instruction of a loop could be of what the SuperFX
+ * writes to, which is only RAM of the game pak, or more than that.  A read of a
+ * register is one of them, a plain read of work RAM is not. */
+static uint32_t S9xIdleLoopPakReads (const uint8_t *code)
+{
+	const uint8_t	op = code[0];
+	uint32_t	address;
+
+	switch (op & 15)
+	{
+		case 0x4:
+		case 0x5:
+		case 0x6:	/* direct page */
+			address = (Registers.D.W + code[1]) & 0xffff;
+			break;
+		case 0xc:
+		case 0xd:
+		case 0xe:	/* absolute */
+			address = ICPU.ShiftedDB + code[1] + (code[2] << 8);
+			break;
+		case 0xf:	/* long */
+			address = code[1] | (code[2] << 8) | ((uint32_t) code[3] << 16);
+			break;
+		case 0x9:	/* immediate, or absolute with Y */
+			return (op >> 4) & 1;
+		case 0x1:
+		case 0x3:
+		case 0x7:	/* the address is in memory */
+			return 4;
+		case 0x2:	/* LDX immediate, or the address is in memory */
+			return ((op >> 4) & 1) << 2;
+		case 0xb:	/* TCD moves the direct page */
+			return (op == 0x5b) ? 4 : 0;
+		default:
+			return 0;
+	}
+	/* with an index in every second row */
+	if (op & 0x10)
+		return 1;
+	return (address & 0xfe0000) != 0x7e0000 && (address & 0x40ffff) >= 0x1fff;
 }
 
 /* Finds the loop Registers.PCw is in: a straight run of read-only
  * instructions closed by a branch or JMP back to its first one, in ROM
- * and inside one block of the memory map.  Such a run cannot write
- * memory and can only be left by its last instruction. */
+ * or work RAM and inside one block of the memory map.  Such a run cannot
+ * write memory and can only be left by its last instruction. */
 static bool S9xIdleLoopFind (void)
 {
 	const uint8_t *code = CPU.PCBase;
@@ -359,8 +431,10 @@ static bool S9xIdleLoopFind (void)
 	uint32_t start, end;
 	uint8_t  op;
 
-	if (!code || !Memory.BlockIsROM[(Registers.PBPC & 0xffffff) >> MEMMAP_SHIFT])
+	if (!code || (!Memory.BlockIsROM[(Registers.PBPC & 0xffffff) >> MEMMAP_SHIFT]
+			&& (uintptr_t) (code + pc) - (uintptr_t) Memory.RAM >= 0x20000))
 		return FALSE;
+	IdleLoop.PakReads = 0;
 
 	/* Forward to the instruction that closes the loop. */
 	for (;;)
@@ -370,6 +444,7 @@ static bool S9xIdleLoopFind (void)
 			return FALSE;
 		if (S9xIdleLoopOp[op] == 2)
 			break;
+		IdleLoop.PakReads += S9xIdleLoopPakReads(code + pc);
 		pc += ICPU.S9xOpLengths[op];
 		if ((pc ^ Registers.PCw) & ~MEMMAP_MASK)
 			return FALSE;
@@ -392,6 +467,7 @@ static bool S9xIdleLoopFind (void)
 		op = code[pc];
 		if (S9xIdleLoopOp[op] != 1 || ++count > 8)
 			return FALSE;
+		IdleLoop.PakReads += S9xIdleLoopPakReads(code + pc);
 	}
 
 	IdleLoop.Start = ICPU.ShiftedPB + start;
@@ -442,8 +518,7 @@ static void S9xIdleLoopProbe (void)
 		CPU.Flags     &= ~IDLE_PROBE_FLAG;
 		return;
 	}
-	else if (IdleLoop.HeadEvent != CPU.WhichEvent
-			&& (!IdleLoop.Trip || (IdleLoop.TripLine >= 0 && IdleLoop.TripLine != CPU.V_Counter)))
+	else if (IdleLoop.HeadEvent != CPU.WhichEvent && !IdleLoop.Trip)
 	{
 		S9xIdleLoopRecord();
 		return;
@@ -461,19 +536,18 @@ static void S9xIdleLoopProbe (void)
 			   The one that was measured is what the next will be, if
 			   it gets the same answer. */
 			trip = IdleLoop.Trip;
-			IdleLoop.Limit = S9X_IDLE_NO_LIMIT;
-			if (IdleLoop.Answer != S9X_IDLE_NO_ANSWER
-					&& IdleLoop.TripAnswer != S9xIdleLoopHBlank(&IdleLoop.Limit))
+			if (!S9xIdleLoopSameAnswers())
 			{
 				S9xIdleLoopRecord();
 				return;
 			}
 		}
-		else if (CPU.Cycles < IdleLoop.Limit && !Settings.SuperFX)
+		else if (CPU.Cycles < IdleLoop.Limit
+				&& (!Settings.SuperFX || IdleLoop.Reads - IdleLoop.HeadReads == IdleLoop.PakReads))
 		{
-			IdleLoop.Trip       = trip;
-			IdleLoop.TripAnswer = IdleLoop.Answer;
-			IdleLoop.TripLine   = IdleLoop.Reads == IdleLoop.HeadReads ? -1 : CPU.V_Counter;
+			IdleLoop.Trip          = trip;
+			IdleLoop.TripAnswer[0] = IdleLoop.Answer[0];
+			IdleLoop.TripAnswer[1] = IdleLoop.Answer[1];
 		}
 		else
 			IdleLoop.Trip = 0;
@@ -495,8 +569,18 @@ static void S9xIdleLoopProbe (void)
 		return;
 	}
 
-	/* This code does work.  Leave it alone for a while. */
-	IdleLoop.WorkPC    = Registers.PCw;
+	/* This code does work.  Leave it alone for a while: the loop, because the
+	 * next one can be a wait, or what is around here if it is not in one. */
+	if (IdleLoop.Armed)
+	{
+		IdleLoop.WorkPC    = IdleLoop.Start & 0xffff;
+		IdleLoop.WorkBytes = IdleLoop.End - IdleLoop.Start;
+	}
+	else
+	{
+		IdleLoop.WorkPC    = Registers.PCw - S9X_IDLE_REACH;
+		IdleLoop.WorkBytes = 2 * S9X_IDLE_REACH + 1;
+	}
 	IdleLoop.WorkLines = S9X_IDLE_WORK_LINES;
 	IdleLoop.Armed     = FALSE;
 	CPU.Flags         &= ~IDLE_PROBE_FLAG;
@@ -511,7 +595,7 @@ static INLINE void S9xIdleLoopLook (void)
 
 	if (pc - IdleLoop.LastPC + S9X_IDLE_REACH <= 2 * S9X_IDLE_REACH)
 	{
-		if (pc - IdleLoop.WorkPC + S9X_IDLE_REACH > 2 * S9X_IDLE_REACH || --IdleLoop.WorkLines < 0)
+		if (pc - IdleLoop.WorkPC >= IdleLoop.WorkBytes || --IdleLoop.WorkLines < 0)
 			CPU.Flags |= IDLE_PROBE_FLAG;
 	}
 
@@ -840,7 +924,7 @@ static void S9xEndScreenRefresh (void)
 		speedhacks_manager();
 
 	S9xApplyCheats();
-	IdleLoop.Trip = 0; /* cheats write to memory */
+	IdleLoop.Armed = FALSE; /* cheats write to memory */
 }
 
 /* Starts a frame at its first line. */
@@ -1357,7 +1441,7 @@ static uint8_t S9xDoHDMA (uint8_t byte)
 
 
 				if (p->ReverseTransfer)
-					IdleLoop.Trip = 0;
+					IdleLoop.Armed = FALSE;
 
 				if (!p->ReverseTransfer)
 				{
