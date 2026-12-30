@@ -3454,13 +3454,563 @@ stop:
 #pragma GCC diagnostic pop
 #endif
 
+/* Waits of the SPC700.
+ *
+ * Most of what a sound program does is to look at the ports and at a timer, in
+ * calls of a few functions, until there is something in one of them.  One round of
+ * that has more instructions than there is time for in a scanline, which is about
+ * as long as a run is.  So it is taken down once, over as many runs as it takes,
+ * with the registers before each instruction and how long that took.  If the
+ * registers are the same after it, and it wrote nothing that was not there before,
+ * the next round does the same: then the SPC700 is parked.
+ *
+ * It goes on when the SNES writes something else to a port, and before the first
+ * read that a timer has something for.  Nothing else changes what it reads, but for
+ * the echo: it is not parked where that could be written to what it uses.
+ *
+ * Until then nobody sees how far it is, so a run and the end of a line do nothing
+ * but keep the time.  The SPC700, the timers and the DSP are behind then, and catch
+ * up when it goes on, or at the end of the frame.  The DSP has more samples to do at
+ * a time for that too.
+ *
+ * None of this is in a state.  That has everything as it is without it. */
+#define SPC_ROUND	64	/* the most instructions, with those on the way to it */
+#define SPC_NO_TIMER	0xff
+
+enum { SPC_FREE, SPC_TAKEN_DOWN, SPC_PARKED };
+
+typedef struct
+{
+	spc_regs_t regs;  /* before it */
+	uint8_t need;     /* the time that there has to be for it */
+	uint8_t took;
+	uint8_t timer;    /* that it reads and finds nothing in, or SPC_NO_TIMER */
+} spc_step_t;
+
+static struct
+{
+	int mode;
+	int count;        /* of steps */
+	int at;           /* the next one, when it is parked */
+	int length;       /* time of a round */
+	int again;        /* how many times it began anew */
+	int timers;       /* a bit for each that is read */
+	int until;        /* the last time before a timer has something */
+	int asked;        /* the time that it was last to run to */
+	int behind;       /* the ends of lines are still to be done */
+	uint32_t pages [8];       /* 256 bytes of RAM each, that are read */
+	spc_step_t step [SPC_ROUND];
+
+	/* When to look for one: in a while, and that doubles each time there is
+	   none; or at once where the last one was */
+	int lines;
+	int pause;
+	int known;
+	int low, high;
+	uint16_t where [SPC_ROUND];
+} spc_wait;
+
+#define SPC_PAUSE	4
+#define SPC_PAUSE_MAX	64
+
+static void spc_wait_free( void )
+{
+	spc_wait.mode   = SPC_FREE;
+	spc_wait.behind = 0;
+}
+
+static void spc_wait_begin( void )
+{
+	spc_wait.mode  = SPC_TAKEN_DOWN;
+	spc_wait.count = 0;
+	memset( spc_wait.pages, 0, sizeof spc_wait.pages );
+}
+
+/* At the end of a line: is it time to look for a wait? */
+static void spc_wait_look( void )
+{
+	const int pc = m.cpu_regs.pc;
+	int i;
+
+	if ( spc_wait.mode != SPC_FREE || allow_time_overflow )
+		return;
+	if ( pc >= spc_wait.low && pc <= spc_wait.high )
+		for ( i = 0; i < spc_wait.known; i++ )
+			if ( spc_wait.where [i] == pc )
+			{
+				spc_wait.lines = 0;
+				break;
+			}
+	if ( --spc_wait.lines >= 0 )
+		return;
+	spc_wait.again = 0;
+	spc_wait_begin();
+}
+
+/* This is not one. */
+static void spc_wait_none( void )
+{
+	spc_wait.mode  = SPC_FREE;
+	spc_wait.pause = spc_wait.pause * 2 > SPC_PAUSE_MAX ? SPC_PAUSE_MAX : spc_wait.pause * 2;
+	if ( !spc_wait.pause )
+		spc_wait.pause = SPC_PAUSE;
+	spc_wait.lines = spc_wait.pause;
+}
+
+#define SPC_NEVER	0x4000	/* or not for so long that it can be looked at again then */
+
+/* The time from now when a timer has something that can be read, which can be past */
+static int spc_timer_ready( const Timer *t )
+{
+	if ( t->counter )
+		return 0;
+	if ( !t->enabled )
+		return SPC_NEVER;
+	return t->next_time + TIMER_MUL( t, IF_0_THEN_256( t->period - t->divider ) - 1 );
+}
+
+/* What an instruction accesses, and how it goes on */
+typedef struct
+{
+	int read, read2;  /* addresses, or -1 */
+	int when;         /* the first is read, from the end */
+	int write;
+	int writes;       /* bytes */
+	int branch;       /* 1 if it is taken, 0 if not, or -1 */
+} spc_access_t;
+
+/* 0 if the instruction is none of those that a wait has. */
+static int spc_wait_access( spc_access_t *s, int opcode, const uint8_t *next )
+{
+	const spc_regs_t *const r = &m.cpu_regs;
+	const int dp = (r->psw & P20) ? 0x100 : 0;
+
+	s->read   = s->read2 = s->write = s->branch = -1;
+	s->when   = 0;
+	s->writes = 1;
+	switch ( opcode )
+	{
+		/* NOP, CLRC, SETC, NOTC, CLRP, SETP, what works on registers, and
+		 * the second operand is a number */
+		case 0x00: case 0x60: case 0x80: case 0xED: case 0x20: case 0x40:
+		case 0x7D: case 0xDD: case 0x5D: case 0xFD: case 0x1C: case 0x5C: case 0x3C: case 0x7C:
+		case 0xBC: case 0x9C: case 0x3D: case 0x1D: case 0xFC: case 0xDC:
+		case 0xE8: case 0xCD: case 0x8D: case 0x68: case 0xC8: case 0xAD:
+		case 0x28: case 0x08: case 0x48: case 0x88: case 0xA8:
+		case 0x5F:
+			return 1;
+
+		/* MOV, CMP, AND, OR, EOR, ADC and SBC with dp */
+		case 0xE4: case 0xEB: case 0xF8: case 0x64: case 0x3E: case 0x7E:
+		case 0x24: case 0x04: case 0x44: case 0x84: case 0xA4:
+			s->read = dp + next [0];
+			return 1;
+
+		/* and abs */
+		case 0xE5: case 0xEC: case 0xE9: case 0x65: case 0x1E: case 0x5E:
+		case 0x25: case 0x05: case 0x45: case 0x85: case 0xA5:
+			s->read = GET_LE16( next );
+			return 1;
+
+		case 0xF4: case 0xFB: /* MOV dp+X */
+			s->read = dp + ((next [0] + r->x) & 0xFF);
+			return 1;
+
+		case 0xF5: case 0xF6: /* MOV A,abs+X and abs+Y */
+			s->read = GET_LE16( next ) + (opcode == 0xF5 ? r->x : r->y);
+			return s->read < ROM_ADDR;
+
+		case 0x78: /* CMP dp,#imm */
+			s->read = dp + next [1];
+			s->when = -1;
+			return 1;
+
+		case 0x69: /* CMP dp,dp */
+			s->read  = dp + next [1];
+			s->when  = -1;
+			s->read2 = dp + next [0];
+			return 1;
+
+		case 0xC4: case 0xCB: case 0xD8: /* MOV dp */
+			s->write = dp + next [0];
+			return 1;
+
+		case 0xC5: case 0xCC: case 0xC9: /* MOV abs */
+			s->write = GET_LE16( next );
+			return 1;
+
+		case 0xFA: /* MOV dp,dp */
+			s->read = dp + next [0];
+			s->when = -2;
+			/* fall through */
+		case 0x8F: /* MOV dp,#imm */
+			s->write = dp + next [1];
+			return 1;
+
+		case 0x3F: /* CALL */
+			s->write  = 0xFF + r->sp;
+			s->writes = 2;
+			return r->sp >= 2;
+
+		case 0x2D: case 0x4D: case 0x6D: case 0x0D: /* PUSH */
+			s->write = 0x100 + r->sp;
+			return r->sp >= 2;
+
+		case 0x6F: /* RET */
+			s->read2 = 0x102 + r->sp;
+			/* fall through */
+		case 0xAE: case 0xCE: case 0xEE: /* POP */
+			s->read = 0x101 + r->sp;
+			return r->sp < 0xFE;
+
+		case 0x2F: s->branch = 1; return 1;
+		case 0x10: s->branch = !(r->psw & N80); return 1;
+		case 0x30: s->branch = !!(r->psw & N80); return 1;
+		case 0x50: s->branch = !(r->psw & V40); return 1;
+		case 0x70: s->branch = !!(r->psw & V40); return 1;
+		case 0x90: s->branch = !(r->psw & C01); return 1;
+		case 0xB0: s->branch = !!(r->psw & C01); return 1;
+		case 0xD0: s->branch = !(r->psw & Z02); return 1;
+		case 0xF0: s->branch = !!(r->psw & Z02); return 1;
+
+		case 0x03: case 0x23: case 0x43: case 0x63: /* BBS */
+		case 0x83: case 0xA3: case 0xC3: case 0xE3:
+		case 0x13: case 0x33: case 0x53: case 0x73: /* BBC */
+		case 0x93: case 0xB3: case 0xD3: case 0xF3:
+		case 0x2E: /* CBNE dp */
+			s->read   = dp + next [0];
+			s->when   = -4;
+			s->branch = 2; /* that depends on it */
+			return 1;
+	}
+	return 0;
+}
+
+/* Time goes by.  The timers have theirs from now on. */
+static void spc_pass( int time )
+{
+	int i;
+
+	m.spc_time += time;
+	m.dsp_time -= time;
+	for ( i = 0; i < TIMER_COUNT; i++ )
+		m.timers [i].next_time -= time;
+}
+
+#define SPC_IS_PORT( addr )	(((addr) & ~3) == 0xF0 + R_CPUIO0)
+
+/* The echo buffer goes from page ESA on, and round the end of RAM.  With a length of
+ * 0 it has one sample. */
+static int spc_echo_hits( int page )
+{
+	int bytes = (dsp_m.regs [R_EDL] & 0x0F) * 0x800, i;
+
+	if ( bytes < dsp_m.echo_length )
+		bytes = dsp_m.echo_length;
+	for ( i = 0; !i || i < bytes >> 8; i++, page++ )
+		if ( spc_wait.pages [page >> 5 & 7] >> (page & 31) & 1 )
+			return 1;
+	return 0;
+}
+
+/* The steps from this one on are a round. */
+static void spc_wait_park( int first )
+{
+	int i;
+
+	if ( !(dsp_m.regs [R_FLG] & 0x20) &&
+			(spc_echo_hits( dsp_m.t_esa ) || spc_echo_hits( dsp_m.regs [R_ESA] )) )
+	{
+		spc_wait_none();
+		return;
+	}
+	spc_wait.count -= first;
+	memmove( spc_wait.step, &spc_wait.step [first], spc_wait.count * sizeof spc_wait.step [0] );
+	spc_wait.mode   = SPC_PARKED;
+	spc_wait.at     = 0;
+	spc_wait.length = 0;
+	spc_wait.timers = 0;
+	spc_wait.pause  = 0;
+	spc_wait.lines  = SPC_PAUSE;
+	spc_wait.known  = spc_wait.count;
+	spc_wait.low    = 0xFFFF;
+	spc_wait.high   = 0;
+	for ( i = 0; i < spc_wait.count; i++ )
+	{
+		const spc_step_t *const s = &spc_wait.step [i];
+		const int at = s->regs.pc;
+
+		spc_wait.length += s->took;
+		if ( s->timer != SPC_NO_TIMER )
+			spc_wait.timers |= 1 << s->timer;
+		spc_wait.where [i] = (uint16_t) at;
+		if ( spc_wait.low > at )
+			spc_wait.low = at;
+		if ( spc_wait.high < at )
+			spc_wait.high = at;
+	}
+}
+
+/* Runs one instruction and takes it down.  0 if that was the end of it, one way or
+ * the other. */
+static int spc_wait_step( void )
+{
+	spc_step_t *const s = &spc_wait.step [spc_wait.count];
+	const int pc     = m.cpu_regs.pc;
+	const int opcode = m.ram.ram [pc];
+	const int need   = m.cycle_table [opcode];
+	const uint8_t *const next = &m.ram.ram [pc + 1];
+	int read [2], i, time, was = 0;
+	spc_access_t a;
+
+	/* A round ends where it goes back to something. */
+	if ( spc_wait.count && pc <= spc_wait.step [spc_wait.count - 1].regs.pc )
+		for ( i = spc_wait.count; --i >= 0; )
+			if ( spc_wait.step [i].regs.pc == pc
+					&& !memcmp( &spc_wait.step [i].regs, &m.cpu_regs, sizeof m.cpu_regs ) )
+			{
+				spc_wait_park( i );
+				return 0;
+			}
+	if ( spc_wait.count == SPC_ROUND || pc >= 0xFFF0 || !spc_wait_access( &a, opcode, next ) )
+	{
+		spc_wait_none();
+		return 0;
+	}
+
+	s->regs  = m.cpu_regs;
+	s->need  = (uint8_t) need;
+	s->timer = SPC_NO_TIMER;
+	spc_wait.pages [pc >> 13] |= (uint32_t) 1 << (pc >> 8 & 31);
+	spc_wait.pages [(pc + 2) >> 13] |= (uint32_t) 1 << ((pc + 2) >> 8 & 31);
+
+	read [0] = a.read;
+	read [1] = a.read2;
+	for ( i = 0; i < 2; i++ )
+	{
+		const int reg = read [i] - 0xF0;
+
+		if ( read [i] < 0 )
+			continue;
+		if ( (unsigned) reg >= 0x10 )
+			spc_wait.pages [read [i] >> 13] |= (uint32_t) 1 << (read [i] >> 8 & 31);
+		else if ( !i && reg >= R_T0OUT )
+		{
+			const int ready = spc_timer_ready( &m.timers [reg - R_T0OUT] );
+
+			s->timer = (uint8_t) (reg - R_T0OUT);
+			if ( need + a.when >= ready )
+			{
+				/* It has something: that is not for nothing. */
+				spc_wait_free();
+				spc_wait.lines = 0;
+				return 0;
+			}
+		}
+		else if ( !SPC_IS_PORT( read [i] ) && reg != R_F8 && reg != R_F9 )
+		{
+			spc_wait_none();
+			return 0;
+		}
+	}
+	if ( a.write >= 0 )
+	{
+		if ( (a.write >= 0xF0 && a.write < 0x100 && !SPC_IS_PORT( a.write )) || a.write >= ROM_ADDR )
+		{
+			spc_wait_none();
+			return 0;
+		}
+		was = GET_LE16( &m.ram.ram [a.write] );
+		spc_wait.pages [a.write >> 13] |= (uint32_t) 1 << (a.write >> 8 & 31);
+	}
+
+	time = m.spc_time;
+	if ( a.branch < 0 )
+		spc_run_( time + need );
+	else
+	{
+		/* These are shorter if they go on, and then there could be time for
+		 * another one. */
+		int to = pc + 2;
+
+		if ( a.branch == 2 )
+		{
+			int temp = m.ram.ram [a.read];
+
+			if ( s->timer != SPC_NO_TIMER )
+			{
+				if ( need + a.when >= m.timers [s->timer].next_time )
+					spc_run_timer_( &m.timers [s->timer], need + a.when );
+				temp = 0;
+			}
+			else if ( a.read >= 0xF0 && a.read < 0x100 )
+				temp = m.smp_regs [1] [a.read - 0xF0];
+			if ( opcode == 0x2E )
+				a.branch = temp != m.cpu_regs.a;
+			else
+				a.branch = (temp >> (opcode >> 5) & 1) != (opcode >> 4 & 1);
+			to++;
+		}
+		if ( a.branch )
+			to += (int8_t) m.ram.ram [to - 1];
+		m.cpu_regs.pc = to & 0xFFFF;
+		spc_pass( a.branch ? need : need - 2 );
+	}
+	time = m.spc_time - time;
+	s->took = (uint8_t) time;
+	spc_wait.count++;
+
+	if ( a.write >= 0 )
+	{
+		const int now = GET_LE16( &m.ram.ram [a.write] );
+
+		if ( a.writes == 2 ? now != was : (uint8_t) now != (uint8_t) was )
+		{
+			/* It could be there the next time. */
+			if ( ++spc_wait.again > 3 )
+			{
+				spc_wait_none();
+				return 0;
+			}
+			spc_wait_begin();
+		}
+	}
+	return 1;
+}
+
+/* Goes on with the rounds, for as long as there is time and the timers have
+ * nothing. */
+static void spc_wait_go_on( int end_time )
+{
+	const spc_step_t *s = &spc_wait.step [spc_wait.at];
+	int end = end_time - m.spc_time;
+	int first = SPC_NEVER, time = 0, i;
+
+	for ( i = 0; i < TIMER_COUNT; i++ )
+		if ( spc_wait.timers >> i & 1 )
+		{
+			const int ready = spc_timer_ready( &m.timers [i] );
+
+			if ( first > ready )
+				first = ready;
+		}
+	first--; /* the reads are before the time that it has something */
+	spc_wait.until = m.spc_time + first;
+	spc_wait.asked = end_time;
+	if ( first < end )
+	{
+		end = first;
+		spc_wait_free();
+		spc_wait.lines = 0;
+	}
+
+	/* A branch that is not taken needs two more than it takes. */
+	if ( end - 2 >= spc_wait.length )
+		time = (end - 2) / spc_wait.length * spc_wait.length;
+	while ( time + s->need <= end )
+	{
+		time += s->took;
+		if ( ++spc_wait.at == spc_wait.count )
+			spc_wait.at = 0;
+		s = &spc_wait.step [spc_wait.at];
+	}
+
+	m.cpu_regs = s->regs;
+	spc_pass( time );
+}
+
+/* The timers go up to where the SPC700 is. */
+static void spc_run_timers( void )
+{
+	int i;
+
+	for ( i = 0; i < TIMER_COUNT; i++ )
+	{
+		if ( 0 >= m.timers[i].next_time )
+			spc_run_timer_( &m.timers [i], 0 );
+	}
+}
+
+/* And so does the DSP, at the end of a line. */
+static void spc_end_line( void )
+{
+	spc_run_timers();
+	if ( m.dsp_time < 0 )
+	{
+		RUN_DSP( 0, MAX_REG_TIME );
+	}
+}
+
+/* Does the ends of lines that were left out.  The last one began the time at 0. */
+static void spc_wait_lines( void )
+{
+	if ( !spc_wait.behind )
+		return;
+	spc_wait.behind = 0;
+	spc_wait_go_on( 0 );
+	spc_end_line();
+}
+
+/* Everything is as it would be without a wait. */
+static void spc_wait_catch_up( void )
+{
+	if ( spc_wait.mode == SPC_PARKED )
+	{
+		const int asked = spc_wait.asked;
+
+		spc_wait_lines();
+		spc_wait_go_on( asked );
+	}
+}
+
+static S9X_NOINLINE_HOT uint8_t* spc_run_wait_( int end_time )
+{
+	while ( spc_wait.mode == SPC_TAKEN_DOWN )
+	{
+		if ( m.spc_time + m.cycle_table [m.ram.ram [m.cpu_regs.pc]] > end_time )
+			return &m.smp_regs [0] [R_CPUIO0];
+		if ( !spc_wait_step() )
+			break;
+	}
+	if ( spc_wait.mode == SPC_PARKED )
+	{
+		spc_wait_lines();
+		spc_wait_go_on( end_time );
+	}
+	if ( spc_wait.mode == SPC_FREE && m.spc_time + m.cycle_table [m.ram.ram [m.cpu_regs.pc]] <= end_time )
+		return spc_run_( end_time );
+	return &m.smp_regs [0] [R_CPUIO0];
+}
+
 /* Runs the SPC700 up to a time, and returns its ports.  The SNES asks for this
  * many times a line, and often there is not even one instruction to run. */
 static INLINE uint8_t* spc_run_until_( int end_time )
 {
 	if ( m.spc_time + m.cycle_table [m.ram.ram [m.cpu_regs.pc]] > end_time && !allow_time_overflow )
 		return &m.smp_regs[0][R_CPUIO0];
+	if ( spc_wait.mode != SPC_FREE )
+	{
+		if ( spc_wait.mode != SPC_PARKED || end_time > spc_wait.until )
+			return spc_run_wait_( end_time );
+		spc_wait.asked = end_time;
+		return &m.smp_regs[0][R_CPUIO0];
+	}
 	return spc_run_( end_time );
+}
+
+/* The SNES writes to a port at this time. */
+static INLINE void spc_write_port( int time, int port, uint8_t byte )
+{
+	uint8_t *const at = &spc_run_until_( time ) [0x10 + port];
+
+	/* What it reads or has written is something else now. */
+	if ( spc_wait.mode != SPC_FREE && (*at != byte || m.ram.ram [0xF4 + port] != byte) )
+	{
+		spc_wait_catch_up();
+		spc_wait_free();
+	}
+	*at = byte;
+	m.ram.ram [0xF4 + port] = byte;
 }
 
 /* Runs SPC to end_time and starts a new time frame at 0.
@@ -3475,27 +4025,29 @@ static INLINE uint8_t* spc_run_until_( int end_time )
 
 static void spc_end_frame( int end_time )
 {
-	int i;
+	if ( spc_wait.mode == SPC_PARKED && end_time <= spc_wait.until )
+	{
+		m.spc_time      -= end_time;
+		spc_wait.until  -= end_time;
+		spc_wait.asked   = 0;
+		spc_wait.behind  = 1;
+		return;
+	}
+
 	/* Catch CPU up to as close to end as possible. If final instruction
 	   would exceed end, does NOT execute it and leaves m.spc_time < end. */
 
 	if ( end_time > m.spc_time )
 		spc_run_until_( end_time );
 
-	m.spc_time -= end_time;
+	m.spc_time     -= end_time;
+	spc_wait.until -= end_time;
+	spc_wait.asked  = 0;
 
-	/* Catch timers up to CPU */
-	for ( i = 0; i < TIMER_COUNT; i++ )
-	{
-		if ( 0 >= m.timers[i].next_time )
-			spc_run_timer_( &m.timers [i], 0 );
-	}
+	/* Catch timers and DSP up to CPU */
+	spc_end_line();
 
-	/* Catch DSP up to CPU */
-	if ( m.dsp_time < 0 )
-	{
-		RUN_DSP( 0, MAX_REG_TIME );
-	}
+	spc_wait_look();
 }
 
 /* Support SNES_MEMORY_APURAM */
@@ -3522,6 +4074,8 @@ static void spc_set_tempo( int t )
 static void spc_reset_common( int timer_counter_init )
 {
 	int i;
+
+	spc_wait_free();
 	for ( i = 0; i < TIMER_COUNT; i++ )
 		m.smp_regs[1][R_T0OUT + i] = timer_counter_init;
 	
@@ -3906,8 +4460,7 @@ uint8_t S9xAPUReadPort (int port)	{ return ((uint8_t) spc_run_until_(S9X_APU_GET
 
 void S9xAPUWritePort (int port, uint8_t byte)
 {
-	spc_run_until_( S9X_APU_GET_CLOCK(CPU.Cycles) ) [0x10 + port] = byte;
-	m.ram.ram [0xF4 + port] = byte;
+	spc_write_port( S9X_APU_GET_CLOCK(CPU.Cycles), port, byte );
 }
 
 void S9xAPUSetReferenceTime (int32_t cpucycles)
@@ -3932,6 +4485,14 @@ void S9xAPUExecute (void)
 
 	spc_remainder  = parts - clocks * ratio_denominator;
 	reference_time = CPU.Cycles;
+}
+
+/* At the end of a frame, before anything is done with the sound or the state.  How
+ * far the timers are depends on what was left out, and a state should not. */
+void S9xAPUEndFrame (void)
+{
+	spc_wait_catch_up();
+	spc_run_timers();
 }
 
 void S9xAPUTimingSetSpeedup (int ticks)

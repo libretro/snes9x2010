@@ -966,6 +966,7 @@ void S9xMainLoop (void)
 		}
 	} while (!(AfterOp & AFTER_FRAME));
 
+	S9xAPUEndFrame();
 	S9xScheduleForState();
 }
 

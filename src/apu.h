@@ -416,15 +416,17 @@ uint8_t *spc_apuram (void);
 
 typedef struct
 {
-	struct
-	{
-		int pc;
-		int a;
-		int x;
-		int y;
-		int psw;
-		int sp;
-	} cpu_regs;
+	int pc;
+	int a;
+	int x;
+	int y;
+	int psw;
+	int sp;
+} spc_regs_t;
+
+typedef struct
+{
+	spc_regs_t cpu_regs;
 
 	int  dsp_time;
 	int  spc_time;
@@ -471,6 +473,7 @@ void S9xSoftResetAPU (void);
 uint8_t S9xAPUReadPort (int port);
 void S9xAPUWritePort (int port, uint8_t byte);
 void S9xAPUExecute (void);
+void S9xAPUEndFrame (void);
 void S9xAPUSetReferenceTime (int32_t cpucycles);
 void S9xAPUTimingSetSpeedup (int ticks);
 void S9xAPUAllowTimeOverflow (uint8_t allow);

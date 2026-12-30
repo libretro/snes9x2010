@@ -131,12 +131,12 @@ int main (int argc, char **argv)
 				if (way)
 					for (t = 1; t < port; t++)
 						spc_run_until_( t );
-				spc_run_until_( port );
-				m.smp_regs [1] [R_CPUIO0 + rnd(4)] = (uint8_t) rnd(256);
+				spc_write_port( port, rnd(4), (uint8_t) rnd(256) );
 				if (way)
 					for (t = port + 1; t < length; t++)
 						spc_run_until_( t );
 				spc_end_frame( length );
+				S9xAPUEndFrame();
 
 				/* nor does it matter that a state is taken, or loaded */
 				if (way && !(i % 5))
