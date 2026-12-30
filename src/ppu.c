@@ -2034,6 +2034,7 @@ static INLINE void RenderScreen (uint8_t sub)
 			BG.EnableMath = !sub && (S9xRenderFillRAM(0x2131) & (1 << n)); \
 			BG.TileSizeH = 8; \
 			BG.TileSizeV = (S9xCurRenderRegs->BG[n].BGSize) ? 16 : 8; \
+			BG.TileAddress = S9xCurRenderRegs->BG[n].NameBase << 1; \
 			S9xSelectTileConverter(depth, 1, sub, S9xCurRenderRegs->BGMosaic[n]); \
 				if (S9xCurRenderRegs->BGMosaic[n]) \
 					DrawBackgroundMosaic(n, D + Zh, D + Zl); \
@@ -2048,6 +2049,7 @@ static INLINE void RenderScreen (uint8_t sub)
 			BG.EnableMath = !sub && (S9xRenderFillRAM(0x2131) & (1 << n)); \
 			BG.TileSizeH = 8; \
 			BG.TileSizeV = (S9xCurRenderRegs->BG[n].BGSize) ? 16 : 8; \
+			BG.TileAddress = S9xCurRenderRegs->BG[n].NameBase << 1; \
 			S9xSelectTileConverter(depth, hires, sub, S9xCurRenderRegs->BGMosaic[n]); \
 			\
 				BG.OffsetSizeH = 8; \

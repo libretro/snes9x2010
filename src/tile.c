@@ -191,6 +191,8 @@
  * `#include "tile.c"`); that's gone. */
 
 
+#include <string.h>
+
 #include <retro_inline.h>
 
 #include "snes9x.h"
@@ -1236,6 +1238,12 @@ enum
             GFX.SubZBuffer[Offset + 2 * N]); \
         GFX.DB[Offset + 2 * N] = GFX.DB[Offset + 2 * N + 1] = GFX.Z2; \
     }
+
+/* Where in its line a pixel is.  Of a tile that starts left of the first line it
+ * is in the end of the one before, which is the length of a line up from there;
+ * that length, the pitch of the buffer, need not be a power of two. */
+#define OFFSET_IN_LINE(O) \
+    (((int32_t) (O) < 0) ? (O) + S9xCurRenderRegs->RealPPL : (O) % S9xCurRenderRegs->RealPPL)
 
 /* True when a run of W pixels (8 for a tile, up to 16 for a mosaic one) starting at OffsetInLine could contain a
  * subpixel equal to 0, S9xCurRenderRegs->RealPPL, or (SNES_WIDTH - 1) * 2. Conservative
@@ -2806,7 +2814,7 @@ static S9X_ALWAYS_INLINE void tile_draw_wide8 (const uint8_t *pix, const int hfl
 static S9X_ALWAYS_INLINE void tile_draw_wide (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, uint32_t EndPixel, uint32_t StartLine, uint32_t LineCount,
 	const int shape, const int interlace, const int math)
 {
-	const uint32_t	ppl  = S9xCurRenderRegs->PPL, OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+	const uint32_t	ppl  = S9xCurRenderRegs->PPL, OffsetInLine = OFFSET_IN_LINE(Offset);
 	const uint32_t	flip = (Tile & H_FLIP) ? 7 : 0;
 	const int	step = ((Tile & V_FLIP) ? -8 : 8) * (interlace ? 2 : 1);
 	uint8_t	*pCache, Pix;
@@ -4231,7 +4239,7 @@ static void DrawMosaicPixel16_Hires (uint32_t Tile, uint32_t Offset, uint32_t St
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4267,7 +4275,7 @@ static void DrawMosaicPixel16Add_Hires (uint32_t Tile, uint32_t Offset, uint32_t
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4303,7 +4311,7 @@ static void DrawMosaicPixel16AddBrightness_Hires (uint32_t Tile, uint32_t Offset
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4339,7 +4347,7 @@ static void DrawMosaicPixel16AddF1_2_Hires (uint32_t Tile, uint32_t Offset, uint
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4375,7 +4383,7 @@ static void DrawMosaicPixel16AddS1_2_Hires (uint32_t Tile, uint32_t Offset, uint
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4411,7 +4419,7 @@ static void DrawMosaicPixel16AddS1_2Brightness_Hires (uint32_t Tile, uint32_t Of
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4447,7 +4455,7 @@ static void DrawMosaicPixel16Sub_Hires (uint32_t Tile, uint32_t Offset, uint32_t
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4483,7 +4491,7 @@ static void DrawMosaicPixel16SubF1_2_Hires (uint32_t Tile, uint32_t Offset, uint
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4519,7 +4527,7 @@ static void DrawMosaicPixel16SubS1_2_Hires (uint32_t Tile, uint32_t Offset, uint
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4799,7 +4807,7 @@ static void DrawMosaicPixel16_HiresInterlace (uint32_t Tile, uint32_t Offset, ui
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4835,7 +4843,7 @@ static void DrawMosaicPixel16Add_HiresInterlace (uint32_t Tile, uint32_t Offset,
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4871,7 +4879,7 @@ static void DrawMosaicPixel16AddBrightness_HiresInterlace (uint32_t Tile, uint32
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4907,7 +4915,7 @@ static void DrawMosaicPixel16AddF1_2_HiresInterlace (uint32_t Tile, uint32_t Off
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4943,7 +4951,7 @@ static void DrawMosaicPixel16AddS1_2_HiresInterlace (uint32_t Tile, uint32_t Off
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -4979,7 +4987,7 @@ static void DrawMosaicPixel16AddS1_2Brightness_HiresInterlace (uint32_t Tile, ui
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -5015,7 +5023,7 @@ static void DrawMosaicPixel16Sub_HiresInterlace (uint32_t Tile, uint32_t Offset,
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -5051,7 +5059,7 @@ static void DrawMosaicPixel16SubF1_2_HiresInterlace (uint32_t Tile, uint32_t Off
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -5087,7 +5095,7 @@ static void DrawMosaicPixel16SubS1_2_HiresInterlace (uint32_t Tile, uint32_t Off
     if (IS_BLANK_TILE())
         return;
     SELECT_PALETTE();
-    OffsetInLine = Offset % S9xCurRenderRegs->RealPPL;
+    OffsetInLine = OFFSET_IN_LINE(Offset);
     hires_edge = HIRES_EDGE_SPAN(Width);
     if (Tile & H_FLIP)
         StartPixel = 7 - StartPixel;
@@ -8865,7 +8873,7 @@ static TARGET void NAME (TILE_ARGS) \
 	TILE_X86_BEGIN(BASE) \
 	if (HIRES) \
 	{ \
-		uint32_t OffsetInLine = Offset % S9xCurRenderRegs->RealPPL; \
+		uint32_t OffsetInLine = OFFSET_IN_LINE(Offset); \
 		if (HIRES_EDGE_RUN()) \
 		{ \
 			BASE(Tile, Offset, StartLine, LineCount); \
@@ -8945,7 +8953,7 @@ static TILE_AVX2 void NAME (TILE_ARGS) \
 	TILE_X86_BEGIN(BASE) \
 	if (HIRES) \
 	{ \
-		uint32_t OffsetInLine = Offset % S9xCurRenderRegs->RealPPL; \
+		uint32_t OffsetInLine = OFFSET_IN_LINE(Offset); \
 		if (HIRES_EDGE_RUN()) \
 		{ \
 			BASE(Tile, Offset, StartLine, LineCount); \
@@ -9018,7 +9026,7 @@ static TILE_AVX512 void NAME (TILE_ARGS) \
 	TILE_X86_BEGIN(BASE) \
 	if (HIRES) \
 	{ \
-		uint32_t OffsetInLine = Offset % S9xCurRenderRegs->RealPPL; \
+		uint32_t OffsetInLine = OFFSET_IN_LINE(Offset); \
 		if (HIRES_EDGE_RUN()) \
 		{ \
 			BASE(Tile, Offset, StartLine, LineCount); \
@@ -9384,8 +9392,21 @@ void S9xSelectTileConverter_Depth8 (void)
 	BG.DirectColourMode = S9xRenderFillRAM(0x2130) & 1;
 }
 
+/* A hires tile is two next to each other, and beside the last of a background's
+ * 1024 is its first.  That is neither the tile after it in VRAM, which is the one
+ * a write there is taken to change, nor the same for a background whose tiles are
+ * somewhere else, so the last one is decoded again for each. */
+static void S9xForgetLastTile (uint32_t *last, int shift, uint8_t *even, uint8_t *odd)
+{
+	even[*last] = odd[*last] = FALSE;
+	*last       = ((BG.TileAddress + (0x3ff << shift)) & 0xffff) >> shift;
+	even[*last] = odd[*last] = FALSE;
+}
+
 void S9xSelectTileConverter (int depth, uint8_t hires, uint8_t sub, uint8_t mosaic)
 {
+	static uint32_t	last4, last2;
+
 	switch (depth)
 	{
 		case 8:
@@ -9402,6 +9423,7 @@ void S9xSelectTileConverter (int depth, uint8_t hires, uint8_t sub, uint8_t mosa
 		case 4:
 			if (hires)
 			{
+				S9xForgetLastTile(&last4, 5, IPPU.TileCached[TILE_4BIT_EVEN], IPPU.TileCached[TILE_4BIT_ODD]);
 				if (sub || mosaic)
 				{
 					BG.ConvertTile     = ConvertTile4h_even;
@@ -9438,6 +9460,7 @@ void S9xSelectTileConverter (int depth, uint8_t hires, uint8_t sub, uint8_t mosa
 		case 2:
 			if (hires)
 			{
+				S9xForgetLastTile(&last2, 4, IPPU.TileCached[TILE_2BIT_EVEN], IPPU.TileCached[TILE_2BIT_ODD]);
 				if (sub || mosaic)
 				{
 					BG.ConvertTile     = ConvertTile2h_even;
