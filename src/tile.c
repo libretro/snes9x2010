@@ -914,6 +914,11 @@ static uint8_t ConvertTile8 (uint8_t *pCache, uint32_t TileAddr, uint32_t unused
 	return (non_zero ? TRUE : BLANK_TILE);
 }
 
+/* The tile beside this one: the next, or for the last of a background its first.
+ * Either can be on the other side of the end of VRAM. */
+#define HIRES_OTHER(SHIFT) \
+	&Memory.VRAM[(TileAddr + ((Tile == 0x3ff) ? 0u - (0x3ffu << (SHIFT)) : 1u << (SHIFT))) & 0xffff]
+
 #undef DOBIT
 
 #define DOBIT(n, i) \
@@ -929,10 +934,7 @@ static uint8_t ConvertTile2h_odd (uint8_t *pCache, uint32_t TileAddr, uint32_t T
 	uint8_t *tp1     = (uint8_t*)&Memory.VRAM[TileAddr];
 	uint32_t *p       = (uint32_t *) pCache;
 	uint32_t non_zero = 0;
-   uint8_t *tp2 = tp1 + (1 << 4);
-
-	if (Tile == 0x3ff)
-		tp2 = tp1 - (0x3ff << 4);
+	uint8_t *tp2 = HIRES_OTHER(4);
 
 	for (line = 8; line != 0; line--, tp1 += 2, tp2 += 2)
 	{
@@ -956,14 +958,9 @@ static uint8_t ConvertTile4h_odd (uint8_t *pCache, uint32_t TileAddr, uint32_t T
 	uint8_t line;
 
 	uint8_t *tp1      = (uint8_t*)&Memory.VRAM[TileAddr];
-	uint8_t *tp2	    = (uint8_t*)tp1;
+	uint8_t *tp2      = HIRES_OTHER(5);
 	uint32_t *p       = (uint32_t *) pCache;
 	uint32_t non_zero = 0;
-
-	if (Tile == 0x3ff)
-		tp2 -= (0x3ff << 5);
-	else
-		tp2 += (1 << 5);
 
 	for (line = 8; line != 0; line--, tp1 += 2, tp2 += 2)
 	{
@@ -999,10 +996,7 @@ static uint8_t ConvertTile2h_even (uint8_t *pCache, uint32_t TileAddr, uint32_t 
 	uint8_t *tp1 = (uint8_t*)&Memory.VRAM[TileAddr];
 	uint32_t *p       = (uint32_t *) pCache;
 	uint32_t non_zero = 0;
-   uint8_t *tp2 = tp1 + (1 << 4);
-
-	if (Tile == 0x3ff)
-		tp2 = tp1 - (0x3ff << 4);
+	uint8_t *tp2 = HIRES_OTHER(4);
 
 	for (line = 8; line != 0; line--, tp1 += 2, tp2 += 2)
 	{
@@ -1028,10 +1022,7 @@ static uint8_t ConvertTile4h_even (uint8_t *pCache, uint32_t TileAddr, uint32_t 
 	uint8_t  *tp1     = (uint8_t*)&Memory.VRAM[TileAddr];
 	uint32_t *p       = (uint32_t *) pCache;
 	uint32_t non_zero = 0;
-   uint8_t  *tp2     = tp1 + (1 << 5);
-
-	if (Tile == 0x3ff)
-		tp2 = tp1 - (0x3ff << 5);
+	uint8_t  *tp2     = HIRES_OTHER(5);
 
 	for (line = 8; line != 0; line--, tp1 += 2, tp2 += 2)
 	{

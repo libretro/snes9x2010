@@ -1334,7 +1334,8 @@ static void DrawBackgroundOffset (int bg, uint8_t Zh, uint8_t Zl, int VOffOff)
 					VCellOffset = 0;
 
 					if (VOffOff)
-						VCellOffset = READ_WORD(s + VOffsetOffset);
+						VCellOffset = READ_WORD((uint16_t *) Memory.VRAM
+								+ (((s - (uint16_t *) Memory.VRAM) + VOffsetOffset) & 0x7fff));
 					else if (HCellOffset & 0x8000)
 					{
 						VCellOffset = HCellOffset;
@@ -1629,7 +1630,8 @@ static void DrawBackgroundOffsetMosaic (int bg, uint8_t Zh, uint8_t Zl, int VOff
 					VCellOffset = 0;
 
 					if (VOffOff)
-						VCellOffset = READ_WORD(s + VOffsetOffset);
+						VCellOffset = READ_WORD((uint16_t *) Memory.VRAM
+								+ (((s - (uint16_t *) Memory.VRAM) + VOffsetOffset) & 0x7fff));
 					else if (HCellOffset & 0x8000)
 					{
 						VCellOffset = HCellOffset;
