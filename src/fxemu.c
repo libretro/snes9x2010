@@ -937,34 +937,80 @@ static INLINE int fx_plot_opaque_in (const uint32_t mode)
 	}
 }
 
-static INLINE int fx_plot_opaque (void)
+/* The planes are in pairs: 1 for 4 colours, 2 for 16 and 4 for 256.  With 256
+ * there is no dithering. */
+#define FX_PLOT_BY(pairs) \
+	if (fx_plot_opaque_in(GSU.vMode)) \
+	{ \
+		const uint32_t	x = USEX8(R1), y = USEX8(R2), v = 0x8080u >> (x & 7); \
+		uint8_t	*const a = GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1); \
+		uint32_t	c = GSU.vColorReg; \
+		if ((pairs) < 4 && (GSU.vPlotOptionReg & 0x02) && ((x ^ y) & 1)) \
+			c >>= 4; \
+		fx_putPlanes(a, c, v); \
+		if ((pairs) >= 2) \
+			fx_putPlanes(a + 0x10, c >> 2, v); \
+		if ((pairs) == 4) \
+		{ \
+			fx_putPlanes(a + 0x20, c >> 4, v); \
+			fx_putPlanes(a + 0x30, c >> 6, v); \
+		} \
+	} \
+	R1++; \
+	R15++; \
+	CLRFLAGS
+
+/* That many pixels from R1 on, with the colour that there is */
+static void fx_plot_span (uint32_t count)
 {
-	return fx_plot_opaque_in(GSU.vMode);
+	const int	pairs = (GSU.vMode == 3) ? 4 : GSU.vMode ? 2 : 1;
+	const uint32_t	y = USEX8(R2), c = GSU.vColorReg & 0xff;
+	uint32_t	x = R1, set[4];
+	int	i;
+
+	R1 += count;
+	if (!fx_plot_opaque_in(GSU.vMode))
+		return;
+
+	for (i = 0; i < pairs; i++)
+	{
+		uint16_t	one, other;
+
+		memcpy(&one, fx_planePairs[(c >> (i * 2)) & 3], 2);
+		set[i] = one;
+		if (pairs < 4 && (GSU.vPlotOptionReg & 0x02))
+		{
+			/* the other colour where x and y are not both odd or both even */
+			const uint32_t	same = (y & 1) ? 0x5555 : 0xaaaa;
+
+			memcpy(&other, fx_planePairs[(c >> (i * 2 + 4)) & 3], 2);
+			set[i] = (one & same) | (other & ~same & 0xffff);
+		}
+	}
+
+	while (count)
+	{
+		const uint32_t	from = x & 7;
+		const uint32_t	n = (count < 8 - from) ? count : 8 - from;
+		const uint32_t	v = (((0xff00u >> n) & 0xff) >> from) * 0x101;
+		uint8_t	*a = GSU.apvScreen[y >> 3] + GSU.x[USEX8(x) >> 3] + ((y & 7) << 1);
+
+		for (i = 0; i < pairs; i++, a += 0x10)
+		{
+			uint16_t	old;
+
+			memcpy(&old, a, 2);
+			old = (uint16_t) ((old & ~v) | (set[i] & v));
+			memcpy(a, &old, 2);
+		}
+		x     += n;
+		count -= n;
+	}
 }
 
 static void fx_plot_2bit (void)
 {
-   uint32_t x = USEX8(R1);
-	uint32_t y = USEX8(R2);
-	uint8_t *a, c;
-	uint32_t v;
-
-	R15++;
-	CLRFLAGS;
-	R1++;
-
-	if (!fx_plot_opaque())
-		return;
-
-	if (GSU.vPlotOptionReg & 0x02)
-		c = (x ^ y) & 1 ? (uint8_t) (GSU.vColorReg >> 4) : (uint8_t) GSU.vColorReg;
-	else
-		c = (uint8_t) GSU.vColorReg;
-
-	a = GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1);
-	v = 0x8080u >> (x & 7);
-
-	fx_putPlanes(a, c, v);
+	FX_PLOT_BY(1);
 }
 
 /* 4c (ALT1) - rpix - read color of the pixel with R1, R2 as x, y*/
@@ -996,28 +1042,7 @@ static void fx_rpix_2bit (void)
 /* 4c - plot - plot pixel with R1, R2 as x, y and the color register as the color*/
 static void fx_plot_4bit (void)
 {
-   uint32_t x = USEX8(R1);
-	uint32_t y = USEX8(R2);
-	uint8_t *a, c;
-	uint32_t v;
-
-	R15++;
-	CLRFLAGS;
-	R1++;
-
-	if (!fx_plot_opaque())
-		return;
-
-	if (GSU.vPlotOptionReg & 0x02)
-		c = (x ^ y) & 1 ? (uint8_t) (GSU.vColorReg >> 4) : (uint8_t) GSU.vColorReg;
-	else
-		c = (uint8_t) GSU.vColorReg;
-
-	a = GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1);
-	v = 0x8080u >> (x & 7);
-
-	fx_putPlanes(a, c, v);
-	fx_putPlanes(a + 0x10, c >> 2, v);
+	FX_PLOT_BY(2);
 }
 
 /* 4c (ALT1) - rpix - read color of the pixel with R1, R2 as x, y*/
@@ -1047,27 +1072,7 @@ static void fx_rpix_4bit (void)
 /* 4c - plot - plot pixel with R1, R2 as x, y and the color register as the color*/
 static void fx_plot_8bit (void)
 {
-	uint32_t	x = USEX8(R1);
-	uint32_t	y = USEX8(R2);
-	uint8_t	*a;
-	uint8_t	c;
-	uint32_t	v;
-
-	R15++;
-	CLRFLAGS;
-	R1++;
-
-	c = (uint8_t) GSU.vColorReg;
-	if (!fx_plot_opaque())
-		return;
-
-	a = GSU.apvScreen[y >> 3] + GSU.x[x >> 3] + ((y & 7) << 1);
-	v = 0x8080u >> (x & 7);
-
-	fx_putPlanes(a, c, v);
-	fx_putPlanes(a + 0x10, c >> 2, v);
-	fx_putPlanes(a + 0x20, c >> 4, v);
-	fx_putPlanes(a + 0x30, c >> 6, v);
+	FX_PLOT_BY(4);
 }
 
 /* 4c (ALT1) - rpix - read color of the pixel with R1, R2 as x, y*/
@@ -4920,7 +4925,9 @@ enum
 	FAST_ALT3,
 	FAST_LDW,
 	FAST_LDB,
-	FAST_PLOT,
+	FAST_PLOT_2,
+	FAST_PLOT_4,
+	FAST_PLOT_8,
 	FAST_SWAP,
 	FAST_COLOR,
 	FAST_NOT,
@@ -5143,12 +5150,11 @@ static void fx_initCycleTable (void)
 	R15 = v; \
 	CLRFLAGS
 
-/* It takes R1, R2 and the colour from where they are, and the registers it moves
- * on are these here. */
-#define FX_PLOT \
-	(*fx_OpcodeTable[0x4c])(); \
-	R15++; \
-	CLRFLAGS
+/* Polygons are filled by a LOOP to itself with a PLOT after it. */
+#define FX_LOOP_PLOT \
+	if (pipe == 0x4c && R15 == R13 + 1) \
+		left = fx_skipSpan(left, fast); \
+	FX_LOOP
 
 #define FX_MOVE_R14 \
 	FX_MOVE(14); \
@@ -5212,6 +5218,24 @@ static void fx_initCycleTable (void)
 
 #define r	(idx & 15)
 
+/* The SuperFX is in a LOOP to itself and a PLOT is in the pipe.  Do all the rounds
+ * but the last that there is time for, up to the LOOP again. */
+static S9X_NOINLINE_HOT int32_t fx_skipSpan (int32_t left, const uint8_t (*fast)[2])
+{
+	const int32_t	round = fast[0x4c][1] + fast[0x3c][1];
+	uint32_t	rounds;
+
+	/* A program in RAM could be drawn over. */
+	if (left <= round || fast[0x4c][0] == FAST_SLOW || GSU.vPrgBankReg >= 0x60)
+		return left;
+	rounds = (uint32_t) (left - 1) / (uint32_t) round;
+	if (rounds > USEX16(R12 - 1))
+		rounds = USEX16(R12 - 1);
+	fx_plot_span(rounds);
+	R12 -= rounds;
+	return left - (int32_t) rounds * round;
+}
+
 /* Runs until the time is up or the program has stopped.  It has the ROM and the
  * RAM. */
 static S9X_NOINLINE_HOT void fx_run (int32_t left, const uint8_t (*fast)[2])
@@ -5247,7 +5271,9 @@ static S9X_NOINLINE_HOT void fx_run (int32_t left, const uint8_t (*fast)[2])
 		FX_LABEL(ALT3),
 		FX_LABEL(LDW),
 		FX_LABEL(LDB),
-		FX_LABEL(PLOT),
+		FX_LABEL(PLOT_2),
+		FX_LABEL(PLOT_4),
+		FX_LABEL(PLOT_8),
 		FX_LABEL(SWAP),
 		FX_LABEL(COLOR),
 		FX_LABEL(NOT),
@@ -5351,13 +5377,15 @@ static S9X_NOINLINE_HOT void fx_run (int32_t left, const uint8_t (*fast)[2])
 		FX_KIND(WITH, FX_WITH(r))
 		FX_KIND(STW, FX_STW(r))
 		FX_KIND(STB, FX_STB(r))
-		FX_KIND(LOOP, FX_LOOP)
+		FX_KIND(LOOP, FX_LOOP_PLOT)
 		FX_KIND(ALT1, FX_ALT1)
 		FX_KIND(ALT2, FX_ALT2)
 		FX_KIND(ALT3, FX_ALT3)
 		FX_KIND(LDW, FX_LDW(r))
 		FX_KIND(LDB, FX_LDB(r))
-		FX_KIND(PLOT, FX_PLOT)
+		FX_KIND(PLOT_2, FX_PLOT_BY(1))
+		FX_KIND(PLOT_4, FX_PLOT_BY(2))
+		FX_KIND(PLOT_8, FX_PLOT_BY(4))
 		FX_KIND(SWAP, FX_SWAP)
 		FX_KIND(COLOR, FX_COLOR)
 		FX_KIND(NOT, FX_NOT)
@@ -5464,7 +5492,8 @@ static void fx_runFor (int32_t left, int table)
 	fast[0x03b][0] = (S9xFxHiresMarks == 2) ? FAST_SLOW : FAST_STW;
 	/* the one for sprites does nothing at all, and stays where it is */
 	fast[0x04c][0] = fast[0x24c][0] =
-		(S9xFxHiresOn || fx_OpcodeTable[0x04c] == fx_plot_obj) ? FAST_SLOW : FAST_PLOT;
+		(S9xFxHiresOn || fx_OpcodeTable[0x04c] == fx_plot_obj) ? FAST_SLOW :
+		(GSU.vMode == 3) ? FAST_PLOT_8 : GSU.vMode ? FAST_PLOT_4 : FAST_PLOT_2;
 	fx_run(left, (const uint8_t (*)[2]) fast);
 }
 

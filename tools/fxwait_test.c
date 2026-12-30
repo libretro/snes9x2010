@@ -6,7 +6,8 @@
  *
  * The loop that runs them has most instructions in it, with the registers it
  * changes all the time in variables.  It is run on programs of all instructions
- * there are, against one after the other from the table.
+ * there are, against one after the other from the table.  Every fourth has a LOOP
+ * to itself with a PLOT after it, which draws more than one pixel at a time.
  *
  * It also waits when an instruction needs the ROM or the RAM while the SNES has
  * it.  Which do is found out here by running each with something else in there.
@@ -268,8 +269,9 @@ static int all (const struct FxRegs_s *start, int programs)
 
 	for (i = 0; i < programs; i++)
 	{
-		const int	table = rnd(3);
-		const int32_t	time = 1 + rnd(rnd(4) ? 12 : 400);
+		const int	table = rnd(3), span = !rnd(4);
+		const int32_t	time = 1 + rnd(rnd(4) ? 12 : span ? 6000 : 400);
+		uint32_t	at = 0;
 
 		if (i % 50 == 0)
 			for (k = 0; k < 0x10000; k++)
@@ -293,6 +295,18 @@ static int all (const struct FxRegs_s *start, int programs)
 		for (k = 0; k < 4; k++)
 			fx_OpcodeTable[k << 8 | 0x4c] = fx_PlotTable[begin.vMode + (k & 1) * 5];
 		S9xFxHiresOn      = !rnd(8);
+
+		if (span)
+		{
+			at = rnd(0xfff0);
+			code[at]     = 0x3c;
+			code[at + 1] = 0x4c;
+			begin.vPipe     = 0x3c;
+			begin.avReg[15] = at + 1;
+			begin.avReg[13] = rnd(16) ? at : 0x10000 + at;
+			begin.avReg[12] = rnd(4) ? rnd(40) : begin.avReg[12];
+			begin.vPrgBankReg = rnd(8) ? 0 : 0x70;
+		}
 
 		memcpy(ram_kept, ram, sizeof(ram));
 		GSU = begin;
