@@ -402,7 +402,7 @@ void S9xSuperFXPostLoadState (const struct FxRegs_s *own);
 /* Read R14 */
 #define READR14			GSU.vRomBuffer = ROM(R14)
 /* Test and/or read R14 */
-#define TESTR14			if (GSU.pvDreg == &R14) READR14
+#define TESTR14			if (PDREG == &R14) READR14
 #else
 /* Don't read R14 */
 #define READR14
@@ -428,6 +428,8 @@ void S9xSuperFXPostLoadState (const struct FxRegs_s *own);
 #define R14			GSU.avReg[14]
 #define R15			GSU.avReg[15]
 #define SFR			GSU.vStatusReg
+#define PSREG			GSU.pvSreg
+#define PDREG			GSU.pvDreg
 #define PBR			GSU.vPrgBankReg
 #define ROMBR			GSU.vRomBankReg
 #define RAMBR			GSU.vRamBankReg
@@ -442,7 +444,7 @@ void S9xSuperFXPostLoadState (const struct FxRegs_s *own);
 #define CLSR			USEX8(GSU.pvRegisters[GSU_CLSR])
 
 /* Clear flags */
-#define CLRFLAGS		GSU.vStatusReg &= ~(FLG_ALT1 | FLG_ALT2 | FLG_B); GSU.pvDreg = GSU.pvSreg = &R0
+#define CLRFLAGS		SFR &= ~(FLG_ALT1 | FLG_ALT2 | FLG_B); PDREG = PSREG = &R0
 
 /* Two bits of c go into the two planes that are side by side, the pixel being
  * the bit that is set in both halves of v. */

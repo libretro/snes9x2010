@@ -4,6 +4,10 @@
  * with and without that, for any length of time, and has to end the same.  Some
  * count the rounds in a register, and others fill RAM.
  *
+ * The loop that runs them has most instructions in it, with the registers it
+ * changes all the time in variables.  It is run on programs of all instructions
+ * there are, against one after the other from the table.
+ *
  * It also waits when an instruction needs the ROM or the RAM while the SNES has
  * it.  Which do is found out here by running each with something else in there.
  *
@@ -256,6 +260,64 @@ static int bus (const struct FxRegs_s *start)
 	return TRUE;
 }
 
+/* fx_run against the table, with any instructions */
+static int all (const struct FxRegs_s *start, int programs)
+{
+	static struct FxRegs_s	begin, end;
+	int	i, k;
+
+	for (i = 0; i < programs; i++)
+	{
+		const int	table = rnd(3);
+		const int32_t	time = 1 + rnd(rnd(4) ? 12 : 400);
+
+		if (i % 50 == 0)
+			for (k = 0; k < 0x10000; k++)
+				code[k] = rnd(400) ? 1 + rnd(255) : 0;
+		begin = *start;
+		for (k = 0; k < 16; k++)
+			begin.avReg[k] = rnd(8) ? rnd(0x10000) : (uint32_t) 0 - rnd(0x10000);
+		begin.pvSreg      = &GSU.avReg[rnd(16)];
+		begin.pvDreg      = &GSU.avReg[rnd(16)];
+		begin.vStatusReg  = FLG_G | (rnd(4) << 8) | (rnd(2) ? FLG_B : 0) | (rnd(2) ? FLG_IRQ : 0);
+		begin.vPipe       = (uint8_t) rnd(256);
+		begin.vRomBuffer  = (uint8_t) rnd(256);
+		begin.vColorReg   = rnd(256);
+		begin.vPlotOptionReg = rnd(16);
+		begin.vLastRamAdr = rnd(0x10000);
+		begin.vSign       = rnd(0x10000);
+		begin.vZero       = rnd(2) ? 0 : rnd(0x10000);
+		begin.vCarry      = rnd(2);
+		begin.vOverflow   = rnd(2) << 15;
+		begin.vMode       = begin.vPrevMode = rnd(5);
+		for (k = 0; k < 4; k++)
+			fx_OpcodeTable[k << 8 | 0x4c] = fx_PlotTable[begin.vMode + (k & 1) * 5];
+		S9xFxHiresOn      = !rnd(8);
+
+		memcpy(ram_kept, ram, sizeof(ram));
+		GSU = begin;
+		plain(time, fx_OpcodeCycles[table]);
+		end = GSU;
+		memcpy(ram_plain, ram, sizeof(ram));
+		memcpy(ram, ram_kept, sizeof(ram));
+		GSU = begin;
+		fx_runFor(time, table);
+		if (memcmp(&end, &GSU, sizeof(end)) || memcmp(ram_plain, ram, sizeof(ram)))
+		{
+			printf("FAIL program %d of all instructions: first %02x, status %04x, time %d\n", i, begin.vPipe, (unsigned) begin.vStatusReg, (int) time);
+			for (k = 0; k < (int) (sizeof(end) / 4); k++)
+				if (((uint32_t *) &end)[k] != ((uint32_t *) &GSU)[k])
+					printf("  %d: %x %x\n", k, (unsigned) ((uint32_t *) &end)[k], (unsigned) ((uint32_t *) &GSU)[k]);
+			return FALSE;
+		}
+	}
+	S9xFxHiresOn = 0;
+	for (k = 0; k < 4; k++)
+		fx_OpcodeTable[k << 8 | 0x4c] = fx_PlotTable[start->vMode + (k & 1) * 5];
+	printf("ok, %d programs of all instructions\n", programs);
+	return TRUE;
+}
+
 int main (int argc, char **argv)
 {
 	const int	programs = argc > 1 ? atoi(argv[1]) : 200000;
@@ -285,8 +347,10 @@ int main (int argc, char **argv)
 	for (i = 0; i < 0x20000; i++)
 		ram[i] = (uint8_t) rnd(256);
 	start = GSU;
-	if (!bus(&start))
+	if (!bus(&start) || !all(&start, programs))
 		return 1;
+	memset(code, 0, sizeof(code));
+	GSU = start;
 
 	for (i = 0; i < programs; i++)
 	{

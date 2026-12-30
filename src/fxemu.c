@@ -170,16 +170,16 @@
 #define ROM(idx)		GSU.pvRomBank[USEX16(idx)]
 
 /* Access source register */
-#define SREG			(*GSU.pvSreg)
+#define SREG			(*PSREG)
 
 /* Access destination register */
-#define DREG			(*GSU.pvDreg)
+#define DREG			(*PDREG)
 
 
 /* Test flag */
-#define TF(a)			(GSU.vStatusReg &   FLG_##a)
-#define CF(a)			(GSU.vStatusReg &= ~FLG_##a)
-#define SF(a)			(GSU.vStatusReg |=  FLG_##a)
+#define TF(a)			(SFR &   FLG_##a)
+#define CF(a)			(SFR &= ~FLG_##a)
+#define SF(a)			(SFR |=  FLG_##a)
 
 /* Testing ALT1 & ALT2 bits */
 #define ALT1			( TF(ALT1) && !TF(ALT2))
@@ -190,7 +190,7 @@
 #define PIPE			GSU.vPipe
 
 /* Update pipe from ROM */
-#define FETCHPIPE		{ GSU.vPipe = PRGBANK(R15); }
+#define FETCHPIPE		{ PIPE = PRGBANK(R15); }
 
 /* Access data in the current program bank */
 #define PRGBANK(idx)	GSU.pvPrgBank[USEX16(idx)]
@@ -204,6 +204,13 @@
    #xx  = 16 bit immediate value
    (xx) = 16 bit address (0x0000 - 0xffff)
 */
+
+/* What R14 points at */
+#ifdef FX_DO_ROMBUFFER
+#define ROMBYTE			GSU.vRomBuffer
+#else
+#define ROMBYTE			ROM(R14)
+#endif
 
 /* 00 - stop - stop GSU execution (and maybe generate an IRQ) */
 static void fx_stop (void)
@@ -223,10 +230,13 @@ static void fx_stop (void)
 }
 
 /* 01 - nop - no operation*/
+#define FX_NOP \
+	CLRFLAGS; \
+	R15++
+
 static void fx_nop (void)
 {
-	CLRFLAGS;
-	R15++;
+	FX_NOP;
 }
 
 /* 02 - cache - reintialize GSU cache*/
@@ -246,38 +256,47 @@ static void fx_cache (void)
 }
 
 /* 03 - lsr - logic shift right*/
+#define FX_LSR \
+	uint32_t	v = USEX16(SREG) >> 1; \
+	GSU.vCarry = SREG & 1; \
+	R15++; \
+	DREG = v; \
+	GSU.vSign = v; \
+	GSU.vZero = v; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_lsr (void)
 {
-	uint32_t	v = USEX16(SREG) >> 1;
-	GSU.vCarry = SREG & 1;
-	R15++;
-	DREG = v;
-	GSU.vSign = v;
-	GSU.vZero = v;
-	TESTR14;
-	CLRFLAGS;
+	FX_LSR;
 }
 
 /* 04 - rol - rotate left*/
+#define FX_ROL \
+	uint32_t v = USEX16((SREG << 1) + GSU.vCarry); \
+	GSU.vCarry = (SREG >> 15) & 1; \
+	R15++; \
+	DREG = v; \
+	GSU.vSign = v; \
+	GSU.vZero = v; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_rol (void)
 {
-	uint32_t v = USEX16((SREG << 1) + GSU.vCarry);
-	GSU.vCarry = (SREG >> 15) & 1;
-	R15++;
-	DREG = v;
-	GSU.vSign = v;
-	GSU.vZero = v;
-	TESTR14;
-	CLRFLAGS;
+	FX_ROL;
 }
 
 /* 05 - bra - branch always*/
+#define FX_BRA \
+	uint8_t v = PIPE; \
+	R15++; \
+	FETCHPIPE; \
+	R15 += SEX8(v)
+
 static void fx_bra (void)
 {
-	uint8_t v = PIPE;
-	R15++;
-	FETCHPIPE;
-	R15 += SEX8(v);
+	FX_BRA;
 }
 
 /* Branch on condition*/
@@ -357,15 +376,24 @@ static void fx_bvs (void)
 
 /* 10-1f - to rn - set register n as destination register*/
 /* 10-1f (B) - move rn - move one register to another (if B flag is set)*/
+#define FX_MOVE(reg) \
+	GSU.avReg[(reg)] = SREG; \
+	CLRFLAGS; \
+	R15++
+
+#define FX_SETD(reg) \
+	PDREG = &GSU.avReg[reg]; \
+	R15++
+
 #define FX_TO(reg) \
 	if (TF(B)) \
 	{ \
-		GSU.avReg[(reg)] = SREG; \
-		CLRFLAGS; \
+		FX_MOVE(reg); \
 	} \
 	else \
-		GSU.pvDreg = &GSU.avReg[reg]; \
-	R15++
+	{ \
+		FX_SETD(reg); \
+	}
 
 #define FX_TO_R14(reg) \
 	if (TF(B)) \
@@ -375,7 +403,7 @@ static void fx_bvs (void)
 		READR14; \
 	} \
 	else \
-		GSU.pvDreg = &GSU.avReg[reg]; \
+		PDREG = &GSU.avReg[reg]; \
 	R15++
 
 #define FX_TO_R15(reg) \
@@ -386,7 +414,7 @@ static void fx_bvs (void)
 	} \
 	else \
 	{ \
-		GSU.pvDreg = &GSU.avReg[reg]; \
+		PDREG = &GSU.avReg[reg]; \
 		R15++; \
 	}
 
@@ -473,7 +501,7 @@ static void fx_to_r15 (void)
 /* 20-2f - to rn - set register n as source and destination register*/
 #define FX_WITH(reg) \
 	SF(B); \
-	GSU.pvSreg = GSU.pvDreg = &GSU.avReg[reg]; \
+	PSREG = PDREG = &GSU.avReg[reg]; \
 	R15++
 
 static void fx_with_r0 (void)
@@ -692,39 +720,51 @@ static void fx_stb_r11 (void)
 }
 
 /* 3c - loop - decrement loop counter, and branch on not zero*/
+#define FX_LOOP \
+	GSU.vSign = GSU.vZero = --R12; \
+	if ((uint16_t) R12 != 0) \
+		R15 = R13; \
+	else \
+		R15++; \
+	CLRFLAGS
+
 static void fx_loop (void)
 {
-	GSU.vSign = GSU.vZero = --R12;
-	if ((uint16_t) R12 != 0)
-		R15 = R13;
-	else
-		R15++;
-	CLRFLAGS;
+	FX_LOOP;
 }
 
 /* 3d - alt1 - set alt1 mode*/
+#define FX_ALT1 \
+	SF(ALT1); \
+	CF(B); \
+	R15++
+
 static void fx_alt1 (void)
 {
-	SF(ALT1);
-	CF(B);
-	R15++;
+	FX_ALT1;
 }
 
 /* 3e - alt2 - set alt2 mode*/
+#define FX_ALT2 \
+	SF(ALT2); \
+	CF(B); \
+	R15++
+
 static void fx_alt2 (void)
 {
-	SF(ALT2);
-	CF(B);
-	R15++;
+	FX_ALT2;
 }
 
 /* 3f - alt3 - set alt3 mode*/
+#define FX_ALT3 \
+	SF(ALT1); \
+	SF(ALT2); \
+	CF(B); \
+	R15++
+
 static void fx_alt3 (void)
 {
-	SF(ALT1);
-	SF(ALT2);
-	CF(B);
-	R15++;
+	FX_ALT3;
 }
 
 /* 40-4b - ldw (rn) - load word from RAM*/
@@ -1068,37 +1108,40 @@ static void fx_rpix_obj (void)
 }
 
 /* 4d - swap - swap upper and lower byte of a register*/
+#define FX_SWAP \
+	uint8_t c = (uint8_t) SREG; \
+	uint8_t d = (uint8_t) (SREG >> 8); \
+	uint32_t v = (((uint32_t) c) << 8) | ((uint32_t) d); \
+	R15++; \
+	DREG = v; \
+	GSU.vSign = v; \
+	GSU.vZero = v; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_swap (void)
 {
-	uint8_t c = (uint8_t) SREG;
-	uint8_t d = (uint8_t) (SREG >> 8);
-	uint32_t v = (((uint32_t) c) << 8) | ((uint32_t) d);
-
-	R15++;
-	DREG = v;
-	GSU.vSign = v;
-	GSU.vZero = v;
-	TESTR14;
-	CLRFLAGS;
+	FX_SWAP;
 }
 
 /* 4e - color - copy source register to color register*/
+#define FX_COLOR \
+	uint8_t c = (uint8_t) SREG; \
+	if (GSU.vPlotOptionReg & 0x04) \
+		c = (c & 0xf0) | (c >> 4); \
+	if (GSU.vPlotOptionReg & 0x08) \
+	{ \
+		GSU.vColorReg &= 0xf0; \
+		GSU.vColorReg |= c & 0x0f; \
+	} \
+	else \
+		GSU.vColorReg = USEX8(c); \
+	CLRFLAGS; \
+	R15++
+
 static void fx_color (void)
 {
-	uint8_t c = (uint8_t) SREG;
-
-	if (GSU.vPlotOptionReg & 0x04)
-		c = (c & 0xf0) | (c >> 4);
-	if (GSU.vPlotOptionReg & 0x08)
-	{
-		GSU.vColorReg &= 0xf0;
-		GSU.vColorReg |= c & 0x0f;
-	}
-	else
-		GSU.vColorReg = USEX8(c);
-
-	CLRFLAGS;
-	R15++;
+	FX_COLOR;
 }
 
 static void fx_computeScreenPointers (void)
@@ -1169,15 +1212,18 @@ static void fx_cmode (void)
 }
 
 /* 4f - not - perform exclusive exor with 1 on all bits*/
+#define FX_NOT \
+	uint32_t v = ~SREG; \
+	R15++; \
+	DREG = v; \
+	GSU.vSign = v; \
+	GSU.vZero = v; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_not (void)
 {
-	uint32_t v = ~SREG;
-	R15++;
-	DREG = v;
-	GSU.vSign = v;
-	GSU.vZero = v;
-	TESTR14;
-	CLRFLAGS;
+	FX_NOT;
 }
 
 /* 50-5f - add rn - add, register + register*/
@@ -1915,17 +1961,20 @@ static void fx_cmp_r15 (void)
 }
 
 /* 70 - merge - R7 as upper byte, R8 as lower byte (used for texture-mapping)*/
+#define FX_MERGE \
+	uint32_t	v = (R7 & 0xff00) | ((R8 & 0xff00) >> 8); \
+	R15++; \
+	DREG = v; \
+	GSU.vOverflow = (v & 0xc0c0) << 16; \
+	GSU.vZero = !(v & 0xf0f0); \
+	GSU.vSign = ((v | (v << 8)) & 0x8000); \
+	GSU.vCarry = (v & 0xe0e0) != 0; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_merge (void)
 {
-	uint32_t	v = (R7 & 0xff00) | ((R8 & 0xff00) >> 8);
-	R15++;
-	DREG = v;
-	GSU.vOverflow = (v & 0xc0c0) << 16;
-	GSU.vZero = !(v & 0xf0f0);
-	GSU.vSign = ((v | (v << 8)) & 0x8000);
-	GSU.vCarry = (v & 0xe0e0) != 0;
-	TESTR14;
-	CLRFLAGS;
+	FX_MERGE;
 }
 
 /* 71-7f - and rn - reister & register*/
@@ -2629,12 +2678,15 @@ static void fx_umult_i15 (void)
 }
 
 /* 90 - sbk - store word to last accessed RAM address*/
+#define FX_SBK \
+	RAM(GSU.vLastRamAdr) = (uint8_t) SREG; \
+	RAM(GSU.vLastRamAdr ^ 1) = (uint8_t) (SREG >> 8); \
+	CLRFLAGS; \
+	R15++
+
 static void fx_sbk (void)
 {
-	RAM(GSU.vLastRamAdr) = (uint8_t) SREG;
-	RAM(GSU.vLastRamAdr ^ 1) = (uint8_t) (SREG >> 8);
-	CLRFLAGS;
-	R15++;
+	FX_SBK;
 }
 
 /* 91-94 - link #n - R11 = R15 + immediate*/
@@ -2664,15 +2716,18 @@ static void fx_link_i4 (void)
 }
 
 /* 95 - sex - sign extend 8 bit to 16 bit*/
+#define FX_SEX \
+	uint32_t v = (uint32_t) SEX8(SREG); \
+	R15++; \
+	DREG = v; \
+	GSU.vSign = v; \
+	GSU.vZero = v; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_sex (void)
 {
-	uint32_t v = (uint32_t) SEX8(SREG);
-	R15++;
-	DREG = v;
-	GSU.vSign = v;
-	GSU.vZero = v;
-	TESTR14;
-	CLRFLAGS;
+	FX_SEX;
 }
 
 #ifdef _XBOX
@@ -2681,16 +2736,19 @@ static void fx_sex (void)
 #endif
 
 /* 96 - asr - aritmetric shift right by one*/
+#define FX_ASR \
+	uint32_t v = (uint32_t) (FX_SEX16(SREG) >> 1); \
+	GSU.vCarry = SREG & 1; \
+	R15++; \
+	DREG = v; \
+	GSU.vSign = v; \
+	GSU.vZero = v; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_asr (void)
 {
-	uint32_t v = (uint32_t) (FX_SEX16(SREG) >> 1);
-	GSU.vCarry = SREG & 1;
-	R15++;
-	DREG = v;
-	GSU.vSign = v;
-	GSU.vZero = v;
-	TESTR14;
-	CLRFLAGS;
+	FX_ASR;
 }
 
 #ifdef _XBOX
@@ -2698,35 +2756,40 @@ static void fx_asr (void)
 #endif
 
 /* 96 (ALT1) - div2 - aritmetric shift right by one*/
+#define FX_DIV2 \
+	int32_t s = FX_SEX16(SREG); \
+	uint32_t	v; \
+	GSU.vCarry = s & 1; \
+	if (s == -1) \
+		v = 0; \
+	else \
+		v = (uint32_t) (s >> 1); \
+	R15++; \
+	DREG = v; \
+	GSU.vSign = v; \
+	GSU.vZero = v; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_div2 (void)
 {
-   int32_t s = FX_SEX16(SREG);
-	uint32_t	v;
-
-	GSU.vCarry = s & 1;
-	if (s == -1)
-		v = 0;
-	else
-		v = (uint32_t) (s >> 1);
-	R15++;
-	DREG = v;
-	GSU.vSign = v;
-	GSU.vZero = v;
-	TESTR14;
-	CLRFLAGS;
+	FX_DIV2;
 }
 
 /* 97 - ror - rotate right by one*/
+#define FX_ROR \
+	uint32_t v = (USEX16(SREG) >> 1) | (GSU.vCarry << 15); \
+	GSU.vCarry = SREG & 1; \
+	R15++; \
+	DREG = v; \
+	GSU.vSign = v; \
+	GSU.vZero = v; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_ror (void)
 {
-	uint32_t v = (USEX16(SREG) >> 1) | (GSU.vCarry << 15);
-	GSU.vCarry = SREG & 1;
-	R15++;
-	DREG = v;
-	GSU.vSign = v;
-	GSU.vZero = v;
-	TESTR14;
-	CLRFLAGS;
+	FX_ROR;
 }
 
 /* 98-9d - jmp rn - jump to address of register*/
@@ -2804,48 +2867,55 @@ static void fx_ljmp_r13 (void)
 }
 
 /* 9e - lob - set upper byte to zero (keep low byte)*/
+#define FX_LOB \
+	uint32_t	v = USEX8(SREG); \
+	R15++; \
+	DREG = v; \
+	GSU.vSign = v << 8; \
+	GSU.vZero = v << 8; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_lob (void)
 {
-	uint32_t	v = USEX8(SREG);
-	R15++;
-	DREG = v;
-	GSU.vSign = v << 8;
-	GSU.vZero = v << 8;
-	TESTR14;
-	CLRFLAGS;
+	FX_LOB;
 }
 
 /* 9f - fmult - 16 bit to 32 bit signed multiplication, upper 16 bits only*/
+#define FX_FMULT \
+	uint32_t	v, c; \
+	c = (uint32_t) (FX_SEX16(SREG) * FX_SEX16(R6)); \
+	v = c >> 16; \
+	R15++; \
+	DREG = v; \
+	GSU.vSign = v; \
+	GSU.vZero = v; \
+	GSU.vCarry = (c >> 15) & 1; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_fmult (void)
 {
-	uint32_t	v, c;
-
-	c = (uint32_t) (FX_SEX16(SREG) * FX_SEX16(R6));
-	v = c >> 16;
-	R15++;
-	DREG = v;
-	GSU.vSign = v;
-	GSU.vZero = v;
-	GSU.vCarry = (c >> 15) & 1;
-	TESTR14;
-	CLRFLAGS;
+	FX_FMULT;
 }
 
 /* 9f (ALT1) - lmult - 16 bit to 32 bit signed multiplication*/
+#define FX_LMULT \
+	uint32_t	v, c; \
+	c = (uint32_t) (FX_SEX16(SREG) * FX_SEX16(R6)); \
+	R4 = c; \
+	v = c >> 16; \
+	R15++; \
+	DREG = v; \
+	GSU.vSign = v; \
+	GSU.vZero = v; \
+	GSU.vCarry = (R4 >> 15) & 1; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_lmult (void)
 {
-	uint32_t	v, c;
-
-	c = (uint32_t) (FX_SEX16(SREG) * FX_SEX16(R6));
-	R4 = c;
-	v = c >> 16;
-	R15++;
-	DREG = v;
-	GSU.vSign = v;
-	GSU.vZero = v;
-	GSU.vCarry = (R4 >> 15) & 1;
-	TESTR14;
-	CLRFLAGS;
+	FX_LMULT;
 }
 
 /* a0-af - ibt rn, #pp - immediate byte transfer*/
@@ -3123,22 +3193,28 @@ static void fx_sms_r15 (void)
 
 /* b0-bf - from rn - set source register*/
 /* b0-bf (B) - moves rn - move register to register, and set flags, (if B flag is set)*/
+#define FX_MOVES(reg) \
+	uint32_t	v = GSU.avReg[reg]; \
+	R15++; \
+	DREG = v; \
+	GSU.vOverflow = (v & 0x80) << 16; \
+	GSU.vSign = v; \
+	GSU.vZero = v; \
+	TESTR14; \
+	CLRFLAGS
+
+#define FX_SETS(reg) \
+	PSREG = &GSU.avReg[reg]; \
+	R15++
+
 #define FX_FROM(reg) \
 	if (TF(B)) \
 	{ \
-		uint32_t	v = GSU.avReg[reg]; \
-		R15++; \
-		DREG = v; \
-		GSU.vOverflow = (v & 0x80) << 16; \
-		GSU.vSign = v; \
-		GSU.vZero = v; \
-		TESTR14; \
-		CLRFLAGS; \
+		FX_MOVES(reg); \
 	} \
 	else \
 	{ \
-		GSU.pvSreg = &GSU.avReg[reg]; \
-		R15++; \
+		FX_SETS(reg); \
 	}
 
 static void fx_from_r0 (void)
@@ -3222,15 +3298,18 @@ static void fx_from_r15 (void)
 }
 
 /* c0 - hib - move high-byte to low-byte*/
+#define FX_HIB \
+	uint32_t	v = USEX8(SREG >> 8); \
+	R15++; \
+	DREG = v; \
+	GSU.vSign = v << 8; \
+	GSU.vZero = v << 8; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_hib (void)
 {
-	uint32_t	v = USEX8(SREG >> 8);
-	R15++;
-	DREG = v;
-	GSU.vSign = v << 8;
-	GSU.vZero = v << 8;
-	TESTR14;
-	CLRFLAGS;
+	FX_HIB;
 }
 
 /* c1-cf - or rn*/
@@ -3658,29 +3737,23 @@ static void fx_inc_r14 (void)
 }
 
 /* df - getc - transfer ROM buffer to color register*/
+#define FX_GETC \
+	uint8_t c = ROMBYTE; \
+	if (GSU.vPlotOptionReg & 0x04) \
+		c = (c & 0xf0) | (c >> 4); \
+	if (GSU.vPlotOptionReg & 0x08) \
+	{ \
+		GSU.vColorReg &= 0xf0; \
+		GSU.vColorReg |= c & 0x0f; \
+	} \
+	else \
+		GSU.vColorReg = USEX8(c); \
+	CLRFLAGS; \
+	R15++
+
 static void fx_getc (void)
 {
-	uint8_t c;
-
-#ifndef FX_DO_ROMBUFFER
-	c = ROM(R14);
-#else
-	c = GSU.vRomBuffer;
-#endif
-
-	if (GSU.vPlotOptionReg & 0x04)
-		c = (c & 0xf0) | (c >> 4);
-
-	if (GSU.vPlotOptionReg & 0x08)
-	{
-		GSU.vColorReg &= 0xf0;
-		GSU.vColorReg |= c & 0x0f;
-	}
-	else
-		GSU.vColorReg = USEX8(c);
-
-	CLRFLAGS;
-	R15++;
+	FX_GETC;
 }
 
 /* df (ALT2) - ramb - set current RAM bank*/
@@ -3786,68 +3859,55 @@ static void fx_dec_r14 (void)
 }
 
 /* ef - getb - get byte from ROM at address R14*/
+#define FX_GETB \
+	uint32_t	v = (uint32_t) ROMBYTE; \
+	R15++; \
+	DREG = v; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_getb (void)
 {
-	uint32_t	v;
-#ifndef FX_DO_ROMBUFFER
-	v = (uint32_t) ROM(R14);
-#else
-	v = (uint32_t) GSU.vRomBuffer;
-#endif
-	R15++;
-	DREG = v;
-	TESTR14;
-	CLRFLAGS;
+	FX_GETB;
 }
 
 /* ef (ALT1) - getbh - get high-byte from ROM at address R14*/
+#define FX_GETBH \
+	uint32_t	v = USEX8(SREG) | (USEX8(ROMBYTE) << 8); \
+	R15++; \
+	DREG = v; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_getbh (void)
 {
-	uint32_t	v;
-#ifndef FX_DO_ROMBUFFER
-	uint32_t	c = (uint32_t) ROM(R14);
-#else
-	uint32_t	c = USEX8(GSU.vRomBuffer);
-#endif
-	v = USEX8(SREG) | (c << 8);
-	R15++;
-	DREG = v;
-	TESTR14;
-	CLRFLAGS;
+	FX_GETBH;
 }
 
 /* ef (ALT2) - getbl - get low-byte from ROM at address R14*/
+#define FX_GETBL \
+	uint32_t	v = (SREG & 0xff00) | USEX8(ROMBYTE); \
+	R15++; \
+	DREG = v; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_getbl (void)
 {
-	uint32_t	c, v;
-
-#ifndef FX_DO_ROMBUFFER
-	c = (uint32_t) ROM(R14);
-#else
-	c = USEX8(GSU.vRomBuffer);
-#endif
-	v = (SREG & 0xff00) | c;
-	R15++;
-	DREG = v;
-	TESTR14;
-	CLRFLAGS;
+	FX_GETBL;
 }
 
 /* ef (ALT3) - getbs - get sign extended byte from ROM at address R14*/
+#define FX_GETBS \
+	uint32_t	v = SEX8(ROMBYTE); \
+	R15++; \
+	DREG = v; \
+	TESTR14; \
+	CLRFLAGS
+
 static void fx_getbs (void)
 {
-	uint32_t	v;
-#ifndef FX_DO_ROMBUFFER
-	int8_t	c;
-	c = ROM(R14);
-	v = SEX8(c);
-#else
-	v = SEX8(GSU.vRomBuffer);
-#endif
-	R15++;
-	DREG = v;
-	TESTR14;
-	CLRFLAGS;
+	FX_GETBS;
 }
 
 /* f0-ff - iwt rn, #xx - immediate word transfer to register*/
@@ -4823,6 +4883,191 @@ static void fx_initHwTables (void)
 	fx_hwTablesReady = 1;
 }
 
+
+/* The SuperFX runs in fx_run, which has the program counter, the status and what
+ * the next instruction reads and writes in variables: every instruction changes
+ * those, and in the memory each would wait for the one before.  It knows the
+ * instructions by what they do, with the register or the number in the lowest
+ * four bits.  Those that are seldom, or have the program counter for a register,
+ * are SLOW and go through fx_OpcodeTable. */
+enum
+{
+	FAST_SLOW,
+	FAST_NOP,
+	FAST_LSR,
+	FAST_ROL,
+	FAST_BRA,
+	FAST_BGE,
+	FAST_BLT,
+	FAST_BNE,
+	FAST_BEQ,
+	FAST_BPL,
+	FAST_BMI,
+	FAST_BCC,
+	FAST_BCS,
+	FAST_BVC,
+	FAST_BVS,
+	FAST_SETD,
+	FAST_MOVE,
+	FAST_MOVE_R14,
+	FAST_MOVE_R15,
+	FAST_WITH,
+	FAST_STW,
+	FAST_STB,
+	FAST_LOOP,
+	FAST_ALT1,
+	FAST_ALT2,
+	FAST_ALT3,
+	FAST_LDW,
+	FAST_LDB,
+	FAST_PLOT,
+	FAST_SWAP,
+	FAST_COLOR,
+	FAST_NOT,
+	FAST_ADD,
+	FAST_ADC,
+	FAST_ADD_I,
+	FAST_ADC_I,
+	FAST_SUB,
+	FAST_SBC,
+	FAST_SUB_I,
+	FAST_CMP,
+	FAST_MERGE,
+	FAST_AND,
+	FAST_BIC,
+	FAST_AND_I,
+	FAST_BIC_I,
+	FAST_MULT,
+	FAST_UMULT,
+	FAST_MULT_I,
+	FAST_UMULT_I,
+	FAST_SBK,
+	FAST_LINK,
+	FAST_SEX,
+	FAST_ASR,
+	FAST_DIV2,
+	FAST_ROR,
+	FAST_JMP,
+	FAST_LOB,
+	FAST_FMULT,
+	FAST_LMULT,
+	FAST_IBT,
+	FAST_IBT_R14,
+	FAST_LMS,
+	FAST_LMS_R14,
+	FAST_SMS,
+	FAST_SETS,
+	FAST_MOVES,
+	FAST_HIB,
+	FAST_OR,
+	FAST_XOR,
+	FAST_OR_I,
+	FAST_XOR_I,
+	FAST_INC,
+	FAST_INC_R14,
+	FAST_GETC,
+	FAST_DEC,
+	FAST_DEC_R14,
+	FAST_GETB,
+	FAST_GETBH,
+	FAST_GETBL,
+	FAST_GETBS,
+	FAST_IWT,
+	FAST_IWT_R14,
+	FAST_IWT_R15,
+	FAST_LM,
+	FAST_LM_R14,
+	FAST_SM
+};
+
+/* The flags are ALT1 and ALT2 in their places above the opcode, and B next to
+ * them. */
+#define RUN_B	0x400
+
+/* For each fx_OpcodeCycles: what it is, and what it takes */
+static uint8_t	fx_OpcodeFast[3][2048][2];
+
+static int fx_kindOf (uint32_t idx)
+{
+	static const uint8_t	first[16] =
+	{
+		FAST_SLOW, FAST_NOP, FAST_SLOW, FAST_LSR, FAST_ROL, FAST_BRA, FAST_BGE, FAST_BLT,
+		FAST_BNE, FAST_BEQ, FAST_BPL, FAST_BMI, FAST_BCC, FAST_BCS, FAST_BVC, FAST_BVS
+	};
+	/* of the four with other ALT flags */
+	static const uint8_t	add[4]  = { FAST_ADD,  FAST_ADC,   FAST_ADD_I,  FAST_ADC_I };
+	static const uint8_t	sub[4]  = { FAST_SUB,  FAST_SBC,   FAST_SUB_I,  FAST_CMP };
+	static const uint8_t	and[4]  = { FAST_AND,  FAST_BIC,   FAST_AND_I,  FAST_BIC_I };
+	static const uint8_t	mult[4] = { FAST_MULT, FAST_UMULT, FAST_MULT_I, FAST_UMULT_I };
+	static const uint8_t	or[4]   = { FAST_OR,   FAST_XOR,   FAST_OR_I,   FAST_XOR_I };
+	static const uint8_t	getb[4] = { FAST_GETB, FAST_GETBH, FAST_GETBL,  FAST_GETBS };
+
+	const uint32_t	r = idx & 15, alt = (idx >> 8) & 3, with = idx & RUN_B;
+
+	switch ((idx >> 4) & 15)
+	{
+		case 0x0:
+			return first[r];
+		case 0x1:
+			if (with)
+				return FAST_MOVE + ((r > 13) ? (int) r - 13 : 0);
+			return (r == 15) ? FAST_SLOW : FAST_SETD;
+		case 0x2:
+			return (r == 15) ? FAST_SLOW : FAST_WITH;
+		case 0x3:
+			if (r >= 12)
+				return FAST_LOOP + (int) r - 12;
+			return (alt & 1) ? FAST_STB : FAST_STW;
+		case 0x4:
+			if (r < 12)
+				return (alt & 1) ? FAST_LDB : FAST_LDW;
+			if (r == 14)
+				return (alt & 1) ? FAST_SLOW : FAST_COLOR;
+			return (r == 13) ? FAST_SWAP : (r == 15) ? FAST_NOT : FAST_SLOW;
+		case 0x5:
+			return (r == 15 && alt < 2) ? FAST_SLOW : add[alt];
+		case 0x6:
+			return (r == 15 && alt != 2) ? FAST_SLOW : sub[alt];
+		case 0x7:
+			return !r ? FAST_MERGE : (r == 15 && alt < 2) ? FAST_SLOW : and[alt];
+		case 0x8:
+			return (r == 15 && alt < 2) ? FAST_SLOW : mult[alt];
+		case 0x9:
+			switch (r)
+			{
+				case 0:  return FAST_SBK;
+				case 5:  return FAST_SEX;
+				case 6:  return (alt & 1) ? FAST_DIV2 : FAST_ASR;
+				case 7:  return FAST_ROR;
+				case 14: return FAST_LOB;
+				case 15: return (alt & 1) ? FAST_LMULT : FAST_FMULT;
+			}
+			return (r < 5) ? FAST_LINK : (alt & 1) ? FAST_SLOW : FAST_JMP;
+		case 0xa:
+			if (r == 15)
+				return FAST_SLOW;
+			if (alt == 2)
+				return FAST_SMS;
+			return (alt ? FAST_LMS : FAST_IBT) + (r == 14);
+		case 0xb:
+			return (r == 15) ? FAST_SLOW : with ? FAST_MOVES : FAST_SETS;
+		case 0xc:
+			return !r ? FAST_HIB : (r == 15 && alt < 2) ? FAST_SLOW : or[alt];
+		case 0xd:
+			if (r == 15)
+				return (alt < 2) ? FAST_GETC : FAST_SLOW;
+			return FAST_INC + (r == 14);
+		case 0xe:
+			return (r == 15) ? getb[alt] : FAST_DEC + (r == 14);
+		default:
+			if (alt == 2)
+				return (r == 15) ? FAST_SLOW : FAST_SM;
+			if (alt)
+				return (r == 15) ? FAST_SLOW : FAST_LM + (r == 14);
+			return FAST_IWT + ((r > 13) ? (int) r - 13 : 0);
+	}
+}
+
 static void fx_initCycleTable (void)
 {
 	int alt, op;
@@ -4846,6 +5091,12 @@ static void fx_initCycleTable (void)
 		for (op = 0x80; op <= 0x8f; op++)
 			fx_OpcodeCycles[1][(alt << 8) | op]++;
 	memset(fx_OpcodeCycles[2], 1, sizeof(fx_OpcodeCycles[2]));
+	for (alt = 0; alt < 3; alt++)
+		for (op = 0; op < 2048; op++)
+		{
+			fx_OpcodeFast[alt][op][0] = (uint8_t) fx_kindOf(op);
+			fx_OpcodeFast[alt][op][1] = fx_OpcodeCycles[alt][op & 1023];
+		}
 	fx_cycleTableReady = 1;
 }
 
@@ -4859,6 +5110,363 @@ static void fx_initCycleTable (void)
 		left -= cycles[idx]; \
 		(*fx_OpcodeTable[idx])(); \
 	} while (0)
+
+/* From here to the end of fx_run these are its variables. */
+#undef R15
+#undef TF
+#undef CF
+#undef SF
+#undef CLRFLAGS
+#undef PSREG
+#undef PDREG
+#undef PIPE
+#undef PRGBANK
+#define R15		pc
+#define RUN_ALT1	0x100
+#define RUN_ALT2	0x200
+#define TF(a)		(flags &   RUN_##a)
+#define CF(a)		(flags &= ~RUN_##a)
+#define SF(a)		(flags |=  RUN_##a)
+#define CLRFLAGS	flags = 0; PDREG = PSREG = &R0
+#define PSREG		from
+#define PDREG		to
+#define PIPE		pipe
+#define PRGBANK(idx)	program[USEX16(idx)]
+
+#define FX_IWT_R15 \
+	uint32_t	v = PIPE; \
+	R15++; \
+	FETCHPIPE; \
+	R15++; \
+	v |= USEX8(PIPE) << 8; \
+	FETCHPIPE; \
+	R15 = v; \
+	CLRFLAGS
+
+/* It takes R1, R2 and the colour from where they are, and the registers it moves
+ * on are these here. */
+#define FX_PLOT \
+	(*fx_OpcodeTable[0x4c])(); \
+	R15++; \
+	CLRFLAGS
+
+#define FX_MOVE_R14 \
+	FX_MOVE(14); \
+	READR14
+
+#define FX_MOVE_R15 \
+	R15 = SREG; \
+	CLRFLAGS
+
+#define FX_TAKE() \
+	do \
+	{ \
+		pc      = GSU.avReg[15]; \
+		flags   = (GSU.vStatusReg & 0x300) | ((GSU.vStatusReg & FLG_B) ? RUN_B : 0); \
+		from    = GSU.pvSreg; \
+		to      = GSU.pvDreg; \
+		pipe    = GSU.vPipe; \
+		program = GSU.pvPrgBank; \
+	} while (0)
+
+#define FX_GIVE() \
+	do \
+	{ \
+		GSU.avReg[15]  = pc; \
+		GSU.vStatusReg = (GSU.vStatusReg & ~(FLG_ALT1 | FLG_ALT2 | FLG_B)) \
+			| (flags & 0x300) | ((flags & RUN_B) ? FLG_B : 0); \
+		GSU.pvSreg     = from; \
+		GSU.pvDreg     = to; \
+		GSU.vPipe      = pipe; \
+	} while (0)
+
+/* An instruction goes to the next by itself where that can be written: then
+ * what follows it is not mixed up with what follows all the others. */
+#define FX_NEXT() \
+	do \
+	{ \
+		if (left <= 0) \
+			goto done; \
+		idx   = flags | pipe; \
+		FETCHPIPE; \
+		left -= fast[idx][1]; \
+	} while (0)
+
+#if defined(__GNUC__)
+#define FX_KIND(name, what) \
+		at_##name: \
+		{ \
+			what; \
+		} \
+		FX_NEXT(); \
+		goto *kinds[fast[idx][0]];
+#define FX_LABEL(name)	&&at_##name
+#else
+#define FX_KIND(name, what) \
+		case FAST_##name: \
+		{ \
+			what; \
+		} \
+		break;
+#endif
+
+#define r	(idx & 15)
+
+/* Runs until the time is up or the program has stopped.  It has the ROM and the
+ * RAM. */
+static S9X_NOINLINE_HOT void fx_run (int32_t left, const uint8_t (*fast)[2])
+{
+#if defined(__GNUC__)
+	static const void *const	kinds[] =
+	{
+		&&at_SLOW,
+		FX_LABEL(NOP),
+		FX_LABEL(LSR),
+		FX_LABEL(ROL),
+		FX_LABEL(BRA),
+		FX_LABEL(BGE),
+		FX_LABEL(BLT),
+		FX_LABEL(BNE),
+		FX_LABEL(BEQ),
+		FX_LABEL(BPL),
+		FX_LABEL(BMI),
+		FX_LABEL(BCC),
+		FX_LABEL(BCS),
+		FX_LABEL(BVC),
+		FX_LABEL(BVS),
+		FX_LABEL(SETD),
+		FX_LABEL(MOVE),
+		FX_LABEL(MOVE_R14),
+		FX_LABEL(MOVE_R15),
+		FX_LABEL(WITH),
+		FX_LABEL(STW),
+		FX_LABEL(STB),
+		FX_LABEL(LOOP),
+		FX_LABEL(ALT1),
+		FX_LABEL(ALT2),
+		FX_LABEL(ALT3),
+		FX_LABEL(LDW),
+		FX_LABEL(LDB),
+		FX_LABEL(PLOT),
+		FX_LABEL(SWAP),
+		FX_LABEL(COLOR),
+		FX_LABEL(NOT),
+		FX_LABEL(ADD),
+		FX_LABEL(ADC),
+		FX_LABEL(ADD_I),
+		FX_LABEL(ADC_I),
+		FX_LABEL(SUB),
+		FX_LABEL(SBC),
+		FX_LABEL(SUB_I),
+		FX_LABEL(CMP),
+		FX_LABEL(MERGE),
+		FX_LABEL(AND),
+		FX_LABEL(BIC),
+		FX_LABEL(AND_I),
+		FX_LABEL(BIC_I),
+		FX_LABEL(MULT),
+		FX_LABEL(UMULT),
+		FX_LABEL(MULT_I),
+		FX_LABEL(UMULT_I),
+		FX_LABEL(SBK),
+		FX_LABEL(LINK),
+		FX_LABEL(SEX),
+		FX_LABEL(ASR),
+		FX_LABEL(DIV2),
+		FX_LABEL(ROR),
+		FX_LABEL(JMP),
+		FX_LABEL(LOB),
+		FX_LABEL(FMULT),
+		FX_LABEL(LMULT),
+		FX_LABEL(IBT),
+		FX_LABEL(IBT_R14),
+		FX_LABEL(LMS),
+		FX_LABEL(LMS_R14),
+		FX_LABEL(SMS),
+		FX_LABEL(SETS),
+		FX_LABEL(MOVES),
+		FX_LABEL(HIB),
+		FX_LABEL(OR),
+		FX_LABEL(XOR),
+		FX_LABEL(OR_I),
+		FX_LABEL(XOR_I),
+		FX_LABEL(INC),
+		FX_LABEL(INC_R14),
+		FX_LABEL(GETC),
+		FX_LABEL(DEC),
+		FX_LABEL(DEC_R14),
+		FX_LABEL(GETB),
+		FX_LABEL(GETBH),
+		FX_LABEL(GETBL),
+		FX_LABEL(GETBS),
+		FX_LABEL(IWT),
+		FX_LABEL(IWT_R14),
+		FX_LABEL(IWT_R15),
+		FX_LABEL(LM),
+		FX_LABEL(LM_R14),
+		FX_LABEL(SM)
+	};
+#endif
+	const uint8_t	*program;
+	uint32_t	pc, flags, idx;
+	uint32_t	*from, *to;
+	uint8_t	pipe;
+
+	if (left <= 0 || !(GSU.vStatusReg & FLG_G))
+		return;
+	for (;;)
+	{
+		FX_TAKE();
+		FX_NEXT();
+		/* To or from the program counter, which is not where they point */
+		if (from == &GSU.avReg[15] || to == &GSU.avReg[15])
+			goto at_SLOW;
+
+#if defined(__GNUC__)
+		goto *kinds[fast[idx][0]];
+#else
+		for (;;)
+		{
+		switch (fast[idx][0])
+		{
+#endif
+		FX_KIND(NOP, FX_NOP)
+		FX_KIND(LSR, FX_LSR)
+		FX_KIND(ROL, FX_ROL)
+		FX_KIND(BRA, FX_BRA)
+		FX_KIND(BGE, BRA_COND((TEST_S != 0) == (TEST_OV != 0)))
+		FX_KIND(BLT, BRA_COND((TEST_S != 0) != (TEST_OV != 0)))
+		FX_KIND(BNE, BRA_COND(!TEST_Z))
+		FX_KIND(BEQ, BRA_COND(TEST_Z))
+		FX_KIND(BPL, BRA_COND(!TEST_S))
+		FX_KIND(BMI, BRA_COND(TEST_S))
+		FX_KIND(BCC, BRA_COND(!TEST_CY))
+		FX_KIND(BCS, BRA_COND(TEST_CY))
+		FX_KIND(BVC, BRA_COND(!TEST_OV))
+		FX_KIND(BVS, BRA_COND(TEST_OV))
+		FX_KIND(SETD, FX_SETD(r))
+		FX_KIND(MOVE, FX_MOVE(r))
+		FX_KIND(MOVE_R14, FX_MOVE_R14)
+		FX_KIND(MOVE_R15, FX_MOVE_R15)
+		FX_KIND(WITH, FX_WITH(r))
+		FX_KIND(STW, FX_STW(r))
+		FX_KIND(STB, FX_STB(r))
+		FX_KIND(LOOP, FX_LOOP)
+		FX_KIND(ALT1, FX_ALT1)
+		FX_KIND(ALT2, FX_ALT2)
+		FX_KIND(ALT3, FX_ALT3)
+		FX_KIND(LDW, FX_LDW(r))
+		FX_KIND(LDB, FX_LDB(r))
+		FX_KIND(PLOT, FX_PLOT)
+		FX_KIND(SWAP, FX_SWAP)
+		FX_KIND(COLOR, FX_COLOR)
+		FX_KIND(NOT, FX_NOT)
+		FX_KIND(ADD, FX_ADD(r))
+		FX_KIND(ADC, FX_ADC(r))
+		FX_KIND(ADD_I, FX_ADD_I(r))
+		FX_KIND(ADC_I, FX_ADC_I(r))
+		FX_KIND(SUB, FX_SUB(r))
+		FX_KIND(SBC, FX_SBC(r))
+		FX_KIND(SUB_I, FX_SUB_I(r))
+		FX_KIND(CMP, FX_CMP(r))
+		FX_KIND(MERGE, FX_MERGE)
+		FX_KIND(AND, FX_AND(r))
+		FX_KIND(BIC, FX_BIC(r))
+		FX_KIND(AND_I, FX_AND_I(r))
+		FX_KIND(BIC_I, FX_BIC_I(r))
+		FX_KIND(MULT, FX_MULT(r))
+		FX_KIND(UMULT, FX_UMULT(r))
+		FX_KIND(MULT_I, FX_MULT_I(r))
+		FX_KIND(UMULT_I, FX_UMULT_I(r))
+		FX_KIND(SBK, FX_SBK)
+		FX_KIND(LINK, FX_LINK_I(r))
+		FX_KIND(SEX, FX_SEX)
+		FX_KIND(ASR, FX_ASR)
+		FX_KIND(DIV2, FX_DIV2)
+		FX_KIND(ROR, FX_ROR)
+		FX_KIND(JMP, FX_JMP(r))
+		FX_KIND(LOB, FX_LOB)
+		FX_KIND(FMULT, FX_FMULT)
+		FX_KIND(LMULT, FX_LMULT)
+		FX_KIND(IBT, FX_IBT(r))
+		FX_KIND(IBT_R14, FX_IBT(14); READR14)
+		FX_KIND(LMS, FX_LMS(r))
+		FX_KIND(LMS_R14, FX_LMS(14); READR14)
+		FX_KIND(SMS, FX_SMS(r))
+		FX_KIND(SETS, FX_SETS(r))
+		FX_KIND(MOVES, FX_MOVES(r))
+		FX_KIND(HIB, FX_HIB)
+		FX_KIND(OR, FX_OR(r))
+		FX_KIND(XOR, FX_XOR(r))
+		FX_KIND(OR_I, FX_OR_I(r))
+		FX_KIND(XOR_I, FX_XOR_I(r))
+		FX_KIND(INC, FX_INC(r))
+		FX_KIND(INC_R14, FX_INC(14); READR14)
+		FX_KIND(GETC, FX_GETC)
+		FX_KIND(DEC, FX_DEC(r))
+		FX_KIND(DEC_R14, FX_DEC(14); READR14)
+		FX_KIND(GETB, FX_GETB)
+		FX_KIND(GETBH, FX_GETBH)
+		FX_KIND(GETBL, FX_GETBL)
+		FX_KIND(GETBS, FX_GETBS)
+		FX_KIND(IWT, FX_IWT(r))
+		FX_KIND(IWT_R14, FX_IWT(14); READR14)
+		FX_KIND(IWT_R15, FX_IWT_R15)
+		FX_KIND(LM, FX_LM(r))
+		FX_KIND(LM_R14, FX_LM(14); READR14)
+		FX_KIND(SM, FX_SM(r))
+#if !defined(__GNUC__)
+		default:
+			goto at_SLOW;
+		}
+		FX_NEXT();
+		}
+#endif
+
+at_SLOW:
+		FX_GIVE();
+		(*fx_OpcodeTable[idx & 0x3ff])();
+		if (left <= 0 || !(GSU.vStatusReg & FLG_G))
+			return;
+	}
+done:
+	FX_GIVE();
+}
+
+#undef r
+#undef R15
+#undef TF
+#undef CF
+#undef SF
+#undef CLRFLAGS
+#undef PSREG
+#undef PDREG
+#undef PIPE
+#undef PRGBANK
+#define R15		GSU.avReg[15]
+#define TF(a)		(SFR &   FLG_##a)
+#define CF(a)		(SFR &= ~FLG_##a)
+#define SF(a)		(SFR |=  FLG_##a)
+#define CLRFLAGS	SFR &= ~(FLG_ALT1 | FLG_ALT2 | FLG_B); PDREG = PSREG = &R0
+#define PSREG		GSU.pvSreg
+#define PDREG		GSU.pvDreg
+#define PIPE		GSU.vPipe
+#define PRGBANK(idx)	GSU.pvPrgBank[USEX16(idx)]
+
+static void fx_runFor (int32_t left, int table)
+{
+	uint8_t	(*fast)[2] = fx_OpcodeFast[table];
+
+	/* The higher resolution looks at what these write, and has a PLOT that
+	   looks at more. */
+	fast[0x090][0] = (S9xFxHiresMarks == 1) ? FAST_SLOW : FAST_SBK;
+	fast[0x133][0] = (S9xFxHiresMarks == 2) ? FAST_SLOW : FAST_STB;
+	fast[0x03b][0] = (S9xFxHiresMarks == 2) ? FAST_SLOW : FAST_STW;
+	/* the one for sprites does nothing at all, and stays where it is */
+	fast[0x04c][0] = fast[0x24c][0] =
+		(S9xFxHiresOn || fx_OpcodeTable[0x04c] == fx_plot_obj) ? FAST_SLOW : FAST_PLOT;
+	fx_run(left, (const uint8_t (*)[2]) fast);
+}
 
 /* Does this do no more than read and work on registers? */
 static int fx_onlyReads (uint32_t idx)
@@ -5204,8 +5812,7 @@ void S9xSuperFXExec (void)
 		if (all_bus)
 		{
 			left = fx_skipRounds(left, cycles);
-			while (left > 0 && ((status = GSU.vStatusReg) & FLG_G))
-				FX_STEP(status);
+			fx_runFor(left, (int) (cycles - fx_OpcodeCycles[0]) / 1024);
 		}
 		else
 		{
