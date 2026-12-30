@@ -1158,6 +1158,8 @@ static INLINE void S9xSchedule (uint8_t next, int32_t hpos, uint8_t irq)
  *   HDMA_INIT		the first line of a frame
  *   RENDER, HDMA_START	lines that can be on the screen, which is up to
  *			S9X_LAST_LINE: how many there are can change at any time
+ *   HDMA_START		if there is a channel for it, and else when $420C gets
+ *			one before it is time, see S9xScheduleHDMA
  *
  * A run ends with the next one of all of them, see S9xScheduleForState. */
 #define S9X_LAST_LINE		(SNES_HEIGHT_EXTENDED + FIRST_VISIBLE_LINE)
@@ -1695,11 +1697,175 @@ static uint8_t S9xDoHDMA (uint8_t byte)
 	return (byte);
 }
 
-static INLINE void S9xDoNextEvent (void)
+/* The end of a line and the beginning of the next.  It is a lot more than the
+ * other events are, which is why it is apart from them. */
+static S9X_NOINLINE_HOT void S9xEndLine (void)
 {
 	uint8_t tmp;
 
+	S9xIdleLoopLook();
+	if (Settings.SuperFX && !SuperFX.oneLineDone && CHECK_EXEC_SUPERFX())
+		S9xSuperFXExec();
+	SuperFX.oneLineDone = FALSE; /* do this even without SFX */
+	/* Ticks every line, whether or not the GSU ran; see the comment
+	   on the function for why it cannot live in the exec above.
+	   No-op unless fx_cel_delay is set. */
+	if (Settings.SuperFX)
+		S9xSuperFXCelDelayTick();
 
+	S9xAPUExecute();
+	CPU.Cycles -= Timings.H_Max;
+	S9xAPUSetReferenceTime(CPU.Cycles);
+
+	if ((Timings.NMITriggerPos != 0xffff) && (Timings.NMITriggerPos >= Timings.H_Max))
+		Timings.NMITriggerPos -= Timings.H_Max;
+
+	CPU.V_Counter++;
+	if (CPU.V_Counter >= Timings.V_Max)	/* V ranges from 0 to Timings.V_Max - 1 */
+	{
+		/* It begins at the line after the last one, and there is no
+		   such line if that is set to one before this in the lines
+		   that make the difference.  Without an end the run would
+		   go on, for as long as the game does that. */
+		if (!FrameEnded)
+			S9xEndScreenRefresh();
+		FrameEnded = FALSE;
+		/* or it has had more lines since then */
+		S9xRenderDrain();
+
+		CPU.V_Counter = 0;
+		Timings.InterlaceField ^= 1;
+
+		/* From byuu:
+		   [NTSC]
+		   interlace mode has 525 scanlines: 263 on
+		   the even frame, and 262 on the odd.
+
+		   non-interlace mode has 524 scanlines:
+		   262 scanlines on both even and odd frames.
+
+		   [PAL] <PAL info is unverified on hardware>
+		   interlace mode has 625 scanlines: 313 on
+		   the even frame, and 312 on the odd.
+
+		   non-interlace mode has 624 scanlines:
+		   312 scanlines on both even and odd frames. */
+
+		Timings.V_Max = Timings.V_Max_Master;	/* 262 (NTSC), 312?(PAL) */
+
+		if (IPPU.Interlace && !Timings.InterlaceField)
+			Timings.V_Max += 1;	/* 263 (NTSC), 313?(PAL) */
+
+		Memory.FillRAM[0x213F] ^= 0x80;
+		PPU.RangeTimeOver = 0;
+
+		/* FIXME: reading $4210 will wait 2 cycles,
+		then perform reading, then wait 4 more cycles. */
+
+		Memory.FillRAM[0x4210] = MAX_5A22_VERSION;
+		CPU.Flags &= ~NMI_FLAG;
+		Timings.NMITriggerPos = 0xffff;
+
+		ICPU.Frame++;
+		PPU.HVBeamCounterLatched = 0;
+		CPU.Flags |= SCAN_KEYS_FLAG;
+	}
+
+	/* From byuu:
+	   In non-interlace mode, there are 341 dots
+	   per scanline, and 262 scanlines per frame.
+
+	   On odd frames, scanline 240 is one dot short.
+	   In interlace mode, there are always 341 dots
+	   per scanline. Even frames have 263 scanlines,
+	   and odd frames have 262 scanlines.
+
+	   Interlace mode scanline 240 on odd frames is
+	   not missing a dot. */
+
+	Timings.H_Max = Timings.H_Max_Master;					/* HC=1364 */
+
+	if (CPU.V_Counter == 240 && !IPPU.Interlace && Timings.InterlaceField)	/* V=240 */
+		Timings.H_Max -= ONE_DOT_CYCLE;					/* HC=1360 */
+
+	if (CPU.V_Counter != 240 || IPPU.Interlace || !Timings.InterlaceField)	/* V=240 */
+	{
+		if (Timings.WRAMRefreshPos == SNES_WRAM_REFRESH_HC_v2_MIN_ONE_DOT_CYCLE) /* HC=534 */
+			Timings.WRAMRefreshPos = SNES_WRAM_REFRESH_HC_v2; /* HC=538 */
+		else
+			Timings.WRAMRefreshPos = SNES_WRAM_REFRESH_HC_v2_MIN_ONE_DOT_CYCLE; /* HC=534 */
+	}
+
+	if (PPU.HTimerPosition == 0)
+		S9xCheckMissingHTimerPosition();
+
+	if (CPU.V_Counter == PPU.ScreenHeight + FIRST_VISIBLE_LINE) /* VBlank starts from V=225(240). */
+	{
+		/* More lines can be asked for when it has ended already. */
+		if (!FrameEnded)
+			S9xEndScreenRefresh();
+
+		PPU.HDMA = 0;
+		/* Bits 7 and 6 of $4212 are computed when read in S9xGetPPU. */
+		PPU.ForcedBlanking = (Memory.FillRAM[0x2100] >> 7) & 1;
+
+		if (!PPU.ForcedBlanking)
+		{
+			PPU.OAMAddr = PPU.SavedOAMAddr;
+
+			tmp = 0;
+
+			if (PPU.OAMPriorityRotation)
+				tmp = (PPU.OAMAddr & 0xFE) >> 1;
+			if ((PPU.OAMFlip & 1) || PPU.FirstSprite != tmp)
+			{
+				PPU.FirstSprite = tmp;
+				IPPU.OBJChanged = TRUE;
+			}
+
+			PPU.OAMFlip = 0;
+		}
+
+		/* FIXME: writing to $4210 will wait 6 cycles. */
+		Memory.FillRAM[0x4210] = 0x80 | MAX_5A22_VERSION;
+		if (Memory.FillRAM[0x4200] & 0x80)
+		{
+			/* FIXME: triggered at HC=6, checked just
+			before the final CPU cycle, then, when to
+			call S9xOpcode_NMI()? */
+			CPU.Flags |= NMI_FLAG;
+			Timings.NMITriggerPos = 6 + 6;
+		}
+
+	}
+
+	/* FIXME: not true */
+	if ((CPU.V_Counter == PPU.ScreenHeight + 3) && (Memory.FillRAM[0x4200] & 1))
+	{
+		S9xDoAutoJoypad();
+	}
+
+	/* V = 1 */
+	if (CPU.V_Counter == FIRST_VISIBLE_LINE)
+		S9xStartScreenRefresh();
+
+	CPU.NextEvent = -1;
+	if (CPU.V_Counter == 0 || (AfterOp & AFTER_SPEEDHACK))
+	{
+		SCHEDULE_HDMA_INIT();
+	}
+	else if (CPU.V_Counter <= S9X_LAST_LINE)
+	{
+		SCHEDULE_RENDER();
+	}
+	else
+	{
+		SCHEDULE_WRAM_REFRESH();
+	}
+}
+
+static INLINE void S9xDoNextEvent (void)
+{
 	switch (CPU.WhichEvent)
 	{
 		case HC_HBLANK_START_EVENT:
@@ -1719,166 +1885,7 @@ static INLINE void S9xDoNextEvent (void)
 			break;
 
 		case HC_HCOUNTER_MAX_EVENT:
-			S9xIdleLoopLook();
-			if (Settings.SuperFX && !SuperFX.oneLineDone && CHECK_EXEC_SUPERFX())
-				S9xSuperFXExec();
-			SuperFX.oneLineDone = FALSE; /* do this even without SFX */
-			/* Ticks every line, whether or not the GSU ran; see the comment
-			   on the function for why it cannot live in the exec above.
-			   No-op unless fx_cel_delay is set. */
-			if (Settings.SuperFX)
-				S9xSuperFXCelDelayTick();
-
-			S9xAPUExecute();
-			CPU.Cycles -= Timings.H_Max;
-			S9xAPUSetReferenceTime(CPU.Cycles);
-
-			if ((Timings.NMITriggerPos != 0xffff) && (Timings.NMITriggerPos >= Timings.H_Max))
-				Timings.NMITriggerPos -= Timings.H_Max;
-
-			CPU.V_Counter++;
-			if (CPU.V_Counter >= Timings.V_Max)	/* V ranges from 0 to Timings.V_Max - 1 */
-			{
-				/* It begins at the line after the last one, and there is no
-				   such line if that is set to one before this in the lines
-				   that make the difference.  Without an end the run would
-				   go on, for as long as the game does that. */
-				if (!FrameEnded)
-					S9xEndScreenRefresh();
-				FrameEnded = FALSE;
-				/* or it has had more lines since then */
-				S9xRenderDrain();
-
-				CPU.V_Counter = 0;
-				Timings.InterlaceField ^= 1;
-
-				/* From byuu:
-				   [NTSC]
-				   interlace mode has 525 scanlines: 263 on 
-				   the even frame, and 262 on the odd.
-
-				   non-interlace mode has 524 scanlines: 
-				   262 scanlines on both even and odd frames.
-				   
-				   [PAL] <PAL info is unverified on hardware>
-				   interlace mode has 625 scanlines: 313 on 
-				   the even frame, and 312 on the odd.
-				   
-				   non-interlace mode has 624 scanlines: 
-				   312 scanlines on both even and odd frames. */
-
-				Timings.V_Max = Timings.V_Max_Master;	/* 262 (NTSC), 312?(PAL) */
-
-				if (IPPU.Interlace && !Timings.InterlaceField)
-					Timings.V_Max += 1;	/* 263 (NTSC), 313?(PAL) */
-
-				Memory.FillRAM[0x213F] ^= 0x80;
-				PPU.RangeTimeOver = 0;
-
-				/* FIXME: reading $4210 will wait 2 cycles, 
-				then perform reading, then wait 4 more cycles. */
-
-				Memory.FillRAM[0x4210] = MAX_5A22_VERSION;
-				CPU.Flags &= ~NMI_FLAG;
-				Timings.NMITriggerPos = 0xffff;
-
-				ICPU.Frame++;
-				PPU.HVBeamCounterLatched = 0;
-				CPU.Flags |= SCAN_KEYS_FLAG;
-			}
-
-			/* From byuu:
-			   In non-interlace mode, there are 341 dots 
-			   per scanline, and 262 scanlines per frame.
-			   
-			   On odd frames, scanline 240 is one dot short.
-			   In interlace mode, there are always 341 dots 
-			   per scanline. Even frames have 263 scanlines,
-			   and odd frames have 262 scanlines.
-			   
-			   Interlace mode scanline 240 on odd frames is 
-			   not missing a dot. */
-
-			Timings.H_Max = Timings.H_Max_Master;					/* HC=1364 */
-
-			if (CPU.V_Counter == 240 && !IPPU.Interlace && Timings.InterlaceField)	/* V=240 */
-				Timings.H_Max -= ONE_DOT_CYCLE;					/* HC=1360 */
-
-			if (CPU.V_Counter != 240 || IPPU.Interlace || !Timings.InterlaceField)	/* V=240 */
-			{
-				if (Timings.WRAMRefreshPos == SNES_WRAM_REFRESH_HC_v2_MIN_ONE_DOT_CYCLE) /* HC=534 */
-					Timings.WRAMRefreshPos = SNES_WRAM_REFRESH_HC_v2; /* HC=538 */
-				else
-					Timings.WRAMRefreshPos = SNES_WRAM_REFRESH_HC_v2_MIN_ONE_DOT_CYCLE; /* HC=534 */
-			}
-
-			if (PPU.HTimerPosition == 0)
-				S9xCheckMissingHTimerPosition();
-
-			if (CPU.V_Counter == PPU.ScreenHeight + FIRST_VISIBLE_LINE) /* VBlank starts from V=225(240). */
-			{
-				/* More lines can be asked for when it has ended already. */
-				if (!FrameEnded)
-					S9xEndScreenRefresh();
-
-				PPU.HDMA = 0;
-				/* Bits 7 and 6 of $4212 are computed when read in S9xGetPPU. */
-				PPU.ForcedBlanking = (Memory.FillRAM[0x2100] >> 7) & 1;
-
-				if (!PPU.ForcedBlanking)
-				{
-					PPU.OAMAddr = PPU.SavedOAMAddr;
-
-					tmp = 0;
-
-					if (PPU.OAMPriorityRotation)
-						tmp = (PPU.OAMAddr & 0xFE) >> 1;
-					if ((PPU.OAMFlip & 1) || PPU.FirstSprite != tmp)
-					{
-						PPU.FirstSprite = tmp;
-						IPPU.OBJChanged = TRUE;
-					}
-
-					PPU.OAMFlip = 0;
-				}
-
-				/* FIXME: writing to $4210 will wait 6 cycles. */
-				Memory.FillRAM[0x4210] = 0x80 | MAX_5A22_VERSION;
-				if (Memory.FillRAM[0x4200] & 0x80)
-				{
-					/* FIXME: triggered at HC=6, checked just 
-					before the final CPU cycle, then, when to 
-					call S9xOpcode_NMI()? */
-					CPU.Flags |= NMI_FLAG;
-					Timings.NMITriggerPos = 6 + 6;
-				}
-
-			}
-
-			/* FIXME: not true */
-			if ((CPU.V_Counter == PPU.ScreenHeight + 3) && (Memory.FillRAM[0x4200] & 1))
-			{
-				S9xDoAutoJoypad();
-			}
-
-			/* V = 1 */
-			if (CPU.V_Counter == FIRST_VISIBLE_LINE)
-				S9xStartScreenRefresh();
-
-			CPU.NextEvent = -1;
-			if (CPU.V_Counter == 0 || (AfterOp & AFTER_SPEEDHACK))
-			{
-				SCHEDULE_HDMA_INIT();
-			}
-			else if (CPU.V_Counter <= S9X_LAST_LINE)
-			{
-				SCHEDULE_RENDER();
-			}
-			else
-			{
-				SCHEDULE_WRAM_REFRESH();
-			}
-
+			S9xEndLine();
 			break;
 
 		case HC_HDMA_INIT_EVENT:
@@ -1913,7 +1920,7 @@ static INLINE void S9xDoNextEvent (void)
 			{
 				SCHEDULE_HBLANK_START();
 			}
-			else if (CPU.V_Counter <= S9X_LAST_LINE)
+			else if (PPU.HDMA && CPU.V_Counter <= S9X_LAST_LINE)
 			{
 				SCHEDULE_HDMA_START();
 			}

@@ -3499,6 +3499,24 @@ static INLINE void S9xLatchCounters (void)
 	PPU.HBeamPosLatched = (uint16_t) PPU.GunHLatch; \
 	Memory.FillRAM[0x213f] |= 0x40;
 
+/* HDMA has something to do in this line.  Its event is left out after the refresh
+ * of the RAM if it has nothing, so that it is put in now if its time has not come:
+ * every access before this one has looked for events.  An H timer that comes before
+ * it goes on being the next. */
+static INLINE void S9xScheduleHDMA (void)
+{
+	if (CPU.Cycles >= Timings.HDMAStart)
+		return;
+	if (CPU.WhichEvent == HC_HCOUNTER_MAX_EVENT
+			|| (CPU.WhichEvent == HC_IRQ_3_5_EVENT && CPU.NextEvent >= Timings.HDMAStart))
+	{
+		CPU.WhichEvent = HC_HDMA_START_EVENT;
+		CPU.NextEvent  = Timings.HDMAStart;
+	}
+	else if (CPU.WhichEvent == HC_IRQ_3_5_EVENT)
+		CPU.WhichEvent = HC_IRQ_1_3_EVENT;
+}
+
 static void S9xUpdateHVTimerPosition (void)
 {
 	if (PPU.HTimerEnabled && PPU.IRQHBeamPos != 0)
@@ -6086,6 +6104,8 @@ void S9xSetCPU (uint8_t Byte, uint16_t Address)
 				Memory.FillRAM[0x420c] = Byte;
 				/* Yoshi's Island, Genjyu Ryodan, Mortal Kombat, Tales of Phantasia*/
 				PPU.HDMA = Byte & ~PPU.HDMAEnded;
+				if (PPU.HDMA)
+					S9xScheduleHDMA();
 				break;
 
 			case 0x420d: /* MEMSEL*/

@@ -3701,10 +3701,44 @@ static int32_t		reference_time;
 static uint32_t		spc_remainder;
 
 static int		timing_hack_denominator = TEMPO_UNIT;
-/* Set these to NTSC for now. Will change to PAL in S9xAPUTimingSetSpeedup
-   if necessary on game load. */
-static uint32_t		ratio_numerator = APU_NUMERATOR_NTSC;
-static uint32_t		ratio_denominator = APU_DENOMINATOR_NTSC;
+/* NTSC to begin with, see S9xInitAPU, and what the game needs when that is
+   loaded, in S9xAPUTimingSetSpeedup. */
+static uint32_t		ratio_numerator;
+static uint32_t		ratio_denominator;
+static uint32_t		ratio_inverse;
+static int		ratio_shift;
+
+/* The time of the CPU in parts of a clock of the sound CPU, ratio_denominator to
+ * one, and in clocks.  That is asked for in every line and for every access to
+ * the ports, so it is a multiplication.  With ratio_inverse rounded up it is off by
+ * less than parts / (1 << ratio_shift), of which it takes 1 / ratio_denominator to
+ * matter: that is for parts of 1 << 31 or more. */
+static INLINE uint32_t apu_parts (int32_t cpucycles)
+{
+	return (ratio_numerator * (uint32_t) (cpucycles - reference_time) + spc_remainder);
+}
+
+static INLINE uint32_t apu_clocks (uint32_t parts)
+{
+	if (parts >> 31)
+		return (parts / ratio_denominator);
+	return ((uint32_t) (((uint64_t) parts * ratio_inverse) >> ratio_shift));
+}
+
+#define S9X_APU_GET_CLOCK(cpucycles)	((int) apu_clocks(apu_parts(cpucycles)))
+
+/* ratio_inverse is (1 << ratio_shift) / ratio_denominator, with all of its 32 bits
+ * in use.  It would take one more for a denominator that is a power of two, which
+ * none of them is, with any speedup. */
+static void apu_set_ratio (uint32_t numerator, uint32_t denominator)
+{
+	ratio_numerator   = numerator;
+	ratio_denominator = denominator;
+	ratio_shift       = 32;
+	while (denominator >>= 1)
+		ratio_shift++;
+	ratio_inverse     = (uint32_t) ((((uint64_t) 1 << ratio_shift) + ratio_denominator - 1) / ratio_denominator);
+}
 
 /***********************************************************************************
 	APU AUDIO PATH
@@ -3860,11 +3894,9 @@ uint8_t S9xInitAPU (void)
 
 	memcpy( m.rom, APUROM, sizeof m.rom );
 
+	apu_set_ratio(APU_NUMERATOR_NTSC, APU_DENOMINATOR_NTSC);
 	return TRUE;
 }
-
-#define S9X_APU_GET_CLOCK(cpucycles)		((ratio_numerator * (cpucycles - reference_time) + spc_remainder) / ratio_denominator)
-#define S9X_APU_GET_CLOCK_REMAINDER(cpucycles)	((ratio_numerator * (cpucycles - reference_time) + spc_remainder) % ratio_denominator)
 
 /* Emulated port read at specified time */
 
@@ -3893,9 +3925,12 @@ void S9xAPUExecute (void)
 	   from overflowing uint32_t (per-frame products would). The libretro
 	   driver is the sole caller path; sample drainage happens once at
 	   end-of-frame in retro_run, not from inside this function. */
-	spc_end_frame(S9X_APU_GET_CLOCK(CPU.Cycles));
+	const uint32_t	parts  = apu_parts(CPU.Cycles);
+	const uint32_t	clocks = apu_clocks(parts);
 
-	spc_remainder = S9X_APU_GET_CLOCK_REMAINDER(CPU.Cycles);
+	spc_end_frame((int) clocks);
+
+	spc_remainder  = parts - clocks * ratio_denominator;
 	reference_time = CPU.Cycles;
 }
 
@@ -3912,9 +3947,8 @@ void S9xAPUTimingSetSpeedup (int ticks)
 	timing_hack_denominator = TEMPO_UNIT - ticks;
 	spc_set_tempo(timing_hack_denominator);
 
-	ratio_numerator = Settings.PAL ? APU_NUMERATOR_PAL : APU_NUMERATOR_NTSC;
-	ratio_denominator = Settings.PAL ? APU_DENOMINATOR_PAL : APU_DENOMINATOR_NTSC;
-	ratio_denominator = ratio_denominator * timing_hack_denominator / TEMPO_UNIT;
+	apu_set_ratio(Settings.PAL ? APU_NUMERATOR_PAL : APU_NUMERATOR_NTSC,
+			(uint32_t) (Settings.PAL ? APU_DENOMINATOR_PAL : APU_DENOMINATOR_NTSC) * timing_hack_denominator / TEMPO_UNIT);
 }
 
 void S9xAPUAllowTimeOverflow (uint8_t allow)
