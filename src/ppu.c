@@ -1025,6 +1025,7 @@ static void DrawBackgroundMosaic (int bg, uint8_t Zh, uint8_t Zl)
 	uint16_t	*SC0, *SC1, *SC2, *SC3;
 	int	clip, Lines, OffsetMask, OffsetShift, PixWidth, MosaicStart;
 	uint8_t HiresInterlace;
+	uint32_t	above_first;
 
 	BG.TileAddress = S9xCurRenderRegs->BG[bg].NameBase << 1;
 
@@ -1044,7 +1045,8 @@ static void DrawBackgroundMosaic (int bg, uint8_t Zh, uint8_t Zl)
 	PixWidth = S9xCurRenderRegs->QuadWidthPixels ? 4 : (S9xCurRenderRegs->DoubleWidthPixels ? 2 : 1);
 	HiresInterlace = S9xCurRenderRegs->Interlace && S9xCurRenderRegs->DoubleWidthPixels;
 
-	MosaicStart = ((uint32_t) S9xCurRenderRegs->StartY - S9xCurRenderRegs->MosaicStart) % S9xCurRenderRegs->Mosaic;
+	/* how much of the first block is in the lines before */
+	above_first = ((uint32_t) S9xCurRenderRegs->StartY - S9xCurRenderRegs->MosaicStart) % S9xCurRenderRegs->Mosaic;
 
 	for ( clip = 0; clip < GFX.Clip[bg].Count; clip++)
 	{
@@ -1055,6 +1057,7 @@ static void DrawBackgroundMosaic (int bg, uint8_t Zh, uint8_t Zl)
 		else
 			DrawPix = GFX.DrawMosaicPixelNomath;
 
+		MosaicStart = above_first;
 		for ( Y = S9xCurRenderRegs->StartY - MosaicStart; Y <= S9xCurRenderRegs->EndY; Y += S9xCurRenderRegs->Mosaic)
 		{
 			uint32_t	Y2, VOffset, HOffset, TilemapRow,
@@ -1498,7 +1501,7 @@ static void DrawBackgroundOffsetMosaic (int bg, uint8_t Zh, uint8_t Zl, int VOff
 
 	int clip, Lines, OffsetMask, OffsetShift, Offset2Mask, Offset2Shift,
 	OffsetEnableMask, PixWidth;
-	uint32_t	Tile, Y, MosaicStart;
+	uint32_t	Tile, Y, MosaicStart, above_first;
 	uint16_t	*SC0, *SC1, *SC2, *SC3, *BPS0, *BPS1, *BPS2, *BPS3;
 	uint8_t HiresInterlace;
 
@@ -1534,7 +1537,8 @@ static void DrawBackgroundOffsetMosaic (int bg, uint8_t Zh, uint8_t Zl, int VOff
 	PixWidth = S9xCurRenderRegs->QuadWidthPixels ? 4 : (S9xCurRenderRegs->DoubleWidthPixels ? 2 : 1);
 	HiresInterlace = S9xCurRenderRegs->Interlace && S9xCurRenderRegs->DoubleWidthPixels;
 
-	MosaicStart = ((uint32_t) S9xCurRenderRegs->StartY - S9xCurRenderRegs->MosaicStart) % S9xCurRenderRegs->Mosaic;
+	/* how much of the first block is in the lines before */
+	above_first = ((uint32_t) S9xCurRenderRegs->StartY - S9xCurRenderRegs->MosaicStart) % S9xCurRenderRegs->Mosaic;
 
 	for ( clip = 0; clip < GFX.Clip[bg].Count; clip++)
 	{
@@ -1545,6 +1549,7 @@ static void DrawBackgroundOffsetMosaic (int bg, uint8_t Zh, uint8_t Zl, int VOff
 		else
 			DrawPix = GFX.DrawMosaicPixelNomath;
 
+		MosaicStart = above_first;
 		for ( Y = S9xCurRenderRegs->StartY - MosaicStart; Y <= S9xCurRenderRegs->EndY; Y += S9xCurRenderRegs->Mosaic)
 		{
 			uint32_t Y2, VOff, HOff, HOffsetRow, VOffsetRow,
@@ -1711,7 +1716,6 @@ static void DrawBackgroundOffsetMosaic (int bg, uint8_t Zh, uint8_t Zl, int VOff
 					if (!(Tile & H_FLIP))
 						DrawPix(TILE_PLUS(Tile, (HTile & 1)), Offset, VirtAlign, HPos & 7, w, Lines);
 					else
-					if (!(Tile & V_FLIP))
 						DrawPix(TILE_PLUS(Tile, 1 - (HTile & 1)), Offset, VirtAlign, HPos & 7, w, Lines);
 				}
 
@@ -3118,9 +3122,11 @@ static void S9xNextSpan (void)
 /* The picture can get taller while it is drawn, but not less tall. */
 static void S9xSetScreenHeight (int height)
 {
-	int	rows = height << (IPPU.DoubleHeightPixels ? 1 : 0);
+	int	rows;
 
+	/* which may be what makes it one of two fields */
 	FLUSH_REDRAW();
+	rows = height << (IPPU.DoubleHeightPixels ? 1 : 0);
 	if (rows > IPPU.RenderedScreenHeight)
 	{
 		if (IPPU.RenderThisFrame)
@@ -3764,6 +3770,10 @@ static INLINE void REGISTER_2104 (uint8_t Byte)
 	uint16_t SignExtend[2] = {0x0000,0xff00};
 	int addr;
 
+	/* the sprite in front goes with the address */
+	if (PPU.OAMPriorityRotation)
+		FLUSH_REDRAW();
+
 	if (PPU.OAMAddr & 0x100)
 	{
 		addr = ((PPU.OAMAddr & 0x10f) << 1) + (PPU.OAMFlip & 1);
@@ -4033,7 +4043,11 @@ void S9xSetPPU (uint8_t Byte, uint16_t Address)
 
 				break;
 
+			/* With rotation, where the address is decides which sprite is
+			   in front, for the lines from here on. */
 			case MEM_PPU_OAMADDL: /* OAMADDL */
+				if (PPU.OAMPriorityRotation)
+					FLUSH_REDRAW();
 				PPU.OAMAddr = ((Memory.FillRAM[MEM_PPU_OAMADDH] & 1) << 8) | Byte;
 				PPU.OAMFlip = 2;
 				PPU.OAMReadFlip = 0;
@@ -4047,6 +4061,8 @@ void S9xSetPPU (uint8_t Byte, uint16_t Address)
 				break;
 
 			case MEM_PPU_OAMADDH: /* OAMADDH */
+				if (PPU.OAMPriorityRotation || (Byte & 0x80))
+					FLUSH_REDRAW();
 				PPU.OAMAddr = ((Byte & 1) << 8) | Memory.FillRAM[MEM_PPU_OAMADDL];
 				PPU.OAMPriorityRotation = (Byte & 0x80) ? 1 : 0;
 				if (PPU.OAMPriorityRotation)
@@ -4098,9 +4114,8 @@ void S9xSetPPU (uint8_t Byte, uint16_t Address)
 				{
 					FLUSH_REDRAW();
 
-					PPU.MosaicStart = CPU.V_Counter;
-					if (PPU.MosaicStart > PPU.ScreenHeight)
-						PPU.MosaicStart = 0;
+					/* The first block starts with the first line it is for. */
+					PPU.MosaicStart = (IPPU.CurrentLine < PPU.ScreenHeight) ? IPPU.CurrentLine : 0;
 					PPU.Mosaic = (Byte >> 4) + 1;
 					PPU.BGMosaic[0] = (Byte & 1);
 					PPU.BGMosaic[1] = (Byte & 2);
@@ -4503,6 +4518,10 @@ void S9xSetPPU (uint8_t Byte, uint16_t Address)
 					if ((Memory.FillRAM[MEM_PPU_SETINI] ^ Byte) & 4)
 						S9xSetScreenHeight((Byte & 4) ? SNES_HEIGHT_EXTENDED : SNES_HEIGHT);
 
+					/* the second background of mode 7 */
+					if ((Memory.FillRAM[MEM_PPU_SETINI] ^ Byte) & 0x40)
+						FLUSH_REDRAW();
+
 					if ((Memory.FillRAM[MEM_PPU_SETINI] ^ Byte) & 3)
 					{
 						FLUSH_REDRAW();
@@ -4672,6 +4691,8 @@ uint8_t S9xGetPPU (uint16_t Address)
 				return (OpenBus);
 
 			case 0x2138: /* OAMDATAREAD*/
+				if (PPU.OAMPriorityRotation)
+					FLUSH_REDRAW();
 				if (PPU.OAMAddr & 0x100)
 				{
 					if (!(PPU.OAMFlip & 1))

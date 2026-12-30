@@ -945,30 +945,27 @@ static S9X_ALWAYS_INLINE void RenderLine (uint8_t C)
 		   was changed. */
 		for (i = (IPPU.CurrentLine < C) ? IPPU.CurrentLine : C; i <= C; i++)
 		{
+			struct SLineMatrixData *p = &LineMatrixData[i];
+
 			LineData[i].BG[0].VOffset = PPU.BG[0].VOffset + 1;
 			LineData[i].BG[0].HOffset = PPU.BG[0].HOffset;
 			LineData[i].BG[1].VOffset = PPU.BG[1].VOffset + 1;
 			LineData[i].BG[1].HOffset = PPU.BG[1].HOffset;
 
-			if (PPU.BGMode == 7)
-			{
-				struct SLineMatrixData *p = &LineMatrixData[i];
-				p->MatrixA = PPU.MatrixA;
-				p->MatrixB = PPU.MatrixB;
-				p->MatrixC = PPU.MatrixC;
-				p->MatrixD = PPU.MatrixD;
-				p->CentreX = PPU.CentreX;
-				p->CentreY = PPU.CentreY;
-				p->M7HOFS  = PPU.M7HOFS;
-				p->M7VOFS  = PPU.M7VOFS;
-			}
-			else
-			{
-				LineData[i].BG[2].VOffset = PPU.BG[2].VOffset + 1;
-				LineData[i].BG[2].HOffset = PPU.BG[2].HOffset;
-				LineData[i].BG[3].VOffset = PPU.BG[3].VOffset + 1;
-				LineData[i].BG[3].HOffset = PPU.BG[3].HOffset;
-			}
+			/* Those of mode 7 and the others: a mosaic goes on over a
+			   change of the mode with the line it began with. */
+			LineData[i].BG[2].VOffset = PPU.BG[2].VOffset + 1;
+			LineData[i].BG[2].HOffset = PPU.BG[2].HOffset;
+			LineData[i].BG[3].VOffset = PPU.BG[3].VOffset + 1;
+			LineData[i].BG[3].HOffset = PPU.BG[3].HOffset;
+			p->MatrixA = PPU.MatrixA;
+			p->MatrixB = PPU.MatrixB;
+			p->MatrixC = PPU.MatrixC;
+			p->MatrixD = PPU.MatrixD;
+			p->CentreX = PPU.CentreX;
+			p->CentreY = PPU.CentreY;
+			p->M7HOFS  = PPU.M7HOFS;
+			p->M7VOFS  = PPU.M7VOFS;
 		}
 	}
 	IPPU.CurrentLine = C + 1;

@@ -12,10 +12,14 @@
  * state, with tools/state_test.c.
  *
  *   cc -O2 -o gen_event_rom tools/gen_event_rom.c
- *   ./gen_event_rom seed out.sfc [title]
+ *   ./gen_event_rom seed out.sfc [title [all]]
  *
  * With "SUPER MARIOWORLD" for a title it runs with that game's speedhack, and has
- * a loop where that waits. */
+ * a loop where that waits.
+ *
+ * With a fourth argument it writes to every register of the picture as well, at any
+ * time.  Those before a change have to look as they did, so the frames are the same
+ * with the render thread on. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,14 +93,21 @@ int main (int argc, char **argv)
 	static const unsigned char	irq[]     = { 0x08, 0xe2, 0x20, 0x48, 0xad, 0x11, 0x42, 0xe6, 0x12, 0xad, 0x37, 0x21, 0xad, 0x3c, 0x21,
 		0x65, 0x14, 0x85, 0x14, 0xad, 0x3d, 0x21, 0x65, 0x15, 0x85, 0x15, 0x68, 0x28, 0x40 };
 	static const unsigned char	nmi[]     = { 0x08, 0xe2, 0x20, 0x48, 0xad, 0x10, 0x42, 0xe6, 0x10, 0xd0, 0x02, 0xe6, 0x11, 0x68, 0x28, 0x40 };
+	/* what is drawn, except for where in VRAM it is written to: brightness and
+	   blanking, sprites, tiles, scrolling, mosaic, mode 7, palette, windows and
+	   colour math */
+	static const unsigned char	picture[] = { 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+		0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x22, 0x23, 0x24, 0x25,
+		0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33 };
 	const char	*title = (argc > 3) ? argv[3] : "EVENT TEST";
+	const int	all = argc > 4;
 	unsigned	i, enabled = 0;
 	unsigned long	sum = 0;
 	FILE	*f;
 
 	if (argc < 3)
 	{
-		printf("usage: %s seed out.sfc [title]\n", argv[0]);
+		printf("usage: %s seed out.sfc [title [all]]\n", argv[0]);
 		return 1;
 	}
 	rng = (strtoul(argv[1], NULL, 0) + 1) * 2654435761UL & 0xffffffffUL;
@@ -114,7 +125,7 @@ int main (int argc, char **argv)
 		const unsigned	channel = 0x4300 + i * 16;
 
 		set(channel, PICK(transfer));
-		set(channel + 1, PICK(to_reg));
+		set(channel + 1, all ? PICK(picture) : PICK(to_reg));
 		set(channel + 2, rnd(256));
 		set(channel + 3, 0xf0 | rnd(8));
 		set(channel + 4, 0);
@@ -127,6 +138,14 @@ int main (int argc, char **argv)
 	{
 		const unsigned	what = rnd(100);
 
+		if (all && rnd(3))
+		{
+			const unsigned	to = PICK(picture);
+
+			for (i = 1 + rnd(3); i; i--)
+				set(0x2100 + to, to ? rnd(256) : rnd(8) ? 1 + rnd(15) : 0x8f);
+			continue;
+		}
 		if (what < 12)
 			set(0x4200, enabled = PICK(enable));
 		else if (what < 22)
