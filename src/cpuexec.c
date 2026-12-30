@@ -540,6 +540,10 @@ void S9xUpdateMemorySpeeds (void)
 {
 	uint32_t block;
 
+	/* The only thing it depends on is the speed of the ROM there. */
+	if (Memory.BlockSpeed[0x808000 >> MEMMAP_SHIFT] == CPU.FastROMSpeed)
+		return;
+
 	for (block = 0; block < MEMMAP_NUM_BLOCKS; block++)
 	{
 		uint32_t address = block << MEMMAP_SHIFT;

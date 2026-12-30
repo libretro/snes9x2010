@@ -219,7 +219,8 @@ enum
 	uint8_INDIR_ARRAY_V,
 	uint16_INDIR_ARRAY_V,
 	uint32_INDIR_ARRAY_V,
-	POINTER_V
+	POINTER_V,
+	OBJECTS_V
 };
 
 #define COUNT(ARRAY)			(sizeof(ARRAY) / sizeof(ARRAY[0]))
@@ -404,32 +405,7 @@ static FreezeData	SnapPPU[] =
 	INT_ENTRY(6, CGFLIPRead),
 	INT_ENTRY(6, CGADD),
 	ARRAY_ENTRY(6, CGDATA, 256, uint16_ARRAY_V),
-#define O(N) \
-	INT_ENTRY(6, OBJ[N].HPos), \
-	INT_ENTRY(6, OBJ[N].VPos), \
-	INT_ENTRY(6, OBJ[N].HFlip), \
-	INT_ENTRY(6, OBJ[N].VFlip), \
-	INT_ENTRY(6, OBJ[N].Name), \
-	INT_ENTRY(6, OBJ[N].Priority), \
-	INT_ENTRY(6, OBJ[N].Palette), \
-	INT_ENTRY(6, OBJ[N].Size)
-	O(  0), O(  1), O(  2), O(  3), O(  4), O(  5), O(  6), O(  7),
-	O(  8), O(  9), O( 10), O( 11), O( 12), O( 13), O( 14), O( 15),
-	O( 16), O( 17), O( 18), O( 19), O( 20), O( 21), O( 22), O( 23),
-	O( 24), O( 25), O( 26), O( 27), O( 28), O( 29), O( 30), O( 31),
-	O( 32), O( 33), O( 34), O( 35), O( 36), O( 37), O( 38), O( 39),
-	O( 40), O( 41), O( 42), O( 43), O( 44), O( 45), O( 46), O( 47),
-	O( 48), O( 49), O( 50), O( 51), O( 52), O( 53), O( 54), O( 55),
-	O( 56), O( 57), O( 58), O( 59), O( 60), O( 61), O( 62), O( 63),
-	O( 64), O( 65), O( 66), O( 67), O( 68), O( 69), O( 70), O( 71),
-	O( 72), O( 73), O( 74), O( 75), O( 76), O( 77), O( 78), O( 79),
-	O( 80), O( 81), O( 82), O( 83), O( 84), O( 85), O( 86), O( 87),
-	O( 88), O( 89), O( 90), O( 91), O( 92), O( 93), O( 94), O( 95),
-	O( 96), O( 97), O( 98), O( 99), O(100), O(101), O(102), O(103),
-	O(104), O(105), O(106), O(107), O(108), O(109), O(110), O(111),
-	O(112), O(113), O(114), O(115), O(116), O(117), O(118), O(119),
-	O(120), O(121), O(122), O(123), O(124), O(125), O(126), O(127),
-#undef O
+	ARRAY_ENTRY(6, OBJ, 128, OBJECTS_V),
 	INT_ENTRY(6, OBJThroughMain),
 	INT_ENTRY(6, OBJThroughSub),
 	INT_ENTRY(6, OBJAddition),
@@ -1241,10 +1217,50 @@ static void FreezeBlock (snap_t *s, const char *name, const uint8_t *block, int 
 		memcpy(ptr, block, size);
 }
 
+/* The object table is as many fields as all the rest, so it goes in and out as
+ * one: 128 times these, in this order. */
+#define OBJECT_SIZE	11
+
+static void FreezeObjects (uint8_t *ptr, const struct SOBJ *obj, int count)
+{
+	for (; count; count--, obj++, ptr += OBJECT_SIZE)
+	{
+		ptr[0]  = (uint8_t) ((uint16_t) obj->HPos >> 8);
+		ptr[1]  = (uint8_t) obj->HPos;
+		ptr[2]  = (uint8_t) (obj->VPos >> 8);
+		ptr[3]  = (uint8_t) obj->VPos;
+		ptr[4]  = obj->HFlip;
+		ptr[5]  = obj->VFlip;
+		ptr[6]  = (uint8_t) (obj->Name >> 8);
+		ptr[7]  = (uint8_t) obj->Name;
+		ptr[8]  = obj->Priority;
+		ptr[9]  = obj->Palette;
+		ptr[10] = obj->Size;
+	}
+}
+
+static void UnfreezeObjects (struct SOBJ *obj, const uint8_t *ptr, int count)
+{
+	for (; count; count--, obj++, ptr += OBJECT_SIZE)
+	{
+		obj->HPos     = (int16_t) (ptr[0] << 8 | ptr[1]);
+		obj->VPos     = (uint16_t) (ptr[2] << 8 | ptr[3]);
+		obj->HFlip    = ptr[4];
+		obj->VFlip    = ptr[5];
+		obj->Name     = (uint16_t) (ptr[6] << 8 | ptr[7]);
+		obj->Priority = ptr[8];
+		obj->Palette  = ptr[9];
+		obj->Size     = ptr[10];
+	}
+}
+
 static int FreezeSize (int size, int type)
 {
 	switch (type)
 	{
+		case OBJECTS_V:
+			return (size * OBJECT_SIZE);
+
 		case uint32_ARRAY_V:
 		case uint32_INDIR_ARRAY_V:
 			return (size * 4);
@@ -1338,6 +1354,12 @@ static void FreezeStruct (snap_t *s, const char *name, void *base, FreezeData *f
 						*ptr++ = (uint8_t) qaword;
 						break;
 				}
+
+				break;
+
+			case OBJECTS_V:
+				FreezeObjects(ptr, (const struct SOBJ *) addr, fields[i].size);
+				ptr += fields[i].size * OBJECT_SIZE;
 
 				break;
 
@@ -1588,7 +1610,7 @@ static void UnfreezeStruct (void *sbase, FreezeData *fields, int num_fields, con
 		{
 			ptr = end;
 			if (fields[i].offset >= 0)
-				memset(addr, 0, size);
+				memset(addr, 0, (fields[i].type == OBJECTS_V) ? fields[i].size * sizeof(struct SOBJ) : (size_t) size);
 		}
 		else
 
@@ -1649,6 +1671,12 @@ static void UnfreezeStruct (void *sbase, FreezeData *fields, int num_fields, con
 					default:
 						break;
 				}
+
+				break;
+
+			case OBJECTS_V:
+				UnfreezeObjects((struct SOBJ *) addr, ptr, fields[i].size);
+				ptr += fields[i].size * OBJECT_SIZE;
 
 				break;
 
