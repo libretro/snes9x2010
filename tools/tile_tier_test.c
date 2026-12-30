@@ -901,6 +901,13 @@ static int test_mode7(uint16_t *palette)
          l->MatrixA = (short) (rnd() % (2 * range) - range);
          l->MatrixB = (short) (rnd() % (2 * range) - range);
          l->MatrixC = (short) ((rnd() & 1) ? 0 : rnd() % (2 * range) - range);
+         /* a line that is as it is in the map, or not far from it */
+         if (!l->MatrixC && (rnd() & 1))
+         {
+            static const short plain[] = { 256, 256, 256, -256, 128, 255, 257, 511, 512, 513, -512, -513, 0 };
+
+            l->MatrixA = plain[rnd() % (sizeof(plain) / sizeof(plain[0]))];
+         }
          l->MatrixD = (short) (rnd() % (2 * range) - range);
          if (!(rnd() & 7))
             l->MatrixA = 0;

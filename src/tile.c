@@ -7403,22 +7403,74 @@ typedef void (*tile_mode7_colours_fn) (const uint16_t *, const uint8_t *, uint32
 
 /* The pixels of a stretch that is inside of the map, or goes round it.  a and c
  * are the place there, 10.8, and da and dc the way from one pixel to the next.
- * They go to every by'th of pix. */
+ * They go to every by'th of pix.  Most of the work is to find out where they are,
+ * which is done for eight at a time. */
 static S9X_ALWAYS_INLINE void tile_mode7_fetch_by (uint8_t *pix, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, const uint32_t by)
 {
-	uint32_t	i;
+	uint32_t	i = 0;
 
-	if (!dc)
+#if defined(TILE_HAVE_SSE2)
+	if (n >= 16)
 	{
-		/* it is not turned, and stays in one row */
-		const uint8_t	*map = &Mode7TileMap[(c >> 4) & 0x3f80];
-		const uint8_t	*gfx = &Mode7Gfx[(c >> 5) & 0x38];
+		/* where the tile is in the map, and the pixel in the tile, of eight */
+		const __m128i	four_a = _mm_set1_epi32(da * 4), four_c = _mm_set1_epi32(dc * 4);
+		const __m128i	col = _mm_set1_epi32(0x7f), row = _mm_set1_epi32(0x3f80);
+		const __m128i	in_x = _mm_set1_epi32(7), in_y = _mm_set1_epi32(0x38);
+		__m128i	va = _mm_setr_epi32(a, a + da, a + 2 * da, a + 3 * da);
+		__m128i	vc = _mm_setr_epi32(c, c + dc, c + 2 * dc, c + 3 * dc);
+		uint32_t	k;
 
-		for (i = 0; i < n; i++, a += da)
-			pix[i * by] = gfx[((uint32_t) map[(a >> 11) & 0x7f] << 6) | ((a >> 8) & 7)];
-		return;
+		for (; i + 8 <= n; i += 8)
+		{
+			uint16_t	cell[8], at[8];
+			const __m128i	vb = _mm_add_epi32(va, four_a), vd = _mm_add_epi32(vc, four_c);
+
+			_mm_storeu_si128((__m128i *) cell, _mm_packs_epi32(
+				_mm_or_si128(_mm_and_si128(_mm_srai_epi32(vc, 4), row), _mm_and_si128(_mm_srai_epi32(va, 11), col)),
+				_mm_or_si128(_mm_and_si128(_mm_srai_epi32(vd, 4), row), _mm_and_si128(_mm_srai_epi32(vb, 11), col))));
+			_mm_storeu_si128((__m128i *) at, _mm_packs_epi32(
+				_mm_or_si128(_mm_and_si128(_mm_srai_epi32(vc, 5), in_y), _mm_and_si128(_mm_srai_epi32(va, 8), in_x)),
+				_mm_or_si128(_mm_and_si128(_mm_srai_epi32(vd, 5), in_y), _mm_and_si128(_mm_srai_epi32(vb, 8), in_x))));
+			for (k = 0; k < 8; k++)
+				pix[(i + k) * by] = Mode7Gfx[((uint32_t) Mode7TileMap[cell[k]] << 6) | at[k]];
+			va = _mm_add_epi32(vb, four_a);
+			vc = _mm_add_epi32(vd, four_c);
+		}
+		a += (int32_t) i * da;
+		c += (int32_t) i * dc;
 	}
-	for (i = 0; i < n; i++, a += da, c += dc)
+#elif defined(TILE_HAVE_NEON)
+	if (n >= 16)
+	{
+		const int32_t	first_a[4] = { a, a + da, a + 2 * da, a + 3 * da };
+		const int32_t	first_c[4] = { c, c + dc, c + 2 * dc, c + 3 * dc };
+		const int32x4_t	four_a = vdupq_n_s32(da * 4), four_c = vdupq_n_s32(dc * 4);
+		const int32x4_t	col = vdupq_n_s32(0x7f), row = vdupq_n_s32(0x3f80);
+		const int32x4_t	in_x = vdupq_n_s32(7), in_y = vdupq_n_s32(0x38);
+		int32x4_t	va = vld1q_s32(first_a), vc = vld1q_s32(first_c);
+		uint32_t	k;
+
+		for (; i + 8 <= n; i += 8)
+		{
+			int16_t	cell[8], at[8];
+			const int32x4_t	vb = vaddq_s32(va, four_a), vd = vaddq_s32(vc, four_c);
+
+			vst1q_s16(cell, vcombine_s16(
+				vmovn_s32(vorrq_s32(vandq_s32(vshrq_n_s32(vc, 4), row), vandq_s32(vshrq_n_s32(va, 11), col))),
+				vmovn_s32(vorrq_s32(vandq_s32(vshrq_n_s32(vd, 4), row), vandq_s32(vshrq_n_s32(vb, 11), col)))));
+			vst1q_s16(at, vcombine_s16(
+				vmovn_s32(vorrq_s32(vandq_s32(vshrq_n_s32(vc, 5), in_y), vandq_s32(vshrq_n_s32(va, 8), in_x))),
+				vmovn_s32(vorrq_s32(vandq_s32(vshrq_n_s32(vd, 5), in_y), vandq_s32(vshrq_n_s32(vb, 8), in_x)))));
+			for (k = 0; k < 8; k++)
+				pix[(i + k) * by] = Mode7Gfx[((uint32_t) Mode7TileMap[cell[k]] << 6) | (uint32_t) at[k]];
+			va = vaddq_s32(vb, four_a);
+			vc = vaddq_s32(vd, four_c);
+		}
+		a += (int32_t) i * da;
+		c += (int32_t) i * dc;
+	}
+#endif
+	for (; i < n; i++, a += da, c += dc)
 	{
 		const uint32_t	tile = Mode7TileMap[((c >> 4) & 0x3f80) | ((a >> 11) & 0x7f)];
 
@@ -7426,8 +7478,70 @@ static S9X_ALWAYS_INLINE void tile_mode7_fetch_by (uint8_t *pix, uint32_t n, int
 	}
 }
 
+/* The eight pixels of a tile in a row, the first one first in memory */
+static INLINE uint64_t tile_mode7_eight (const uint8_t *p)
+{
+	uint64_t	v;
+
+	memcpy(&v, p, 8);
+	return v;
+}
+
+/* A line that is not turned stays in one row of the map.  Where it is not scaled
+ * either, that is copied.  Otherwise the part that it passes is laid out first, if
+ * there are no more pixels in that than two for each that is taken. */
+static void tile_mode7_fetch_flat (uint8_t *pix, uint32_t n, int32_t a, int32_t c, int32_t da, uint32_t by)
+{
+	const uint8_t	*map = &Mode7TileMap[(c >> 4) & 0x3f80];
+	const uint8_t	*gfx = &Mode7Gfx[(c >> 5) & 0x38];
+	uint32_t	i;
+
+	if (da == 256 && by == 1)
+	{
+		uint32_t	x = (uint32_t) (a >> 8);
+
+		while (n)
+		{
+			const uint8_t	*from = gfx + ((uint32_t) map[(x >> 3) & 0x7f] << 6);
+
+			if (!(x & 7) && n >= 8)
+			{
+				memcpy(pix, from, 8);
+				pix += 8;
+				x   += 8;
+				n   -= 8;
+				continue;
+			}
+			*pix++ = from[x & 7];
+			x++;
+			n--;
+		}
+	}
+	else if (n >= 32 && n <= SNES_WIDTH && da >= -512 && da <= 512)
+	{
+		uint64_t	row[SNES_WIDTH * 2 / 8 + 2];
+		const uint8_t	*from = (const uint8_t *) row;
+		const int32_t	end = a + ((int32_t) n - 1) * da;
+		const int32_t	lo = ((a < end) ? a : end) >> 11, hi = ((a < end) ? end : a) >> 11;
+		int32_t	t;
+
+		for (t = lo; t <= hi; t++)
+			row[t - lo] = tile_mode7_eight(gfx + ((uint32_t) map[t & 0x7f] << 6));
+		for (a -= lo * 2048, i = 0; i < n; i++, a += da)
+			pix[i * by] = from[a >> 8];
+	}
+	else
+		for (i = 0; i < n; i++, a += da)
+			pix[i * by] = gfx[((uint32_t) map[(a >> 11) & 0x7f] << 6) | ((a >> 8) & 7)];
+}
+
 static void tile_mode7_fetch (uint8_t *pix, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
 {
+	if (!dc)
+	{
+		tile_mode7_fetch_flat(pix, n, a, c, da, by);
+		return;
+	}
 	switch (by)
 	{
 		case 1:  tile_mode7_fetch_by(pix, n, a, c, da, dc, 1); break;
@@ -7481,15 +7595,6 @@ static void tile_mode7_fetch4 (struct tile_mode7_corners *q, uint32_t at, uint32
 				Mode7Gfx[((uint32_t) map1[x1 >> 3] << 6) | in1 | (x1 & 7)]);
 		}
 	}
-}
-
-/* The eight pixels of a tile in a row, the first one first in memory */
-static INLINE uint64_t tile_mode7_eight (const uint8_t *p)
-{
-	uint64_t	v;
-
-	memcpy(&v, p, 8);
-	return v;
 }
 
 /* A line that is not turned stays between the same two rows of the map.  The part of
