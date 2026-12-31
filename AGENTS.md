@@ -210,6 +210,11 @@ check bounds before the access rather than after it.
 - **A line of Mode 7 is kept until one is not the same** (`tile_mode7_run`):
   with a picture that is stretched, half of them are. What a line depends
   on has to be in that comparison.
+- **A line of Mode 7 that is turned comes from the map laid out as a
+  picture** (`Mode7Image`), as much of it as lines have been to. Making
+  that costs more than it saves if VRAM changes too soon, so it is
+  counted (`tile_mode7_image`). Time it both ways after a change: with
+  VRAM as it is, and with a write to it in each frame.
 
 ## Sound
 

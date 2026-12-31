@@ -7001,16 +7001,31 @@ uint8_t	S9xMode7Stale[64];
 static uint8_t Mode7TileMap[M7_PLANE];
 static uint8_t Mode7Gfx[M7_PLANE];
 
-/* Tiles of the map as they are next to each other, for lines that are turned: a
- * window of 512 by 512 that goes round in both directions, with one more pixel to
- * the right and below.  Mode7PatchTile has which tile of the map is in each place,
- * plus 1.  A row is a bit longer than that so that rows do not compete for the
- * same few lines of the cache. */
-#define M7_PATCH	512
-#define M7_PATCH_ROW	(M7_PATCH + 64)
+/* The map as the picture that it is, for lines that are turned: that takes one look
+ * for a pixel, and not one for the tile and one for what is in it.  It has a pixel
+ * more to the right and below, which are the first ones again.  A row is a bit longer
+ * than that so that rows do not compete for the same few lines of the cache.
+ *
+ * It is made by squares of 128 by 128 when a line gets there, and all of it is gone
+ * when VRAM changes.  A square costs about what 4096 pixels save, so there is one
+ * for so many that have been taken.  If VRAM changes before they have paid for
+ * themselves, then the next are only made when it has been the same for some frames,
+ * or to see if that is still so. */
+#define M7_IMAGE	1024
+#define M7_IMAGE_ROW	(M7_IMAGE + 64)
+#define M7_SQUARES	64
+#define M7_SQUARE	4096	/* what one costs, in pixels */
+#define M7_SAVED	(16 * M7_SQUARE)	/* for so many at once */
+#define M7_LASTS	(4 * 256 * 224)	/* some frames */
+#define M7_AGAIN	16	/* changes of VRAM until it is tried again */
+#define M7_STEEP	640	/* so far down for a pixel, 8.8, that each is on another page */
 
-static uint64_t	Mode7Patch[(M7_PATCH + 1) * M7_PATCH_ROW / 8];
-static uint16_t	Mode7PatchTile[(M7_PATCH / 8) * (M7_PATCH / 8)];
+static uint64_t	Mode7Image[(M7_IMAGE + 1) * M7_IMAGE_ROW / 8];
+static uint8_t	Mode7ImageHas[M7_SQUARES];
+static int32_t	Mode7ImageCredit;	/* pixels that no square has been made for yet */
+static uint32_t	Mode7ImageMade;	/* squares since VRAM changed */
+static uint32_t	Mode7ImageTaken;	/* pixels from them */
+static uint32_t	Mode7ImageLoss;	/* 0, or how many changes ago it was not worth it */
 
 void S9xMode7DeinterleaveVRAM (void)
 {
@@ -7054,7 +7069,16 @@ void S9xMode7DeinterleaveVRAM (void)
 		}
 	}
 	if (changed)
-		memset(Mode7PatchTile, 0, sizeof(Mode7PatchTile));
+	{
+		if (Mode7ImageMade)
+			Mode7ImageLoss = (Mode7ImageTaken / M7_SQUARE < Mode7ImageMade) ? 1 : 0;
+		else if (Mode7ImageLoss && ++Mode7ImageLoss > M7_AGAIN)
+			Mode7ImageLoss = 0;
+		Mode7ImageCredit = Mode7ImageLoss ? -M7_LASTS : M7_SAVED;
+		Mode7ImageMade   = 0;
+		Mode7ImageTaken  = 0;
+		memset(Mode7ImageHas, FALSE, sizeof(Mode7ImageHas));
+	}
 }
 /* The per-pixel gathers below read these planes directly.  Index
  * derivation (byte-for-byte identical to the original VRAM reads):
@@ -7487,6 +7511,137 @@ static INLINE uint64_t tile_mode7_eight (const uint8_t *p)
 	return v;
 }
 
+/* One of the squares of the picture */
+static void tile_mode7_square (uint32_t x, uint32_t y)
+{
+	uint32_t	tx, ty, k;
+
+	for (ty = y * 16; ty < y * 16 + 16; ty++)
+	{
+		const uint8_t	*map = &Mode7TileMap[(ty << 7) | (x * 16)];
+		uint64_t	*to  = &Mode7Image[ty * M7_IMAGE_ROW + x * 16];
+
+		for (tx = 0; tx < 16; tx++, to++)
+		{
+			const uint8_t	*gfx = &Mode7Gfx[(uint32_t) map[tx] << 6];
+
+			for (k = 0; k < 8; k++)
+				to[k * (M7_IMAGE_ROW / 8)] = tile_mode7_eight(gfx + k * 8);
+		}
+	}
+	/* the first column and row are the last ones too */
+	if (!x)
+		for (k = y * 128; k < y * 128 + 128; k++)
+			Mode7Image[k * (M7_IMAGE_ROW / 8) + M7_IMAGE / 8] = Mode7Image[k * (M7_IMAGE_ROW / 8)];
+	if (!y)
+		memcpy(&Mode7Image[M7_IMAGE * (M7_IMAGE_ROW / 8) + x * 16], &Mode7Image[x * 16], 128);
+	if (!x && !y)
+		Mode7Image[M7_IMAGE * (M7_IMAGE_ROW / 8) + M7_IMAGE / 8] = Mode7Image[0];
+}
+
+/* Whether all that a line passes is in the picture, with the pixel to the right of
+ * each place and below it. */
+static int tile_mode7_image (int32_t n, int32_t a, int32_t c, int32_t da, int32_t dc)
+{
+	const int32_t	wa = (da < 0) ? -da : da, wc = (dc < 0) ? -dc : dc;
+	/* so many pixels are not much further apart than a square */
+	const int32_t	step = 32768 / (((wa > wc) ? wa : wc) + 1) + 1;
+	int32_t	i;
+
+	Mode7ImageCredit += n;
+	if (Mode7ImageCredit > M7_SAVED)
+		Mode7ImageCredit = M7_SAVED;
+	for (i = 0; i < n; i += step)
+	{
+		const int32_t	e  = (i + step < n) ? i + step : n;
+		const int32_t	a0 = a + i * da, a1 = a + e * da, c0 = c + i * dc, c1 = c + e * dc;
+		const int32_t	left = ((a0 < a1) ? a0 : a1) >> 15, right  = (((a0 < a1) ? a1 : a0) + 256) >> 15;
+		const int32_t	up   = ((c0 < c1) ? c0 : c1) >> 15, bottom = (((c0 < c1) ? c1 : c0) + 256) >> 15;
+		int32_t	x, y;
+
+		for (y = up; y <= bottom; y++)
+			for (x = left; x <= right; x++)
+			{
+				uint8_t	*has = &Mode7ImageHas[((y & 7) << 3) | (x & 7)];
+
+				if (*has)
+					continue;
+				if (Mode7ImageCredit < M7_SQUARE)
+					return FALSE;
+				Mode7ImageCredit -= M7_SQUARE;
+				Mode7ImageMade++;
+				*has = TRUE;
+				tile_mode7_square(x & 7, y & 7);
+			}
+	}
+	Mode7ImageTaken += (uint32_t) n;
+	return TRUE;
+}
+
+#if defined(TILE_HAVE_SIMD)
+/* The same as tile_mode7_fetch_by, from the picture */
+static S9X_ALWAYS_INLINE void tile_mode7_fetch_image (uint8_t *pix, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, const uint32_t by)
+{
+	const uint8_t	*const image = (const uint8_t *) Mode7Image;
+	uint32_t	i = 0;
+
+#if defined(TILE_HAVE_SSE2)
+	/* the column and the row of a pixel in one of four, and the length of a row */
+	const __m128i	four_a = _mm_set1_epi32(da * 4), four_c = _mm_set1_epi32(dc * 4);
+	const __m128i	in = _mm_set1_epi32(M7_IMAGE - 1), row = _mm_set1_epi32((M7_IMAGE_ROW << 16) | 1);
+	__m128i	va = _mm_setr_epi32(a, a + da, a + 2 * da, a + 3 * da);
+	__m128i	vc = _mm_setr_epi32(c, c + dc, c + 2 * dc, c + 3 * dc);
+
+	for (; i + 4 <= n; i += 4)
+	{
+		const __m128i	x = _mm_and_si128(_mm_srli_epi32(va, 8), in), y = _mm_and_si128(_mm_srli_epi32(vc, 8), in);
+		const __m128i	at = _mm_madd_epi16(_mm_or_si128(x, _mm_slli_epi32(y, 16)), row);
+#if defined(__x86_64__) || defined(_M_X64)
+		const uint64_t	one = (uint64_t) _mm_cvtsi128_si64(at), two = (uint64_t) _mm_cvtsi128_si64(_mm_unpackhi_epi64(at, at));
+
+		pix[i * by]       = image[(uint32_t) one];
+		pix[(i + 1) * by] = image[one >> 32];
+		pix[(i + 2) * by] = image[(uint32_t) two];
+		pix[(i + 3) * by] = image[two >> 32];
+#else
+		uint32_t	to[4];
+
+		_mm_storeu_si128((__m128i *) to, at);
+		pix[i * by]       = image[to[0]];
+		pix[(i + 1) * by] = image[to[1]];
+		pix[(i + 2) * by] = image[to[2]];
+		pix[(i + 3) * by] = image[to[3]];
+#endif
+		va = _mm_add_epi32(va, four_a);
+		vc = _mm_add_epi32(vc, four_c);
+	}
+#else
+	const int32_t	first_a[4] = { a, a + da, a + 2 * da, a + 3 * da };
+	const int32_t	first_c[4] = { c, c + dc, c + 2 * dc, c + 3 * dc };
+	const int32x4_t	four_a = vdupq_n_s32(da * 4), four_c = vdupq_n_s32(dc * 4);
+	const int32x4_t	in = vdupq_n_s32(M7_IMAGE - 1);
+	int32x4_t	va = vld1q_s32(first_a), vc = vld1q_s32(first_c);
+
+	for (; i + 4 <= n; i += 4)
+	{
+		uint32_t	to[4];
+
+		vst1q_u32(to, vreinterpretq_u32_s32(vmlaq_n_s32(vandq_s32(vshrq_n_s32(va, 8), in), vandq_s32(vshrq_n_s32(vc, 8), in), M7_IMAGE_ROW)));
+		pix[i * by]       = image[to[0]];
+		pix[(i + 1) * by] = image[to[1]];
+		pix[(i + 2) * by] = image[to[2]];
+		pix[(i + 3) * by] = image[to[3]];
+		va = vaddq_s32(va, four_a);
+		vc = vaddq_s32(vc, four_c);
+	}
+#endif
+	a += (int32_t) i * da;
+	c += (int32_t) i * dc;
+	for (; i < n; i++, a += da, c += dc)
+		pix[i * by] = image[((c >> 8) & (M7_IMAGE - 1)) * M7_IMAGE_ROW + ((a >> 8) & (M7_IMAGE - 1))];
+}
+#endif
+
 /* The pixels of a line that is scaled, at most two to one, from a row of them.  a is
  * where the first one is in that, 24.8.  Up to 15 of the row can be read after the
  * last one that is taken. */
@@ -7578,6 +7733,19 @@ static void tile_mode7_fetch (uint8_t *pix, uint32_t n, int32_t a, int32_t c, in
 		tile_mode7_fetch_flat(pix, n, a, c, da, by);
 		return;
 	}
+#if defined(TILE_HAVE_SIMD)
+	/* Without, it is hardly faster, and more to read from memory. */
+	if (n >= 32 && dc < M7_STEEP && dc > -M7_STEEP && tile_mode7_image((int32_t) n, a, c, da, dc))
+	{
+		switch (by)
+		{
+			case 1:  tile_mode7_fetch_image(pix, n, a, c, da, dc, 1); break;
+			case 2:  tile_mode7_fetch_image(pix, n, a, c, da, dc, 2); break;
+			default: tile_mode7_fetch_image(pix, n, a, c, da, dc, 4); break;
+		}
+		return;
+	}
+#endif
 	switch (by)
 	{
 		case 1:  tile_mode7_fetch_by(pix, n, a, c, da, dc, 1); break;
@@ -7675,65 +7843,15 @@ static void tile_mode7_fetch4_flat (struct tile_mode7_corners *q, const struct t
 	}
 }
 
-/* Has the tiles in the patch that n pixels of a line pass, with the pixels next to
- * those.  0 if the line is too long for it. */
-static int tile_mode7_patch (int32_t n, int32_t a, int32_t c, int32_t da, int32_t dc)
-{
-	const int32_t	wa = (da < 0) ? -da : da, wc = (dc < 0) ? -dc : dc;
-	/* so many pixels are not further apart than a tile */
-	const int32_t	step = 2048 / (((wa > wc) ? wa : wc) + 1) + 1;
-	int32_t	i;
-
-	if (n * wa > ((M7_PATCH - 32) << 8) || n * wc > ((M7_PATCH - 32) << 8))
-		return 0;
-	for (i = 0; i < n; i += step)
-	{
-		const int32_t	e  = (i + step < n) ? i + step : n;
-		const int32_t	a0 = a + i * da, a1 = a + e * da, c0 = c + i * dc, c1 = c + e * dc;
-		const int32_t	left = ((a0 < a1) ? a0 : a1) >> 11, right  = (((a0 < a1) ? a1 : a0) + 256) >> 11;
-		const int32_t	up   = ((c0 < c1) ? c0 : c1) >> 11, bottom = (((c0 < c1) ? c1 : c0) + 256) >> 11;
-		int32_t	tx, ty;
-		uint32_t	k;
-
-		for (ty = up; ty <= bottom; ty++)
-			for (tx = left; tx <= right; tx++)
-			{
-				const uint32_t	cell = ((ty & 127) << 7) | (tx & 127);
-				const uint32_t	px   = tx & (M7_PATCH / 8 - 1), py = ty & (M7_PATCH / 8 - 1);
-				uint16_t	*has  = &Mode7PatchTile[py * (M7_PATCH / 8) + px];
-				const uint8_t	*gfx;
-				uint64_t	*to;
-
-				if (*has == cell + 1)
-					continue;
-				*has = (uint16_t) (cell + 1);
-				gfx  = &Mode7Gfx[(uint32_t) Mode7TileMap[cell] << 6];
-				to   = &Mode7Patch[py * M7_PATCH_ROW + px];
-				for (k = 0; k < 8; k++)
-					to[k * (M7_PATCH_ROW / 8)] = tile_mode7_eight(gfx + k * 8);
-				/* the first column and row are the last ones too */
-				if (!px)
-					for (k = 0; k < 8; k++)
-						to[k * (M7_PATCH_ROW / 8) + M7_PATCH / 8] = to[k * (M7_PATCH_ROW / 8)];
-				if (!py)
-				{
-					to[M7_PATCH * (M7_PATCH_ROW / 8)] = to[0];
-					if (!px)
-						to[M7_PATCH * (M7_PATCH_ROW / 8) + M7_PATCH / 8] = to[0];
-				}
-			}
-	}
-	return 1;
-}
-
-static void tile_mode7_fetch4_patch (struct tile_mode7_corners *q, uint32_t at, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
+/* The same from the picture */
+static void tile_mode7_fetch4_image (struct tile_mode7_corners *q, uint32_t at, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
 {
 	for (; n; n--, at += by, a += da, c += dc)
 	{
-		const uint8_t	*p = (const uint8_t *) Mode7Patch + (((c >> 8) & (M7_PATCH - 1)) * M7_PATCH_ROW + ((a >> 8) & (M7_PATCH - 1)));
+		const uint8_t	*p = (const uint8_t *) Mode7Image + (((c >> 8) & (M7_IMAGE - 1)) * M7_IMAGE_ROW + ((a >> 8) & (M7_IMAGE - 1)));
 
 		q->top[at] = tile_mode7_pair(p);
-		q->bot[at] = tile_mode7_pair(p + M7_PATCH_ROW);
+		q->bot[at] = tile_mode7_pair(p + M7_IMAGE_ROW);
 	}
 }
 
@@ -8501,7 +8619,7 @@ static S9X_NOINLINE_HOT void tile_mode7_blended (uint32_t Left, uint32_t Right, 
 	const int32_t	by = how & 7;
 	int32_t	first[4], end[4], from = 0, to = (int32_t) (Right - Left), s, i;
 	uint32_t	x, x1, x8;
-	int	patch = 0;
+	int	image = FALSE;
 
 	tile_mode7_range(first, end, &from, &to, a, c, da, dc, by);
 	if (from >= to)
@@ -8514,7 +8632,7 @@ static S9X_NOINLINE_HOT void tile_mode7_blended (uint32_t Left, uint32_t Right, 
 		tile_mode7_lay_out(&rows, ((one < other) ? one : other) >> 8, (((one < other) ? other : one) >> 8) + 1, c);
 	}
 	else
-		patch = tile_mode7_patch(to - from, a + from * da, c + from * dc, da, dc);
+		image = tile_mode7_image(to - from, a + from * da, c + from * dc, da, dc);
 	for (s = 0; s < by; s++)
 	{
 		const int32_t	as = a + s * (da / by), cs = c + s * (dc / by);
@@ -8534,8 +8652,8 @@ static S9X_NOINLINE_HOT void tile_mode7_blended (uint32_t Left, uint32_t Right, 
 		}
 		if (!dc)
 			tile_mode7_fetch4_flat(&q, &rows, at + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, da, by);
-		else if (patch)
-			tile_mode7_fetch4_patch(&q, at + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, cs + first[s] * dc, da, dc, by);
+		else if (image)
+			tile_mode7_fetch4_image(&q, at + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, cs + first[s] * dc, da, dc, by);
 		else
 			tile_mode7_fetch4(&q, at + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, cs + first[s] * dc, da, dc, by);
 	}

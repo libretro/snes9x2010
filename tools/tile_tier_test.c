@@ -882,7 +882,7 @@ static int test_mode7(uint16_t *palette)
             vram[i] = (uint8_t) ((rnd() & 3) < k ? 0 : rnd());
          memset(S9xMode7Stale, TRUE, sizeof(S9xMode7Stale));
       }
-      for (i = rnd() % 20; i; i--)
+      for (i = (rnd() & 3) ? 0 : rnd() % 20; i; i--)
       {
          k       = rnd() & 0xffff;
          vram[k] = (uint8_t) rnd();
@@ -991,6 +991,9 @@ static int test_mode7(uint16_t *palette)
       mode7_reference(family, left, right, depths, k);
       target(2);
       S9xMode7DeinterleaveVRAM();
+      /* so that lines are taken from the picture of the map, also where that is
+         made right then, or there is only a part of it and no more is made */
+      Mode7ImageCredit = (rnd() & 3) ? M7_SAVED : (int32_t) (rnd() % (4 * M7_SQUARE));
       family->fn[k](left, right, depths);
 
       if (differ())
