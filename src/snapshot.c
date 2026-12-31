@@ -1397,6 +1397,48 @@ static void FreezeStruct (snap_t *s, const char *name, void *base, FreezeData *f
 	}
 }
 
+/* What the next read of VRAM gives, in the place of registers that can only be
+ * read.  $2139 says whether it is the first since the address was set.  With
+ * CORRECT_VRAM_READS there is the word that was read ahead instead.  It is in
+ * $21FE and $21FF, where there is no register, and bit 1 of $2139 says so.  Either
+ * build loads the states of the other. */
+#ifdef CORRECT_VRAM_READS
+static uint16_t S9xVRAMWord (uint32_t addr)
+{
+	if (PPU.VMA.FullGraphicCount)
+	{
+		const uint32_t	rem = addr & PPU.VMA.Mask1;
+		addr = (addr & ~PPU.VMA.Mask1) + (rem >> PPU.VMA.Shift) + ((rem & (PPU.VMA.FullGraphicCount - 1)) << 3);
+	}
+	return READ_WORD(Memory.VRAM + ((addr << 1) & 0xffff));
+}
+#endif
+
+static void S9xFreezeVRAMRead (void)
+{
+#ifdef CORRECT_VRAM_READS
+	Memory.FillRAM[0x21fe] = (uint8_t) IPPU.VRAMReadBuffer;
+	Memory.FillRAM[0x21ff] = (uint8_t) (IPPU.VRAMReadBuffer >> 8);
+	Memory.FillRAM[0x2139] = (uint8_t) (2 | (IPPU.VRAMReadBuffer == S9xVRAMWord(PPU.VMA.Address)));
+#else
+	Memory.FillRAM[0x2139] = IPPU.FirstVRAMRead;
+#endif
+}
+
+static void S9xUnfreezeVRAMRead (void)
+{
+	const uint8_t	how = Memory.FillRAM[0x2139];
+
+#ifdef CORRECT_VRAM_READS
+	if (how & 2)
+		IPPU.VRAMReadBuffer = (uint16_t) (Memory.FillRAM[0x21fe] | (Memory.FillRAM[0x21ff] << 8));
+	else
+		IPPU.VRAMReadBuffer = S9xVRAMWord(PPU.VMA.Address - ((how & 1) ? 0 : 1));
+#else
+	IPPU.FirstVRAMRead = how & 1;
+#endif
+}
+
 uint8_t S9xFreezeGame (void)
 {
 	struct SControlSnapshot	ctl_snap;
@@ -1446,7 +1488,7 @@ uint8_t S9xFreezeGame (void)
 
 	/* Whether the next read of VRAM is the first since its address was set,
 	   in the place of a register that can only be read. */
-	Memory.FillRAM[0x2139] = IPPU.FirstVRAMRead;
+	S9xFreezeVRAMRead();
 	/* Likewise what the last access left on the bus, and the two sprite
 	   limits a line of this frame has been over. */
 	Memory.FillRAM[0x2137] = OpenBus;
@@ -1914,7 +1956,7 @@ uint8_t S9xUnfreezeGame (void)
 	S9xFixColourBrightness();
 	IPPU.RenderThisFrame = TRUE;
 	IPPU.OBJChanged = TRUE;
-	IPPU.FirstVRAMRead = Memory.FillRAM[0x2139] & 1;
+	S9xUnfreezeVRAMRead();
 	if (Memory.FillRAM[0x213d]) /* else it is from before these were there */
 	{
 		OpenBus           = Memory.FillRAM[0x2137];
