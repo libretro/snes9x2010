@@ -275,8 +275,8 @@ check bounds before the access rather than after it.
   does not.
 - `tools/vram_read_test.c` - random reads and writes of VRAM by the CPU and by
   DMA, against a model of the word that the PPU reads ahead.
-- `tools/spc_wait_test.c` - random sound programs that wait, with the SPC700
-  left behind until it is needed and without.
+- `tools/spc_wait_test.c` - random sound programs, with the SPC700 and the DSP
+  left behind until they are needed and without.
 - `tools/dsp1_test.c` - runs a generated DSP-1 ROM through every DSP-1
   maths command and checks the results against the known digest. Run it
   against a normal build and a UBSan build of the core (see its header):

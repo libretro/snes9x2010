@@ -1,14 +1,19 @@
-/* spc_wait_test.c - the waits of the SPC700 that are left out.
+/* spc_wait_test.c - the waits of the SPC700 that are left out, and the DSP that is
+ * left behind.
  *
  * A sound program mostly looks at the ports and at a timer, again and again.
  * Once one round of that changed nothing the SPC700 is parked, and it, the timers
  * and the DSP are behind until something is there for it, or the frame is over.
  * That must not be seen in anything.
  *
+ * While the SPC700 works the DSP does many samples at once as well, unless the
+ * SPC700 gets to its registers or to what it reads or writes in RAM.
+ *
  * Here are programs that go round like that, with calls, the stack, the echo and
- * all that a wait can have, and some things that it can not.  Each is run twice,
- * once without looking for waits, with the same reads and writes of the ports and
- * the same frames.  What the ports say has to be the same each time, and so have
+ * all that a wait can have, and some things that it can not.  They also read and
+ * write samples, the directory and the echo, and run code next to it.  Each is run
+ * twice, once with everything in its time, with the same reads and writes of the
+ * ports and the same frames.  What the ports say has to be the same each time, and so have
  * the samples and the state at the end of each frame.
  *
  * Build and run from the top of the tree:
@@ -75,6 +80,10 @@ static int ram_or_port (void)
 	return rnd(5) ? 0x20 + rnd(4) : rnd(6) ? 0xF4 + rnd(4) : where();
 }
 
+/* Where samples, the directory and the echo are, and a function next to that */
+static int far [4], home;
+static int busy; /* it has notes, and writes to their samples all the time */
+
 /* One of the things that a wait has.  It goes on after it, whatever it finds. */
 static void part (int calls)
 {
@@ -84,9 +93,9 @@ static void part (int calls)
 			0x9D, 0x1C, 0x5C, 0x3C, 0x7C, 0xBC, 0x9C, 0x3D, 0xFC, 0xDC };
 	static const uint8_t branch [8] = { 0x10, 0x30, 0x50, 0x70, 0x90, 0xB0, 0xD0, 0xF0 };
 	uint8_t *from = at;
-	int i;
+	int i, k;
 
-	switch (rnd(20))
+	switch (busy && rnd(3) ? 20 : rnd(22))
 	{
 		case 0: case 1: /* waits for a timer or a port here */
 			put( 2, 0xE4 + (rnd(2) ? 0x14 : 0), where(), 0 );
@@ -127,6 +136,23 @@ static void part (int calls)
 			break;
 		case 17: put( 3, rnd(2) ? 0xF5 : 0xF6, rnd(8) ? 0x20 : rnd(256), rnd(8) ? 0 : rnd(256) ); break;
 		case 18: put( 2, branch [rnd(8)], rnd(3), 0 ); break;
+		case 20: /* a byte of anything: once in a while, as time goes by */
+			k = rnd(3) ? far [rnd(4)] + rnd(0x40) : rnd(0x10000);
+			if (busy) /* a header, or where one loops */
+				k = rnd(3) ? far [2 + rnd(2)] + rnd(40) * BRR_BLOCK_SIZE : far [0] + rnd(32);
+			put( 2, 0xAB, 0x34, 0 );                       /* inc $34 */
+			put( 2, 0xE4, 0x34, 0 );
+			put( 2, 0x28, rnd(4) && !busy ? 0x3F : 7, 0 ); /* and a,#n */
+			put( 2, 0xD0, 3, 0 );
+			if (rnd(3))
+				put( 3, rnd(2) ? 0xC5 : 0xD5, k, k >> 8 ); /* mov abs,a or abs+x,a */
+			else
+				put( 3, rnd(2) ? 0xE5 : 0xEC, k, k >> 8 );
+			break;
+		case 21: /* goes there and back */
+			if (calls)
+				put( 3, 0x3F, 0x80, home >> 8 );
+			break;
 		default:
 			if (calls)
 				put( 3, 0x3F, 0x00, 0x03 + rnd(3) );
@@ -149,7 +175,20 @@ static void program (uint8_t *ram)
 	put( 3, 0x8F, 0x7D, 0xF2 );
 	put( 3, 0x8F, rnd(3), 0xF3 );
 	put( 3, 0x8F, 0x6D, 0xF2 );
-	put( 3, 0x8F, rnd(3) ? 0x40 + rnd(0x90) : rnd(2) ? 0xF8 : rnd(6), 0xF3 );
+	i = rnd(3) ? 0x40 + rnd(0x90) : rnd(2) ? 0xF8 : rnd(6);
+	put( 3, 0x8F, i, 0xF3 );
+	far [1] = i << 8;
+	home    = ((i + rnd(60) - 30) & 0xFF) << 8;
+	if (home < 0x700 || home >= 0xFF00)
+		home = 0x700;
+	ram [home + 0x80] = 0x00;
+	ram [home + 0x81] = 0x6F;                                      /* nop, ret */
+	busy = !rnd(2);
+	if (busy)
+	{
+		put( 3, 0x8F, 0x4C, 0xF2 );
+		put( 3, 0x8F, rnd(256), 0xF3 );                        /* KON */
+	}
 	k = 0x200 + (int) (at - (ram + 0x200));
 	for (i = 1 + rnd(8); i; i--)
 		part( 1 );
@@ -167,8 +206,8 @@ static void program (uint8_t *ram)
 int main (int argc, char **argv)
 {
 	const int programs = argc > 1 ? atoi( argv [1] ) : 3000;
-	unsigned long parked = 0, lines = 0;
-	int n, way, i, t, line;
+	unsigned long parked = 0, late = 0, lines = 0;
+	int n, way, i, k, t, line;
 
 	Settings.HardDisableAudio = FALSE;
 	S9xInitAPU();
@@ -182,10 +221,32 @@ int main (int argc, char **argv)
 		spc_enable_rom( 0 );
 		for (i = 0; i < 0x10000; i++)
 			m.ram.ram [i] = (uint8_t) (i < 0x200 && rnd(2) ? 0 : rnd(256));
+
+		/* samples in two places, in blocks of which some are the last */
+		far [0] = (6 + rnd(0xF0)) << 8;
+		for (k = 2; k < 4; k++)
+		{
+			far [k] = 0x600 + rnd(0xF800);
+			for (i = 0; i < 40; i++)
+				m.ram.ram [(far [k] + i * BRR_BLOCK_SIZE) & 0xFFFF] = (uint8_t) (rnd(12) << 4 | rnd(4) << 2 | (rnd(12) ? 0 : 1 + 2 * rnd(2)));
+		}
+		for (i = 0; i < 16; i++)
+			SET_LE16( &m.ram.ram [far [0] + i * 2], rnd(8) ? far [2 + rnd(2)] : rnd(0x10000) );
 		program( m.ram.ram );
 		for (i = 0; i < 128; i++)
 			if (i != R_FLG && i != R_EDL && i != R_ESA)
 				dsp_m.regs [i] = (uint8_t) rnd(256);
+		dsp_m.regs [R_DIR] = (uint8_t) (far [0] >> 8);
+		if (rnd(3))
+			dsp_m.regs [R_PMON] = 0;
+		dsp_m.regs [R_KOFF] = 0;
+		for (i = 0; i < 128; i += 16)
+		{
+			if (rnd(4))
+				dsp_m.regs [i + V_SRCN] = (uint8_t) rnd(8);
+			if (rnd(2))
+				dsp_m.regs [i + V_PITCHH] = (uint8_t) rnd(0x14);
+		}
 		m.cpu_regs.pc  = 0x200;
 		m.cpu_regs.sp  = rnd(4) ? 0xEF : rnd(4) ? 0xFF : rnd(6);
 		m.cpu_regs.psw = 0;
@@ -206,7 +267,7 @@ int main (int argc, char **argv)
 				for (line = 0; line < 262; line++)
 				{
 					const int length = 60 + rnd(6);
-					int k = rnd(4) ? 0 : 1 + rnd(3);
+					k = rnd(4) ? 0 : 1 + rnd(3);
 
 					for (t = 0; k; k--)
 					{
@@ -220,9 +281,9 @@ int main (int argc, char **argv)
 						}
 					}
 					if (way)
-						spc_wait.lines = 1000; /* do not look for one */
+						spc_wait.lines = dsp_late.pause = 1000; /* all in its time */
 					else
-						parked += spc_wait.mode == SPC_PARKED, lines++;
+						parked += spc_wait.mode == SPC_PARKED, late += dsp_late.count > 2, lines++;
 					spc_end_frame( length );
 				}
 				t = rnd(60);
@@ -243,8 +304,6 @@ int main (int argc, char **argv)
 		for (i = 0; i < FRAMES; i++)
 			if (sums [0] [i] != sums [1] [i] || memcmp( state [0] [i], state [1] [i], sizeof state [0] [0] ))
 			{
-				int k;
-
 				printf( "FAIL program %d, frame %d:", n, i );
 				for (k = 0; k < 90; k++)
 					printf( " %02x", before [0x200 + k] );
@@ -254,6 +313,7 @@ int main (int argc, char **argv)
 				return 1;
 			}
 	}
-	printf( "ok: %d programs, parked for %lu%% of the lines\n", programs, parked * 100 / (lines ? lines : 1) );
+	printf( "ok: %d programs, parked for %lu%% of the lines, the DSP behind for %lu%%\n", programs,
+			parked * 100 / (lines ? lines : 1), late * 100 / (lines ? lines : 1) );
 	return 0;
 }
