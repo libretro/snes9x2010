@@ -853,9 +853,27 @@ static INLINE int dsp_counter_fired ( int rate )
 	return v <= d->limit;
 }
 
+/* The periods themselves, for finding out how long nothing fires */
+static const uint16_t dsp_periods [32] =
+{
+	0, 2048, 1536, 1280, 1024, 768, 640, 512, 384, 320, 256, 192, 160, 128, 96, 80,
+	64, 48, 40, 32, 24, 20, 16, 12, 10, 8, 6, 5, 4, 3, 2, 1
+};
+
+#define DSP_NEVER	0x10000
+
+/* How many samples it is until this rate fires, 0 if it does in this one */
+static INLINE int dsp_counter_wait( int counter, int rate )
+{
+	if ( !rate )
+		return DSP_NEVER;
+	return (int) (((uint32_t) counter + dsp_counters [rate].offset) % dsp_periods [rate]);
+}
+
 /* Envelope */
 
-static INLINE void dsp_run_envelope( dsp_voice_t* v, int adsr0 )
+/* Returns the rate that it has. */
+static INLINE int dsp_run_envelope( dsp_voice_t* v, int adsr0 )
 {
 	int rate;
 	int env      = v->env;
@@ -922,6 +940,7 @@ static INLINE void dsp_run_envelope( dsp_voice_t* v, int adsr0 )
 
 	if ( dsp_counter_fired( rate ) )
 		v->env = env; /* nothing else is controlled by the counter */
+	return rate;
 }
 
 /* BRR Decoding */
@@ -1139,7 +1158,7 @@ static S9X_ALWAYS_INLINE int dsp_voice_advance( dsp_voice_t* v, dsp_fetch_t *f, 
 
 /* Runs a voice for a sample.  Returns its output, and sets looped to its
  * bit if it went on to another block from the end of its sample. */
-static S9X_ALWAYS_INLINE int dsp_voice_run( dsp_voice_t* v, dsp_fetch_t *f, const dsp_dir_t *dir, int prev_output, int *looped )
+static S9X_ALWAYS_INLINE int dsp_voice_run( dsp_voice_t* v, dsp_fetch_t *f, const dsp_dir_t *dir, int prev_output, int *looped, int *rate )
 {
 	int output, silent;
 	int env       = v->env;
@@ -1222,6 +1241,7 @@ static S9X_ALWAYS_INLINE int dsp_voice_run( dsp_voice_t* v, dsp_fetch_t *f, cons
 	}
 
 	/* Run envelope for next sample */
+	*rate = 0;
 	if ( !kon_delay )
 	{
 		if ( v->env_mode == ENV_RELEASE ) /* 60% */
@@ -1230,7 +1250,7 @@ static S9X_ALWAYS_INLINE int dsp_voice_run( dsp_voice_t* v, dsp_fetch_t *f, cons
 			v->env = env < 0 ? 0 : env;
 		}
 		else
-			dsp_run_envelope( v, f->adsr0 );
+			*rate = dsp_run_envelope( v, f->adsr0 );
 	}
 
 	*looped = dsp_voice_advance( v, f, dir, loop, silent );
@@ -1447,8 +1467,392 @@ static INLINE void dsp_echo_fir( int16_t (*hist) [2], int l, int r, int *in_l, i
 	out &= ~1; \
 }
 
-/* Runs the DSP for a number of samples. */
-static void dsp_run( int samples )
+/* The echo of a sample, and its way out.  The next one is in the buffer. */
+static S9X_ALWAYS_INLINE short *dsp_echo_run( int main_l, int main_r, int echo_l, int echo_r, int flg, short *out, int *in_l, int *in_r )
+{
+	const int echo_addr = (dsp_m.t_esa * 0x100 + dsp_m.echo_offset) & 0xFFFF;
+	int16_t (*hist) [2] = dsp_m.echo_hist_pos + 1;
+
+	if ( hist >= &dsp_m.echo_hist [ECHO_HIST_SIZE] )
+		hist = dsp_m.echo_hist;
+	dsp_m.echo_hist_pos = hist;
+
+	dsp_echo_fir( hist, dsp_echo_read( echo_addr, 0 ), dsp_echo_read( echo_addr, 1 ), in_l, in_r );
+
+	main_l = ECHO_OUTPUT( main_l, *in_l, 0 );
+	main_r = ECHO_OUTPUT( main_r, *in_r, 1 );
+	CLAMP16( main_l );
+	CLAMP16( main_r );
+	if ( flg & 0x40 )
+		main_l = main_r = 0;
+
+	/* A frame can hold more than the buffer does: Top Gear 3000 has
+	 * some of about five times the usual length.  What does not fit
+	 * is dropped. */
+	if ( out + 2 <= dsp_m.out_end )
+	{
+		out [0] = (short) main_l;
+		out [1] = (short) main_r;
+		out += 2;
+	}
+
+	if ( !dsp_m.echo_offset )
+		dsp_m.echo_length = (dsp_m.regs [R_EDL] & 0x0F) * 0x800;
+	dsp_m.echo_offset += 4;
+	if ( dsp_m.echo_offset >= dsp_m.echo_length )
+		dsp_m.echo_offset = 0;
+
+	if ( !(flg & 0x20) )
+	{
+		ECHO_FEEDBACK( echo_l, *in_l );
+		ECHO_FEEDBACK( echo_r, *in_r );
+		dsp_echo_write( echo_addr, 0, echo_l );
+		dsp_echo_write( echo_addr, 1, echo_r );
+	}
+	return out;
+}
+
+/* Runs for many samples.
+ *
+ * With no registers written in between, and no KON on its way, what the voices do
+ * depends on nothing but themselves and the output of the one before, for pitch
+ * modulation.  So each goes through all of the samples at once.  It stays on its
+ * four decoded samples and at its envelope for a while, which leaves only the
+ * interpolation to do for each.  Then the outputs are mixed, and the echo is last.
+ *
+ * That is the hardware's order only if the echo writes nothing that a voice reads.
+ * Where it could, all is put back and done sample by sample. */
+#define DSP_BLOCK	64	/* the most samples at once */
+#define DSP_BLOCK_MIN	12	/* and the least */
+
+typedef struct
+{
+	int count;
+	int counter;              /* for the first sample */
+	int echo_at, echo_bytes;  /* what the echo writes to */
+	dsp_dir_t dir;
+	int looped;               /* voices that went on from their end */
+	int16_t noise [DSP_BLOCK + 1];
+} dsp_block_t;
+
+/* Is any of a voice's nine bytes, or its entry in the directory, in the echo? */
+#define DSP_IN_ECHO( b, addr ) \
+	((((addr) + 8 - (b)->echo_at) & 0xFFFF) < (b)->echo_bytes + 8)
+
+/* The samples up to the one that also goes on to the next four */
+#define DSP_BLOCK_OUTPUT( value ) \
+	for ( ;; ) \
+	{ \
+		*o++ = (int16_t) (value); \
+		m--; \
+		if ( v->interp_pos >= 0x4000 ) \
+		{ \
+			on = 1; \
+			break; \
+		} \
+		v->interp_pos += pitch; \
+		env           -= step; \
+		if ( !m ) \
+			break; \
+	}
+
+/* Runs one voice.  0 if the echo is in the way. */
+static int dsp_block_voice( dsp_block_t *b, dsp_voice_t *v, int first, const int16_t *prev, int16_t *out )
+{
+	const int pitch = DSP_VOICE_PITCH( v );
+	const int adsr0 = v->regs [V_ADSR0];
+	const int slow  = (dsp_m.t_pmon | dsp_m.t_non) & v->vbit;
+	int16_t *o      = out;
+	int16_t *const end = out + b->count;
+	int quiet = 0; /* for so many samples the envelope stays as it is */
+	int block = v->brr_addr;
+
+	if ( DSP_IN_ECHO( b, block ) || DSP_IN_ECHO( b, b->dir.page + v->regs [V_SRCN] * 4 ) )
+		return 0;
+
+	while ( o < end )
+	{
+		dsp_fetch_t g;
+
+		if ( !(v->env | v->env_mode) && !(dsp_m.t_pmon & v->vbit) )
+		{
+			/* Silent from here on: it only moves on through its sample. */
+			int m = (int) (end - o);
+
+			memset( o, 0, m * sizeof *o );
+			v->t_envx_out = 0;
+			if ( !pitch && v->interp_pos < 0x4000 )
+				return 1;
+			do
+			{
+				if ( v->interp_pos < 0x4000 )
+				{
+					v->interp_pos += pitch;
+					continue;
+				}
+				g.pitch  = pitch;
+				g.header = dsp_m.ram [v->brr_addr];
+				b->looped |= dsp_voice_advance( v, &g, &b->dir, 2, 1 );
+				if ( v->brr_addr != block )
+				{
+					block = v->brr_addr;
+					if ( DSP_IN_ECHO( b, block ) )
+						return 0;
+				}
+			} while ( --m );
+			return 1;
+		}
+
+		/* A released voice that is not at its end fades out by itself. */
+		if ( !v->env_mode && v->env && (dsp_m.ram [block] & 3) != 1 )
+			quiet = (v->env + 7) >> 3;
+
+		if ( quiet && !slow )
+		{
+			const int step = v->env_mode ? 0 : 8;
+			const int silent = !v->env;
+			int env = v->env;
+			int m   = (int) (end - o);
+
+			if ( m > quiet )
+				m = quiet;
+			quiet -= m;
+			if ( v->owed && !silent )
+				dsp_settle_brr( v );
+			do
+			{
+				int on = 0;
+
+				if ( silent )
+					DSP_BLOCK_OUTPUT( 0 )
+				else if ( dsp_interp_mode == DSP_INTERP_GAUSSIAN )
+					DSP_BLOCK_OUTPUT( (dsp_interpolate( v ) * env) >> 11 & ~1 )
+				else if ( dsp_interp_mode == DSP_INTERP_CUBIC )
+					DSP_BLOCK_OUTPUT( (dsp_interpolate_cubic( v ) * env) >> 11 & ~1 )
+				else
+					DSP_BLOCK_OUTPUT( (dsp_interpolate_sinc( v ) * env) >> 11 & ~1 )
+				if ( !on )
+					break;
+
+				env     -= step;
+				g.pitch  = pitch;
+				g.header = dsp_m.ram [block];
+				b->looped |= dsp_voice_advance( v, &g, &b->dir, 2, silent );
+				if ( v->brr_addr != block )
+				{
+					block = v->brr_addr;
+					if ( DSP_IN_ECHO( b, block ) )
+						return 0;
+					if ( (dsp_m.ram [block] & 3) == 1 )
+					{
+						/* The next sample is its last. */
+						quiet = 0;
+						break;
+					}
+				}
+			} while ( m );
+			v->t_envx_out = (uint8_t) ((env + step) >> 4);
+			v->env        = env < 0 ? 0 : env;
+			continue;
+		}
+
+		/* One sample, as it is done by itself */
+		{
+			const int k      = (int) (o - out) + first;
+			const int env    = v->env;
+			const int mode   = v->env_mode;
+			const int hidden = v->hidden_env;
+			int looped, rate;
+
+			dsp_m.counter = b->counter - k;
+			if ( dsp_m.counter < 0 )
+				dsp_m.counter += COUNTER_RANGE;
+			dsp_m.noise   = b->noise [k];
+
+			g.pitch  = pitch;
+			g.header = dsp_m.ram [block];
+			g.adsr0  = adsr0;
+			*o = (int16_t) dsp_voice_run( v, &g, &b->dir, prev ? prev [o - out] : 0, &looped, &rate );
+			o++;
+			b->looped |= looped;
+			quiet = 0;
+			if ( v->brr_addr != block )
+			{
+				block = v->brr_addr;
+				if ( DSP_IN_ECHO( b, block ) )
+					return 0;
+				if ( (dsp_m.ram [block] & 3) == 1 )
+					continue;
+			}
+
+			/* If the envelope did not change it stays until it fires, or if it
+			 * just did, for good.  With GAIN there is a mode that also goes by
+			 * hidden_env. */
+			if ( mode != ENV_RELEASE && env == v->env && mode == v->env_mode
+					&& (hidden == v->hidden_env || (adsr0 & 0x80) || v->regs [V_GAIN] < 0xE0) )
+			{
+				quiet = dsp_counter_wait( dsp_m.counter, rate );
+				quiet = quiet ? quiet - 1 : DSP_NEVER;
+			}
+		}
+	}
+	return 1;
+}
+
+/* Adds a voice's output on one side. */
+static void dsp_block_mix( int16_t *mix, const int16_t *out, int volume, int count )
+{
+	int i = 0;
+
+#if defined(__SSE2__)
+	const __m128i vol = _mm_set1_epi16( (short) volume );
+
+	for ( ; i < count; i += 8 )
+	{
+		const __m128i o  = _mm_loadu_si128( (const __m128i *) &out [i] );
+		const __m128i lo = _mm_srli_epi16( _mm_mullo_epi16( o, vol ), 7 );
+		const __m128i hi = _mm_slli_epi16( _mm_mulhi_epi16( o, vol ), 9 );
+
+		_mm_storeu_si128( (__m128i *) &mix [i], _mm_adds_epi16(
+					_mm_loadu_si128( (const __m128i *) &mix [i] ), _mm_or_si128( lo, hi ) ) );
+	}
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+	for ( ; i < count; i += 4 )
+		vst1_s16( &mix [i], vqadd_s16( vld1_s16( &mix [i] ),
+					vshrn_n_s32( vmull_n_s16( vld1_s16( &out [i] ), (int16_t) volume ), 7 ) ) );
+#else
+	for ( ; i < count; i++ )
+	{
+		int sum = mix [i] + ((out [i] * volume) >> 7);
+		CLAMP16( sum );
+		mix [i] = (int16_t) sum;
+	}
+#endif
+}
+
+/* Runs up to this many samples and returns how many.  That is none if the echo is in
+ * the way.  What is there for save states is left to the sample after them. */
+static int dsp_run_block( int count )
+{
+	static dsp_voice_t before [VOICE_COUNT];
+	int16_t outs [2] [DSP_BLOCK + 8];
+	int16_t main_l [DSP_BLOCK + 8], main_r [DSP_BLOCK + 8];
+	int16_t echo_l [DSP_BLOCK + 8], echo_r [DSP_BLOCK + 8];
+	dsp_block_t b;
+	const int flg     = dsp_m.regs [R_FLG];
+	const int counter = dsp_m.counter;
+	const int noise   = dsp_m.noise;
+	int endx, i, k, wait, sample;
+	int next = 0; /* what voice 0 leaves */
+	short *out = dsp_m.out;
+
+	b.counter    = counter;
+	b.dir.page   = dsp_m.t_dir * 0x100;
+	b.dir.first  = b.dir.page + dsp_m.regs [0x10 + V_SRCN] * 4;
+	b.dir.second = b.dir.page + dsp_m.regs [V_SRCN] * 4; /* voice 0 for now */
+	b.looped     = 0;
+	b.echo_at    = dsp_m.t_esa * 0x100 + dsp_m.echo_offset;
+	b.echo_bytes = -8; /* so that nothing is in it */
+	if ( !(flg & 0x20) )
+	{
+		/* It ends where the echo goes back to its beginning, so that what is
+		 * written is in one piece.  A length of 0 is one sample again and
+		 * again. */
+		const int length = dsp_m.echo_offset ? dsp_m.echo_length : (dsp_m.regs [R_EDL] & 0x0F) * 0x800;
+
+		if ( length && count > (length - dsp_m.echo_offset) >> 2 )
+			count = (length - dsp_m.echo_offset) >> 2;
+		if ( count <= 0 )
+			return 0;
+		b.echo_bytes = length ? count * 4 : 4;
+		memcpy( before, dsp_m.voices, sizeof before );
+	}
+	b.count = count;
+
+	/* The noise, which is one ahead for voice 0 as the counter is */
+	sample = noise;
+	wait   = dsp_counter_wait( counter ? counter - 1 : COUNTER_RANGE - 1, flg & 0x1F );
+	b.noise [0] = (int16_t) sample;
+	for ( k = 1; k <= count; k++ )
+	{
+		if ( !wait-- )
+		{
+			int feedback = (sample << 13) ^ (sample << 14);
+			sample = (feedback & 0x4000) ^ (sample >> 1);
+			wait   = dsp_periods [flg & 0x1F] - 1;
+		}
+		b.noise [k] = (int16_t) sample;
+	}
+
+	memset( main_l, 0, sizeof main_l );
+	memset( main_r, 0, sizeof main_r );
+	memset( echo_l, 0, sizeof echo_l );
+	memset( echo_r, 0, sizeof echo_r );
+
+	endx = dsp_m.regs [R_ENDX] | dsp_m.t_looped;
+	for ( i = 0; i < VOICE_COUNT; i++ )
+	{
+		dsp_voice_t *const v = &dsp_m.voices [i];
+		int16_t *const o = outs [i & 1];
+		const int vol_l = (int8_t) v->regs [V_VOLL];
+		const int vol_r = (int8_t) v->regs [V_VOLR];
+
+		/* Voice 0 has done its first sample, and does one that is for the
+		 * next run. */
+		if ( !i )
+		{
+			o [0] = (int16_t) dsp_m.t_output;
+			if ( !dsp_block_voice( &b, v, 1, NULL, &o [1] ) )
+				break;
+			b.dir.second = b.dir.page + dsp_m.regs [0x20 + V_SRCN] * 4;
+		}
+		else if ( !dsp_block_voice( &b, v, 0, outs [~i & 1], o ) )
+			break;
+
+		dsp_block_mix( main_l, o, vol_l, count );
+		dsp_block_mix( main_r, o, vol_r, count );
+		if ( dsp_m.t_eon & v->vbit )
+		{
+			dsp_block_mix( echo_l, o, vol_l, count );
+			dsp_block_mix( echo_r, o, vol_r, count );
+		}
+		if ( !i )
+			next = o [count];
+	}
+	if ( i < VOICE_COUNT )
+	{
+		memcpy( dsp_m.voices, before, sizeof before );
+		dsp_m.counter = counter;
+		dsp_m.noise   = noise;
+		return 0;
+	}
+
+	dsp_m.regs [R_ENDX]       = (uint8_t) (endx | b.looped);
+	dsp_m.noise               = sample;
+	dsp_m.every_other_sample ^= count & 1;
+	dsp_m.counter             = counter - count;
+	if ( dsp_m.counter < 0 )
+		dsp_m.counter += COUNTER_RANGE;
+
+	for ( k = 0; k < count; k++ )
+	{
+		int in_l, in_r;
+		out = dsp_echo_run( main_l [k], main_r [k], echo_l [k], echo_r [k], flg, out, &in_l, &in_r );
+	}
+	dsp_m.out      = out;
+	dsp_m.t_output = next;
+	dsp_m.t_looped = 0; /* that is in ENDX, which nobody reads before the next */
+
+	/* The left side of that is done.  The sums are the same for one voice. */
+	dsp_m.t_main_out [0] = (next * (int8_t) dsp_m.regs [V_VOLL]) >> 7;
+	dsp_m.t_main_out [1] = 0;
+	dsp_m.t_echo_out [0] = (dsp_m.t_eon & 1) ? dsp_m.t_main_out [0] : 0;
+	dsp_m.t_echo_out [1] = 0;
+	return count;
+}
+
+/* Runs the DSP for a number of samples, one after the other. */
+static void dsp_run_each( int samples )
 {
 	dsp_fetch_t f;
 	int main_l, main_r, echo_l, echo_r;
@@ -1459,9 +1863,6 @@ static void dsp_run( int samples )
 	dsp_mix_t mix;
 	short *out;
 	dsp_voice_t *const v0 = &dsp_m.voices [0];
-
-	if ( Settings.HardDisableAudio )
-		return;
 
 	/* What voice 0 left, a sample ahead of the others */
 	main_l = dsp_m.t_main_out [0];
@@ -1476,8 +1877,7 @@ static void dsp_run( int samples )
 
 	do
 	{
-		int i;
-		int16_t (*hist) [2];
+		int i, rate;
 		const int flg = dsp_m.regs [R_FLG];
 		const int kon = dsp_m.every_other_sample ? dsp_m.kon : 0;
 
@@ -1519,7 +1919,7 @@ static void dsp_run( int samples )
 
 			g.header = dsp_m.ram [v->brr_addr];
 			g.adsr0  = v->regs [V_ADSR0];
-			output   = dsp_voice_run( v, &g, &dir, output, &looped );
+			output   = dsp_voice_run( v, &g, &dir, output, &looped, &rate );
 			if ( output )
 				DSP_MIX_ADD( mix, v, output );
 
@@ -1537,56 +1937,18 @@ static void dsp_run( int samples )
 		srcn = dsp_m.regs [0x10 + V_SRCN];
 
 		/* Echo */
-		hist = dsp_m.echo_hist_pos + 1;
-		if ( hist >= &dsp_m.echo_hist [ECHO_HIST_SIZE] )
-			hist = dsp_m.echo_hist;
-		dsp_m.echo_hist_pos = hist;
-
 		echo_addr = (dsp_m.t_esa * 0x100 + dsp_m.echo_offset) & 0xFFFF;
-		dsp_echo_fir( hist, dsp_echo_read( echo_addr, 0 ), dsp_echo_read( echo_addr, 1 ),
-				&in_l, &in_r );
-
-		main_l = ECHO_OUTPUT( main_l, in_l, 0 );
-		main_r = ECHO_OUTPUT( main_r, in_r, 1 );
-		CLAMP16( main_l );
-		CLAMP16( main_r );
-		if ( flg & 0x40 )
-			main_l = main_r = 0;
-
-		/* A frame can hold more than the buffer does: Top Gear 3000 has
-		 * some of about five times the usual length.  What does not fit
-		 * is dropped. */
-		if ( out + 2 <= dsp_m.out_end )
-		{
-			out [0] = (short) main_l;
-			out [1] = (short) main_r;
-			out += 2;
-		}
+		out = dsp_echo_run( main_l, main_r, echo_l, echo_r, flg, out, &in_l, &in_r );
 		main_l = 0;
 		main_r = 0;
-
-		ECHO_FEEDBACK( echo_l, in_l );
-		ECHO_FEEDBACK( echo_r, in_r );
+		echo_l = 0;
+		echo_r = 0;
 
 		dsp_m.t_pmon = dsp_m.regs [R_PMON] & 0xFE; /* voice 0 doesn't support PMON */
 		dsp_m.t_non  = dsp_m.regs [R_NON];
 		dsp_m.t_eon  = dsp_m.regs [R_EON];
 		dsp_m.t_dir  = dsp_m.regs [R_DIR];
 		dsp_m.t_esa  = dsp_m.regs [R_ESA];
-
-		if ( !dsp_m.echo_offset )
-			dsp_m.echo_length = (dsp_m.regs [R_EDL] & 0x0F) * 0x800;
-		dsp_m.echo_offset += 4;
-		if ( dsp_m.echo_offset >= dsp_m.echo_length )
-			dsp_m.echo_offset = 0;
-
-		if ( !(flg & 0x20) )
-		{
-			dsp_echo_write( echo_addr, 0, echo_l );
-			dsp_echo_write( echo_addr, 1, echo_r );
-		}
-		echo_l = 0;
-		echo_r = 0;
 
 		/* KON and KOFF are read every other sample */
 		if ( (dsp_m.every_other_sample ^= 1) != 0 )
@@ -1607,7 +1969,7 @@ static void dsp_run( int samples )
 		}
 
 		/* Voice 0 of the next sample, up to its left side */
-		output = dsp_voice_run( v0, &f, NULL, 0, &looped );
+		output = dsp_voice_run( v0, &f, NULL, 0, &looped, &rate );
 		DSP_VOICE_OUTPUT( v0, 0, output, main_l, echo_l );
 		dir_addr = dsp_m.t_dir * 0x100 + srcn * 4;
 		srcn     = dsp_m.regs [0x20 + V_SRCN];
@@ -1637,6 +1999,44 @@ static void dsp_run( int samples )
 	dsp_m.endx_buf        = dsp_m.regs [R_ENDX];
 	dsp_m.envx_buf        = dsp_m.voices [VOICE_COUNT - 1].t_envx_out;
 	dsp_m.outx_buf        = dsp_m.voices [VOICE_COUNT - 1].regs [V_OUTX];
+}
+
+/* Runs the DSP for a number of samples. */
+static void dsp_run( int samples )
+{
+	if ( Settings.HardDisableAudio )
+		return;
+
+	if ( samples >= DSP_BLOCK_MIN + 5 )
+	{
+		/* What the registers were set to is everywhere after four, and a KON has
+		 * begun. */
+		int alone = 4;
+
+		do
+		{
+			int i, count, busy = 0;
+
+			dsp_run_each( alone );
+			samples -= alone;
+			alone    = 1;
+			for ( i = 0; i < VOICE_COUNT; i++ )
+				busy |= dsp_m.voices [i].kon_delay;
+			if ( busy )
+				continue;
+
+			do
+			{
+				count    = dsp_run_block( samples > DSP_BLOCK ? DSP_BLOCK : samples - 1 );
+				samples -= count;
+			} while ( count && samples > DSP_BLOCK_MIN );
+			if ( !count )
+				alone = samples > DSP_BLOCK ? DSP_BLOCK : samples;
+		} while ( samples > DSP_BLOCK_MIN );
+		if ( !samples )
+			return;
+	}
+	dsp_run_each( samples );
 }
 
 /* Sets destination for output samples. The caller is responsible for
