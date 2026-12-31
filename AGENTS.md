@@ -51,12 +51,22 @@ ever edited in this core.
 
 A game waiting for an interrupt spins on a few instructions. The core
 adds those trips to the clock instead of executing them
-(`S9xIdleLoopProbe`, `S9xIdleLoopWaitCycles` in `src/cpuexec.c`), and
+(`S9xIdleLoopProbe`, `S9xIdleLoopWait` in `src/cpuexec.c`), and
 the frames and samples must come out exactly as if it had not.
 
-- **What a skipped trip may contain** is decided by decoding it against
-  `S9xIdleLoopOp`: instructions that read memory or work on registers,
-  in ROM, closed by the branch that loops.
+- **The first trip is executed and taken down**, and that is the loop:
+  with its branches, calls and changes of width. What it may contain is
+  in `S9xIdleLoopOp`: instructions that read memory or work on
+  registers. The wait is over when the CPU goes another way.
+- **A call writes to the stack.** It is only no effect if the same was
+  there already, which `S9xIdleLoopCall` looks at each time.
+- **Two kinds of loops count**, and only those: one `INC` or `DEC` of a
+  location in work RAM that nothing else in the loop sees, or nothing but
+  `DEX`, `DEY`, `INX` or `INY` and its branch. `S9xIdleLoopClose` refuses
+  the others, and `S9xIdleLoopLeft` says how many trips there are.
+- **When a trip looks for events is measured**, not decoded: in one trip
+  there is an event at each of those (`HC_LISTEN_EVENT`). Whatever ends
+  that trip early has to call `S9xIdleLoopListenEnd`.
 - **A read decoding cannot judge counts as an effect**
   (`IdleLoop.Effects`): any that leaves directly mapped memory. Anything
   else that can change what the CPU observes between two of its own
@@ -70,10 +80,15 @@ the frames and samples must come out exactly as if it had not.
   through `$2180` or in reverse, and cheats, set it to 0. Anything new
   that writes memory while the CPU waits has to do the same.
 - **Nothing for this goes in an opcode, a bus access or an event.** The
-  detector asks once a scanline and runs on the main loop's
+  detector asks every other scanline and runs on the main loop's
   `CPU.Flags` path. A few cycles in every event is 1% of a frame.
+- **Work must not look like a wait for long.** A probe that finds work
+  costs as much as some hundred instructions, so that code is left alone
+  for more lines each time (`S9xIdleLoopWork`).
 - The ROM `tools/gen_framehash_rom.c` writes waits all three ways the
-  core collapses. Its digests are the test.
+  core collapses. Its digests are one test. The other is the random
+  loops of `tools/gen_event_rom.c`, with `waits` and with `loops`: some
+  hundred seeds, against a build that never sets `IDLE_PROBE_FLAG`.
 
 ## The render thread
 

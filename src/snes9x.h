@@ -327,18 +327,28 @@ struct SCPUState
  * same state, every further trip is the same trip until the next event;
  * those trips are added to the clock instead of executed.
  *
- * Once a scanline, if the CPU is within a loop's length of where it was
- * a scanline ago, IDLE_PROBE_FLAG is set in CPU.Flags, and the main loop
- * calls S9xIdleLoopProbe() before each instruction while the flag is up.
- * With the flag down no instruction does anything for this.
+ * Every other scanline, if the CPU is within a loop's length of where it was
+ * at one of the last few of those, twice in a row, IDLE_PROBE_FLAG is set in CPU.Flags, and
+ * the main loop calls S9xIdleLoopProbe() before each instruction while the
+ * flag is up.  With the flag down no instruction does anything for this.
  *
- * Effects counts what decoding the loop cannot see, a read that leaves
- * directly mapped memory.  A read of a status register that only reports
- * the time is a plain read as long as the answer cannot change: Limit is
- * the earliest point on the clock at which one read in the last trip
- * could.
+ * The instructions of the first trip are taken down as they are executed, so
+ * that a loop can have branches and calls in it.  Path is the way round.  As
+ * soon as the CPU takes another way the wait is over.  A trip begins outside of
+ * the functions that it calls: in one, where it goes back to is on the stack,
+ * which is not looked at.
+ *
+ * Effects counts what the instructions do not tell: a read that leaves
+ * directly mapped memory, or a call that puts something else on the stack.  A
+ * read of a status register that only reports the time is a plain read as long
+ * as the answer cannot change: Limit is the earliest point on the clock at which
+ * one read in the last trip could.
  *
  * The loop is in ROM or in work RAM.
+ *
+ * Some loops count while they wait, which one instruction for one location in
+ * work RAM does, or wait by counting X or Y down.  Those are the same trips but
+ * for that number, which is what the trips would have made of it.
  *
  * A trip that read nothing but memory takes as long after the next event
  * as before it.  Trip is kept until something other than the CPU writes to
@@ -346,30 +356,50 @@ struct SCPUState
  * a new look at the loop as well, which could be in that memory itself.
  * One that read status registers is good for as long as they give the
  * answers that it had.  The SuperFX writes to memory as well: with that, a
- * trip is only kept if all it read were registers and work RAM. */
-#define S9X_IDLE_CHECKS		24
+ * trip is only kept if all it read were registers and work RAM.
+ *
+ * To go past the end of a scanline it has to be known when a trip looks for
+ * events.  One is executed while there is an event at each of those that only
+ * notes the time. */
+#define S9X_IDLE_CHECKS		64
 #define S9X_IDLE_NOT_TRIED	0xff
 #define S9X_IDLE_NOT_KNOWN	0
+#define S9X_IDLE_STEPS		24	/* the instructions in a trip, at the most */
+#define S9X_IDLE_PLACES		4
+#define S9X_IDLE_STAYED		1	/* lines that end near one another */
+
+/* Code that does work */
+struct SIdlePlace
+{
+	uint32_t	PC;		/* the first byte of it that was looked at */
+	uint32_t	Bytes;		/* to the last instruction */
+	int32_t	Lines;		/* that it is left alone for */
+	int32_t	Pause;		/* and the next time */
+};
 
 struct SIdleLoop
 {
 	uint32_t	Effects;
 	uint32_t	HeadEffects;
-	uint32_t	Start;
-	uint32_t	End;
-	uint32_t	LastPC;
 	int32_t	HeadCycles;
 	int32_t	Limit;
 	int32_t	Trip;		/* cycles, or 0 if it is not known */
 	uint32_t	Reads;		/* of status registers */
 	uint32_t	HeadReads;
 	uint32_t	PakReads;	/* all in a trip but those of work RAM, or more */
-	uint32_t	WorkPC;		/* code that does work, and */
-	uint32_t	WorkBytes;	/* how much of it from there */
-	int32_t	WorkLines;
 	uint32_t	Flags;
 	int32_t	IRQPending;
+	uint32_t	Path[S9X_IDLE_STEPS];	/* where each instruction is */
+	uint32_t	Reach[S9X_IDLE_STEPS];	/* and what it reads in work RAM */
+	uint32_t	Counter;	/* the location in work RAM that a trip counts */
+	uint32_t	Low;		/* the instructions that were looked at are from here */
+	uint32_t	High;		/* to here */
+	uint32_t	LastPC[2 * S9X_IDLE_PLACES];	/* where lines ended */
+	struct SIdlePlace	Work[S9X_IDLE_PLACES];
+	int32_t	ListenCycles;
+	int32_t	ListenEvent;
 	struct SRegisters	Regs;
+	uint8_t	Op[S9X_IDLE_STEPS];
 	uint8_t	Status[4];
 	uint8_t	OpenBus;
 	uint8_t	IRQActive;
@@ -377,9 +407,24 @@ struct SIdleLoop
 	uint8_t	HeadEvent;
 	uint8_t	Armed;
 	uint8_t	Misses;
+	uint8_t	Waited;		/* there was a trip that need not be executed */
+	uint8_t	After;		/* this is right after such a wait */
+	uint8_t	Stayed;		/* the lines that ended near one before them */
 	uint8_t	Sources;	/* S9X_IDLE_..., what the reads were of */
 	uint8_t	Answer[2];	/* of $4212 and $3030 as last read */
 	uint8_t	TripAnswer[2];	/* and in the trip that was measured */
+	uint8_t	Length;		/* of the path, or 0 while it is taken down */
+	uint8_t	Steps;
+	uint8_t	Looked;		/* instructions until there is a path */
+	uint8_t	Depth;		/* in how many functions this is */
+	uint8_t	At;		/* the step that is executed next */
+	uint8_t	Head;		/* and the one that the state on record is before */
+	uint8_t	NotHead;	/* one that it cannot be before: the flags count there */
+	uint8_t	Counts;		/* the opcode that counts, or 0 */
+	uint8_t	Listening;
+	uint8_t	ListenWhich;
+	uint8_t	LastPlace;
+	uint8_t	WorkPlace;
 	uint8_t	Checks;		/* how many times a trip looks for events, or S9X_IDLE_... */
 	uint8_t	Check[S9X_IDLE_CHECKS];	/* the cycles from each to the next */
 };
@@ -388,7 +433,7 @@ struct SIdleLoop
 #define S9X_IDLE_4210		1
 #define S9X_IDLE_4212		2
 #define S9X_IDLE_3030		4
-#define S9X_IDLE_WORK_LINES	262
+#define S9X_IDLE_WORK_LINES	256	/* at the most */
 #define S9X_IDLE_REACH		24	/* longest loop, in bytes */
 
 #define HC_HBLANK_START_EVENT	1
@@ -403,6 +448,7 @@ struct SIdleLoop
 #define HC_IRQ_9_A_EVENT	10
 #define HC_WRAM_REFRESH_EVENT	11
 #define HC_IRQ_A_1_EVENT	12
+#define HC_LISTEN_EVENT		13	/* only for a trip round a wait */
 
 struct STimings
 {

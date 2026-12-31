@@ -12,7 +12,7 @@
  * state, with tools/state_test.c.
  *
  *   cc -O2 -o gen_event_rom tools/gen_event_rom.c
- *   ./gen_event_rom seed out.sfc [title [all|waits|any]]
+ *   ./gen_event_rom seed out.sfc [title [all|waits|loops|any]]
  *
  * With "SUPER MARIOWORLD" for a title it runs with that game's speedhack, and has
  * a loop where that waits.
@@ -23,7 +23,9 @@
  *
  * With "waits" it has more of the loops that S9xIdleLoopProbe does not execute, some
  * of them in RAM, and HDMA that writes to what a loop reads or to the loop itself.
- * For these, compare with a build that never sets IDLE_PROBE_FLAG.
+ * With "loops" they are loops of random instructions: with calls, branches, counters
+ * in memory, other widths, some that are no waits at all, and delays that count X or Y.
+ * For both, compare with a build that never sets IDLE_PROBE_FLAG.
  *
  * With "any" the program is any bytes at all but STP.  In each frame the NMI goes
  * on at another place, with other widths of the registers.  Every instruction is
@@ -38,6 +40,7 @@
 #define TO_RAM		0x7f00	/* the table of the HDMA to a loop */
 #define LOOPS		0x1000	/* where there are loops in RAM */
 #define LOOP_HDMA	0x1800	/* the one that HDMA writes to */
+#define CALLS		0x6c00	/* functions for a loop to call, 16 bytes each */
 
 static unsigned char	rom[0x40000];
 static unsigned	at;
@@ -86,8 +89,228 @@ static void vector (unsigned where, unsigned to)
 	rom[where + 1] = (unsigned char) ((to + 0x8000) >> 8);
 }
 
+/* A loop until the NMI has counted, or one that counts X or Y, with other things
+ * in it */
+static void random_loop (void)
+{
+	static const unsigned char	into[]   = { 0xa5, 0x10, 0x85, 0x2f, 0xa5, 0x11, 0x85, 0x30 };
+	static const unsigned char	out[]    = { 0xc2, 0x10, 0xe2, 0x20 };
+	/* takes down when that was */
+	static const unsigned char	when[]   = { 0xad, 0x37, 0x21, 0xad, 0x3c, 0x21, 0x65, 0x16, 0x85, 0x16, 0xad, 0x3d, 0x21, 0x65, 0x17, 0x85, 0x17 };
+	static const unsigned char	steps[]  = { 0xca, 0x88, 0xe8, 0xc8 };
+	static const unsigned char	adds[]   = { 0xe6, 0xc6, 0xee, 0xce };
+	static const unsigned char	plain[]  = { 0xea, 0x18, 0x38, 0xb8, 0xaa, 0xa8, 0x8a, 0xeb, 0x1a, 0x0a };
+	const int	wide = rnd(2), wide_index = rnd(2), ram = !rnd(4);
+	unsigned char	b[200];
+	unsigned	n = 0, i, first, self = 0;
+	const unsigned	base = ram ? 0x600 + rnd(0x100) : 0x8000 + at + sizeof(into) + 4;
+
+#define B(X)	(b[n++] = (unsigned char) (X))
+#define WORD(X)	(B(X), B((X) >> 8))
+	PUT(into);
+	if (rnd(3) == 0)
+	{
+		/* LDX or LDY, NOPs, and count */
+		const unsigned	step = PICK(steps);
+		unsigned	from = rnd(4) ? rnd(600) : rnd(65536);
+
+		if (step & 0x40 && rnd(4))
+			from = 65536 - from;
+		B(wide_index ? 0xc2 : 0xe2);
+		B(0x10);
+		B((step == 0xca || step == 0xe8) ? 0xa2 : 0xa0);
+		B(from);
+		if (wide_index)
+			B(from >> 8);
+		first = n;
+		for (i = rnd(4); i; i--)
+			B(0xea);
+		B(step);
+		if (!rnd(6))
+			B(0xea);
+		B(rnd(8) ? 0xd0 : 0x10);
+		n++;
+		b[n - 1] = (unsigned char) (first - n);
+	}
+	else
+	{
+		B(0xa2);
+		WORD(rnd(65536));
+		B(wide ? 0xc2 : 0xe2);
+		B(0x20);
+		B(wide_index ? 0xc2 : 0xe2);
+		B(0x10);
+		for (i = rnd(4); i; i--)
+			B(0xea);
+		first = n;
+		for (i = rnd(5); i; i--)
+		{
+			const unsigned	cell = rnd(8) ? 0x34 + rnd(4) : 0x0fff;
+			unsigned	op;
+
+			switch (rnd(16))
+			{
+				case 0:
+				case 1:
+				case 2:
+					op = PICK(adds);
+					if (cell > 0xff)
+						op |= 8;
+					B(op);
+					B(cell);
+					if (op & 8)
+						B(cell >> 8);
+					break;
+				case 3:
+				case 4:	/* the third calls another one */
+					if (rnd(2))
+					{
+						B(0x20);
+						WORD(0x8000 + CALLS + 16 * rnd(6));
+					}
+					else
+					{
+						B(0x22);
+						WORD(0x8000 + CALLS + 16 * (8 + rnd(6)));
+						B(0);
+					}
+					break;
+				case 5:
+					B(rnd(2) ? 0xd0 : 0xf0);
+					B(1);
+					B(PICK(plain));
+					break;
+				case 6:
+					B(PICK(steps));
+					break;
+				case 7:
+					B(0xe2);
+					B(0x20);
+					B(0xa5);
+					B(0x12);
+					B(wide ? 0xc2 : 0xe2);
+					B(0x20);
+					break;
+				case 8:
+					B(0xa5);
+					B(0x34);
+					break;
+				case 9:
+					if (wide)
+					{
+						B(0xa9);
+						WORD(rnd(2) ? 0 : 0x100);
+						B(0x5b);
+						B(0xe6);
+						B(0x34);
+						B(0xa9);
+						WORD(0);
+						B(0x5b);
+					}
+					break;
+				case 10:
+					B(0xad);
+					WORD(rnd(2) ? 0x4212 : 0x4210);
+					break;
+				case 11:
+					B(rnd(2) ? 0x85 : 0xa5);
+					B(0x38);
+					break;
+				case 12:
+					B(0x48);
+					B(0x68);
+					break;
+				case 13:
+					if (ram && !self)
+					{
+						/* counts in the next instruction */
+						self = base + n + 4;
+						B(0xee);
+						WORD(self);
+						B(0xa9);
+						B(0);
+						if (wide)
+							B(0);
+					}
+					break;
+				default:
+					B(PICK(plain));
+					break;
+			}
+		}
+		switch (rnd(3))
+		{
+			case 0:	B(0xa5); B(0x10);		break;
+			case 1:	B(0xad); WORD(0x10);		break;
+			default: B(0xaf); WORD(0x10); B(rnd(2) ? 0 : 0x7e);	break;
+		}
+		B(rnd(2) ? 0xc5 : 0x45);
+		B(0x2f);
+		switch (rnd(4))
+		{
+			case 0:	/* BNE, BRA */
+				B(0xd0);
+				B(2);
+				B(0x80);
+				n++;
+				b[n - 1] = (unsigned char) (first - n);
+				break;
+			case 1:	/* BNE, BRL */
+				B(0xd0);
+				B(3);
+				B(0x82);
+				n += 2;
+				b[n - 2] = (unsigned char) (first - n);
+				b[n - 1] = 0xff;
+				break;
+			case 2:	/* BNE, JMP */
+				B(0xd0);
+				B(3);
+				B(0x4c);
+				WORD(base + first);
+				break;
+			default:
+				B(0xf0);
+				n++;
+				b[n - 1] = (unsigned char) (first - n);
+				break;
+		}
+	}
+	if (ram)
+	{
+		const unsigned char	call[3] = { 0x20, (unsigned char) base, (unsigned char) (base >> 8) };
+
+		B(0x60);
+		set_loop(base, b, n);
+		PUT(into);
+		PUT(call);
+	}
+	else
+	{
+		static const unsigned char	nops[] = { 0xea, 0xea, 0xea, 0xea };
+
+		PUT(nops);
+		put(b, n);
+	}
+	PUT(out);
+	PUT(when);
+#undef B
+#undef WORD
+}
+
 int main (int argc, char **argv)
 {
+	/* what a loop calls: by itself, with a wait's reads, with other widths, a
+	   branch, a call, and one that counts */
+	static const unsigned char	calls[6][12] =
+	{
+		{ 0x60 },
+		{ 0xa5, 0x12, 0x60 },
+		{ 0x08, 0xe2, 0x20, 0xa5, 0x12, 0x28, 0x60 },
+		{ 0xa5, 0x12, 0xf0, 0x01, 0x60, 0x18, 0x60 },
+		{ 0x20, 0x10, 0xec, 0x18, 0x60 },
+		{ 0xe6, 0x34, 0xa5, 0x12, 0x60 }
+	};
 	static const unsigned char	modes[]   = { 1, 2, 7, 5, 0 };
 	static const unsigned char	transfer[] = { 0, 1, 2, 3, 4, 0x40, 0x42 };
 	static const unsigned char	to_reg[]  = { 0x21, 0x0d, 0x0e, 0x11, 0x32, 0x1b };
@@ -129,7 +352,8 @@ int main (int argc, char **argv)
 	static const unsigned char	delay[]   = { 0xa2, 0x40, 0x00, 0xca, 0xd0, 0xfd };
 	const int	waits = argc > 4 && !strcmp(argv[4], "waits");
 	const int	any = argc > 4 && !strcmp(argv[4], "any");
-	const int	all = argc > 4 && !waits && !any;
+	const int	loops = argc > 4 && !strcmp(argv[4], "loops");
+	const int	all = argc > 4 && !waits && !any && !loops;
 	/* A program that goes on somewhere else.  To native mode with 16 bits, and a
 	   new stack, direct page and data bank: */
 	static const unsigned char	jump[]    = { 0x18, 0xfb, 0xc2, 0x38, 0xa2, 0xff, 0x1f, 0x9a, 0xa9, 0x00, 0x00, 0x5b, 0x4b, 0xab,
@@ -143,7 +367,7 @@ int main (int argc, char **argv)
 
 	if (argc < 3)
 	{
-		printf("usage: %s seed out.sfc [title [all|waits|any]]\n", argv[0]);
+		printf("usage: %s seed out.sfc [title [all|waits|loops|any]]\n", argv[0]);
 		return 1;
 	}
 	rng = (strtoul(argv[1], NULL, 0) + 1) * 2654435761UL & 0xffffffffUL;
@@ -195,6 +419,17 @@ int main (int argc, char **argv)
 
 			for (i = 1 + rnd(3); i; i--)
 				set(0x2100 + to, to ? rnd(256) : rnd(8) ? 1 + rnd(15) : 0x8f);
+			continue;
+		}
+		if (loops && rnd(2))
+		{
+			if (!(enabled & 0x80))
+			{
+				set(0x4200, enabled = 0x80 | (rnd(4) << 4));
+				if (rnd(2))
+					PUT(cli);
+			}
+			random_loop();
 			continue;
 		}
 		if (waits && !rnd(4))
@@ -333,6 +568,19 @@ int main (int argc, char **argv)
 		set(0x4200, 0x81);
 		PUT(wai);
 	}
+
+	for (i = 0; loops && i < 14; i++)
+		if (i % 8 < 6)
+		{
+			unsigned char	*to = rom + CALLS + i * 16;
+			unsigned	n;
+
+			memcpy(to, calls[i % 8], sizeof(calls[0]));
+			/* the same for JSL */
+			for (n = 0; i >= 8 && n < sizeof(calls[0]); n++)
+				if (to[n] == 0x60)
+					to[n] = 0x6b;
+		}
 
 	/* one byte in each line */
 	for (i = TO_RAM; waits && i < 0x7fb0; i++)
