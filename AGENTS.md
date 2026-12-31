@@ -80,11 +80,14 @@ the frames and samples must come out exactly as if it had not.
   through `$2180` or in reverse, and cheats, set it to 0. Anything new
   that writes memory while the CPU waits has to do the same.
 - **Nothing for this goes in an opcode, a bus access or an event.** The
-  detector asks every other scanline and runs on the main loop's
+  detector asks once a scanline and runs on the main loop's
   `CPU.Flags` path. A few cycles in every event is 1% of a frame.
 - **Work must not look like a wait for long.** A probe that finds work
   costs as much as some hundred instructions, so that code is left alone
-  for more lines each time (`S9xIdleLoopWork`).
+  for more lines each time (`S9xIdleLoopWork`). Where there was a wait is
+  kept (`S9xIdleLoopKeep`) and looked at in every line; the search for
+  others is only made in some. These places are hints: any of them can be
+  wrong, and a state that is loaded does not clear them.
 - The ROM `tools/gen_framehash_rom.c` writes waits all three ways the
   core collapses. Its digests are one test. The other is the random
   loops of `tools/gen_event_rom.c`, with `waits` and with `loops`: some

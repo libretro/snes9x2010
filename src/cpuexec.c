@@ -248,8 +248,6 @@ static const uint8_t S9xIdleLoopOp[256] =
 void S9xIdleLoopReset (void)
 {
 	CPU.Flags         &= ~IDLE_PROBE_FLAG;
-	memset(IdleLoop.LastPC, 0, sizeof IdleLoop.LastPC);
-	memset(IdleLoop.Work, 0, sizeof IdleLoop.Work);
 	IdleLoop.Armed     = FALSE;
 	IdleLoop.Listening = FALSE;
 }
@@ -827,13 +825,22 @@ static void S9xIdleLoopWork (void)
 		IdleLoop.After = FALSE;
 		return;
 	}
+	if (IdleLoop.Known)
+	{
+		/* on the way out of a wait, or that code is not one any more */
+		IdleLoop.Known = FALSE;
+		if (++IdleLoop.Missed < 4)
+			return;
+		IdleLoop.Missed = 0;
+		memset(IdleLoop.WaitBytes, 0, sizeof IdleLoop.WaitBytes);
+	}
 	for (i = 0; i < S9X_IDLE_PLACES; i++)
 		if (IdleLoop.Low < IdleLoop.Work[i].PC + IdleLoop.Work[i].Bytes && IdleLoop.Work[i].PC < IdleLoop.Low + bytes)
 			place = &IdleLoop.Work[i];
 	if (!place)
 	{
 		place = &IdleLoop.Work[IdleLoop.WorkPlace++ % S9X_IDLE_PLACES];
-		place->Pause = 4;
+		place->Pause = S9X_IDLE_PAUSE;
 	}
 	else if (place->Pause < S9X_IDLE_WORK_LINES)
 		place->Pause *= 2;
@@ -841,6 +848,37 @@ static void S9xIdleLoopWork (void)
 	place->Bytes    = bytes;
 	place->Lines    = place->Pause;
 	IdleLoop.Stayed = 0;
+}
+
+/* This is a wait.  Have the next one here found without a search. */
+static void S9xIdleLoopKeep (void)
+{
+	uint32_t	i, k;
+
+	IdleLoop.Missed = 0;
+	for (i = 0; i < IdleLoop.Length; i++)
+	{
+		const uint32_t	pc = IdleLoop.Path[i];
+
+		for (k = 0; k < S9X_IDLE_PLACES && pc - IdleLoop.WaitPC[k] >= IdleLoop.WaitBytes[k]; k++)
+			;
+		if (k < S9X_IDLE_PLACES)
+		{
+			/* they are all there if the first one is */
+			if (!i)
+				return;
+			continue;
+		}
+		/* on from the one before, or the first in another place */
+		k = IdleLoop.WaitPlace;
+		if (!i || pc - IdleLoop.WaitPC[k] > IdleLoop.WaitBytes[k] + 4)
+		{
+			k = IdleLoop.WaitPlace = (IdleLoop.WaitPlace + 1) % S9X_IDLE_PLACES;
+			IdleLoop.WaitPC[k] = pc;
+		}
+		/* PCw is in the instruction, or after it, when a line ends */
+		IdleLoop.WaitBytes[k] = pc - IdleLoop.WaitPC[k] + 4;
+	}
 }
 
 /* The CPU is before the instruction that the state is on record for, once more. */
@@ -883,6 +921,12 @@ static void S9xIdleLoopRound (void)
 			return;
 		}
 
+		if (trip != IdleLoop.InverseOf && trip > 0)
+		{
+			IdleLoop.InverseOf = trip;
+			IdleLoop.Inverse   = ((1u << 22) + (uint32_t) trip - 1) / (uint32_t) trip;
+		}
+
 		for (;;)
 		{
 			int32_t	i;
@@ -897,7 +941,9 @@ static void S9xIdleLoopRound (void)
 
 				if (CPU.Cycles >= until)
 					break;
-				n = (until - 1 - CPU.Cycles) / trip;
+				/* divided by trip: that is exact for all of a line, which is
+				 * less than 2048 cycles, and there are some of these in each */
+				n = (int32_t) (((uint32_t) (until - 1 - CPU.Cycles) * IdleLoop.Inverse) >> 22);
 				if (n > left)
 					n = left;
 				CPU.Cycles += n * trip;
@@ -927,9 +973,10 @@ static void S9xIdleLoopRound (void)
 		}
 
 		IdleLoop.Misses = 0;
+		if (!IdleLoop.Waited)
+			S9xIdleLoopKeep();
 		IdleLoop.Waited = TRUE;
 		IdleLoop.After  = FALSE;
-		IdleLoop.Stayed = 2 * S9X_IDLE_STAYED;
 		S9xIdleLoopTook(trips);
 	}
 	else if (++IdleLoop.Misses < 3)
@@ -1056,36 +1103,53 @@ static void S9xIdleLoopProbe (void)
 		S9xIdleLoopCall(op);
 }
 
-/* Once every other scanline: ask for a probe if the last few have ended within a loop's
- * length of where one of those before them did, unless a probe has found that the
- * code here does work.  Most lines get no further than the first test, and what is
- * before that has no branches: they would be mispredicted. */
-static INLINE void S9xIdleLoopLook (void)
+/* Not where a wait is known to be: ask for a probe if the last few lines that were
+ * looked at have ended within a loop's length of one another, unless a probe has
+ * found that the code here does work. */
+static S9X_NOINLINE void S9xIdleLoopSearch (uint32_t pc)
 {
-	uint32_t	pc, seen;
 	int	i;
 
-	if ((CPU.V_Counter & 1) || (CPU.Flags & IDLE_PROBE_FLAG))
+	for (i = 0; pc - IdleLoop.LastPC[i] + S9X_IDLE_REACH > 2 * S9X_IDLE_REACH; )
+		if (++i == S9X_IDLE_PLACES)
+		{
+			IdleLoop.LastPC[IdleLoop.LastPlace++ % S9X_IDLE_PLACES] = pc;
+			IdleLoop.Stayed >>= 1;
+			return;
+		}
+	if (IdleLoop.Stayed < S9X_IDLE_STAYED)
+	{
+		IdleLoop.Stayed++;
 		return;
-	pc    = S9xIdleLoopPC();
-	seen  = pc - IdleLoop.LastPC[0] + S9X_IDLE_REACH <= 2 * S9X_IDLE_REACH;
-	seen |= pc - IdleLoop.LastPC[1] + S9X_IDLE_REACH <= 2 * S9X_IDLE_REACH;
-	seen |= pc - IdleLoop.LastPC[2] + S9X_IDLE_REACH <= 2 * S9X_IDLE_REACH;
-	seen |= pc - IdleLoop.LastPC[3] + S9X_IDLE_REACH <= 2 * S9X_IDLE_REACH;
-	IdleLoop.LastPlace = (IdleLoop.LastPlace + (seen ^ 1)) % S9X_IDLE_PLACES;
-	/* the last one is for those that need no place */
-	IdleLoop.LastPC[IdleLoop.LastPlace | (seen * S9X_IDLE_PLACES)] = pc;
-	/* one more, or half of them */
-	IdleLoop.Stayed = (uint8_t) ((IdleLoop.Stayed >> (seen ^ 1)) + seen);
-	if (IdleLoop.Stayed <= S9X_IDLE_STAYED)
-		return;
-
-	IdleLoop.Stayed = S9X_IDLE_STAYED;
+	}
 	for (i = 0; i < S9X_IDLE_PLACES; i++)
 		if (pc - IdleLoop.Work[i].PC < IdleLoop.Work[i].Bytes && --IdleLoop.Work[i].Lines >= 0)
 			return;
 	IdleLoop.After = FALSE;
+	IdleLoop.Known = FALSE;
 	CPU.Flags     |= IDLE_PROBE_FLAG;
+}
+
+/* Once a scanline: ask for a probe if the CPU is in one of the last waits.  A search
+ * for others is only made in some lines: it has to find each of them once. */
+static INLINE void S9xIdleLoopLook (void)
+{
+	uint32_t	pc;
+
+	if (CPU.Flags & IDLE_PROBE_FLAG)
+		return;
+	pc = S9xIdleLoopPC();
+	if ((pc - IdleLoop.WaitPC[0] < IdleLoop.WaitBytes[0])
+			| (pc - IdleLoop.WaitPC[1] < IdleLoop.WaitBytes[1])
+			| (pc - IdleLoop.WaitPC[2] < IdleLoop.WaitBytes[2])
+			| (pc - IdleLoop.WaitPC[3] < IdleLoop.WaitBytes[3]))
+	{
+		IdleLoop.After = FALSE;
+		IdleLoop.Known = TRUE;
+		CPU.Flags     |= IDLE_PROBE_FLAG;
+	}
+	else if (!(CPU.V_Counter & (S9X_IDLE_SEARCH - 1)))
+		S9xIdleLoopSearch(pc);
 }
 
 /* WAI has just run and nothing has woken it.  Until an event does, each

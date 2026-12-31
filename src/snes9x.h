@@ -327,10 +327,12 @@ struct SCPUState
  * same state, every further trip is the same trip until the next event;
  * those trips are added to the clock instead of executed.
  *
- * Every other scanline, if the CPU is within a loop's length of where it was
- * at one of the last few of those, twice in a row, IDLE_PROBE_FLAG is set in CPU.Flags, and
- * the main loop calls S9xIdleLoopProbe() before each instruction while the
- * flag is up.  With the flag down no instruction does anything for this.
+ * Once a scanline, if the CPU is where there was a wait before, IDLE_PROBE_FLAG is
+ * set in CPU.Flags, and the main loop calls S9xIdleLoopProbe() before each
+ * instruction while the flag is up.  With the flag down no instruction does anything
+ * for this.  In some lines the same is done if the CPU is not at such a place, but
+ * within a loop's length of where it was at the last few of them.  That finds each
+ * wait once, so it can be slow, and a look at code that is none costs more.
  *
  * The instructions of the first trip are taken down as they are executed, so
  * that a loop can have branches and calls in it.  Path is the way round.  As
@@ -366,7 +368,9 @@ struct SCPUState
 #define S9X_IDLE_NOT_KNOWN	0
 #define S9X_IDLE_STEPS		24	/* the instructions in a trip, at the most */
 #define S9X_IDLE_PLACES		4
-#define S9X_IDLE_STAYED		1	/* lines that end near one another */
+#define S9X_IDLE_STAYED		2	/* lines that end near one another */
+#define S9X_IDLE_SEARCH		4	/* one line in so many, a power of 2 */
+#define S9X_IDLE_PAUSE		4	/* and so many of those until work is looked at again */
 
 /* Code that does work */
 struct SIdlePlace
@@ -384,6 +388,8 @@ struct SIdleLoop
 	int32_t	HeadCycles;
 	int32_t	Limit;
 	int32_t	Trip;		/* cycles, or 0 if it is not known */
+	int32_t	InverseOf;	/* the length of the trip that this is for: */
+	uint32_t	Inverse;	/* 2^22 divided by it, rounded up */
 	uint32_t	Reads;		/* of status registers */
 	uint32_t	HeadReads;
 	uint32_t	PakReads;	/* all in a trip but those of work RAM, or more */
@@ -394,7 +400,9 @@ struct SIdleLoop
 	uint32_t	Counter;	/* the location in work RAM that a trip counts */
 	uint32_t	Low;		/* the instructions that were looked at are from here */
 	uint32_t	High;		/* to here */
-	uint32_t	LastPC[2 * S9X_IDLE_PLACES];	/* where lines ended */
+	uint32_t	LastPC[S9X_IDLE_PLACES];	/* where lines ended */
+	uint32_t	WaitPC[S9X_IDLE_PLACES];	/* where there were waits */
+	uint32_t	WaitBytes[S9X_IDLE_PLACES];
 	struct SIdlePlace	Work[S9X_IDLE_PLACES];
 	int32_t	ListenCycles;
 	int32_t	ListenEvent;
@@ -409,6 +417,9 @@ struct SIdleLoop
 	uint8_t	Misses;
 	uint8_t	Waited;		/* there was a trip that need not be executed */
 	uint8_t	After;		/* this is right after such a wait */
+	uint8_t	Known;		/* this looks at the place of one from before */
+	uint8_t	Missed;		/* how often there was none */
+	uint8_t	WaitPlace;
 	uint8_t	Stayed;		/* the lines that ended near one before them */
 	uint8_t	Sources;	/* S9X_IDLE_..., what the reads were of */
 	uint8_t	Answer[2];	/* of $4212 and $3030 as last read */
