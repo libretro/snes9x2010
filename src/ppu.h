@@ -287,11 +287,7 @@ struct InternalPPU
 	int	PreviousLine;
 	struct ClipData Clip[2][6];         /* uint16_t alignment */
 	uint16_t	ScreenColors[256];
-#ifdef CORRECT_VRAM_READS
-	uint16_t	VRAMReadBuffer;
-#else
-	uint8_t	FirstVRAMRead;
-#endif
+	uint16_t	VRAMReadBuffer;             /* what $2139 and $213A give */
 	uint8_t	OBJChanged;
 	uint8_t	Interlace;
 	uint8_t	InterlaceOBJ;
@@ -449,6 +445,7 @@ void S9xSoftResetPPU (void);
 void S9xPPUPostLoadState (void);
 void S9xSetPPU (uint8_t Byte, uint16_t Address);
 uint8_t S9xGetPPU (uint16_t Address);
+uint16_t S9xVRAMWord (uint32_t addr);
 void S9xSetCPU (uint8_t Byte, uint16_t Address);
 uint8_t S9xGetCPU (uint16_t Address);
 void S9xFixColourBrightness (void);

@@ -51,10 +51,6 @@
 		<p>
 			This is a speed-up hack. When defined and if <code>Settings.ShutdownMaster</code> is <code>true</code>, Snes9x starts watching for when CPU is in a simply loop waiting for a known event to happen - like the end of the current scanline. If Snes9x spots CPU in such a loop, it simply skips the emulation of its instructions until the event happens. It can be a big win with lots of SNES games, but will break a small number of games. In this case, set <code>Settings.ShutdownMaster</code> to <code>false</code> before you load a ROM image. Note that this hack is forcibly disabled in some games. See <code>Memory.ApplyROMFixes</code> function for the list of such games.
 		</p>
-		<h3><code>CORRECT_VRAM_READS</code></h3>
-		<p>
-			You must define this. It allows correct VRAM reads.
-		</p>
 		<h3><code>ZLIB / UNZIP_SUPPORT</code></h3>
 		<p>
 			Define these if you want to support GZIP/ZIP compressed ROM images and GZIP compressed freeze-game files.
@@ -67,8 +63,7 @@
 		<p><code>
 			ZLIB<br>
 			UNZIP_SUPPORT<br>
-			CPU_SHUTDOWN<br>
-			CORRECT_VRAM_READS
+			CPU_SHUTDOWN
 		</code></p>
 		<h2>Editing port.h</h2>
 		<p>

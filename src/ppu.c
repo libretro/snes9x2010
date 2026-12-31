@@ -3676,6 +3676,21 @@ static INLINE void REGISTER_2122 (uint8_t Byte)
 /* This code is correct, however due to Snes9x's inaccurate timings, some games might be broken by this change. */
 #define CHECK_INBLANK !(Settings.BlockInvalidVRAMAccess && !PPU.ForcedBlanking && CPU.V_Counter < PPU.ScreenHeight + FIRST_VISIBLE_LINE)
 
+/* The word of VRAM at an address, by way of the remapping in $2115.
+ *
+ * $2139 and $213A give what was read ahead: the word at the address when that was
+ * set, and from then on the one at the address before each step.  A write to VRAM
+ * does not change what was read ahead. */
+uint16_t S9xVRAMWord (uint32_t addr)
+{
+	if (PPU.VMA.FullGraphicCount)
+	{
+		const uint32_t	rem = addr & PPU.VMA.Mask1;
+		addr = (addr & ~PPU.VMA.Mask1) + (rem >> PPU.VMA.Shift) + ((rem & (PPU.VMA.FullGraphicCount - 1)) << 3);
+	}
+	return (READ_WORD(Memory.VRAM + ((addr << 1) & 0xffff)));
+}
+
 static INLINE void REGISTER_2118 (uint8_t Byte)
 {
 	uint32_t	address, rem;
@@ -4254,51 +4269,21 @@ void S9xSetPPU (uint8_t Byte, uint16_t Address)
 			case 0x2116: /* VMADDL */
 				PPU.VMA.Address &= 0xff00;
 				PPU.VMA.Address |= Byte;
-			#ifdef CORRECT_VRAM_READS
-				if (PPU.VMA.FullGraphicCount)
-				{
-					uint32_t addr = PPU.VMA.Address;
-					uint32_t rem = addr & PPU.VMA.Mask1;
-					uint32_t address = (addr & ~PPU.VMA.Mask1) + (rem >> PPU.VMA.Shift) + ((rem & (PPU.VMA.FullGraphicCount - 1)) << 3);
-					IPPU.VRAMReadBuffer = READ_WORD(Memory.VRAM + ((address << 1) & 0xffff));
-				}
-				else
-					IPPU.VRAMReadBuffer = READ_WORD(Memory.VRAM + ((PPU.VMA.Address << 1) & 0xffff));
-			#else
-				IPPU.FirstVRAMRead = TRUE;
-			#endif
+				IPPU.VRAMReadBuffer = S9xVRAMWord(PPU.VMA.Address);
 				break;
 
 			case 0x2117: /* VMADDH */
 				PPU.VMA.Address &= 0x00ff;
 				PPU.VMA.Address |= Byte << 8;
-			#ifdef CORRECT_VRAM_READS
-				if (PPU.VMA.FullGraphicCount)
-				{
-					uint32_t addr = PPU.VMA.Address;
-					uint32_t rem = addr & PPU.VMA.Mask1;
-					uint32_t address = (addr & ~PPU.VMA.Mask1) + (rem >> PPU.VMA.Shift) + ((rem & (PPU.VMA.FullGraphicCount - 1)) << 3);
-					IPPU.VRAMReadBuffer = READ_WORD(Memory.VRAM + ((address << 1) & 0xffff));
-				}
-				else
-					IPPU.VRAMReadBuffer = READ_WORD(Memory.VRAM + ((PPU.VMA.Address << 1) & 0xffff));
-			#else
-				IPPU.FirstVRAMRead = TRUE;
-			#endif
+				IPPU.VRAMReadBuffer = S9xVRAMWord(PPU.VMA.Address);
 				break;
 
 			case 0x2118: /* VMDATAL */
-			#ifndef CORRECT_VRAM_READS
-				IPPU.FirstVRAMRead = TRUE;
-			#endif
 				if (CHECK_INBLANK)
 					REGISTER_2118(Byte);
 				break;
 
 			case 0x2119: /* VMDATAH */
-			#ifndef CORRECT_VRAM_READS
-				IPPU.FirstVRAMRead = TRUE;
-			#endif
 				if (CHECK_INBLANK)
 					REGISTER_2119(Byte);
 				break;
@@ -4748,81 +4733,21 @@ uint8_t S9xGetPPU (uint16_t Address)
 				return (PPU.OpenBus1 = byte);
 
 			case 0x2139: /* VMDATALREAD*/
-#ifdef CORRECT_VRAM_READS
-				byte = IPPU.VRAMReadBuffer & 0xff;
+				byte = (uint8_t) IPPU.VRAMReadBuffer;
 				if (!PPU.VMA.High)
 				{
-					if (PPU.VMA.FullGraphicCount)
-					{
-						uint32_t addr = PPU.VMA.Address;
-						uint32_t rem = addr & PPU.VMA.Mask1;
-						uint32_t address = (addr & ~PPU.VMA.Mask1) + (rem >> PPU.VMA.Shift) + ((rem & (PPU.VMA.FullGraphicCount - 1)) << 3);
-						IPPU.VRAMReadBuffer = READ_WORD(Memory.VRAM + ((address << 1) & 0xffff));
-					}
-					else
-						IPPU.VRAMReadBuffer = READ_WORD(Memory.VRAM + ((PPU.VMA.Address << 1) & 0xffff));
-
+					IPPU.VRAMReadBuffer = S9xVRAMWord(PPU.VMA.Address);
 					PPU.VMA.Address += PPU.VMA.Increment;
 				}
-#else
-				if (IPPU.FirstVRAMRead)
-					byte = Memory.VRAM[(PPU.VMA.Address << 1) & 0xffff];
-				else
-					if (PPU.VMA.FullGraphicCount)
-					{
-						uint32_t addr = PPU.VMA.Address - 1;
-						uint32_t rem = addr & PPU.VMA.Mask1;
-						uint32_t address = (addr & ~PPU.VMA.Mask1) + (rem >> PPU.VMA.Shift) + ((rem & (PPU.VMA.FullGraphicCount - 1)) << 3);
-						byte = Memory.VRAM[((address << 1) - 2) & 0xffff];
-					}
-					else
-						byte = Memory.VRAM[((PPU.VMA.Address << 1) - 2) & 0xffff];
-
-				if (!PPU.VMA.High)
-				{
-					PPU.VMA.Address += PPU.VMA.Increment;
-					IPPU.FirstVRAMRead = FALSE;
-				}
-#endif
 				return (PPU.OpenBus1 = byte);
 
 			case 0x213a: /* VMDATAHREAD*/
-#ifdef CORRECT_VRAM_READS
-				byte = (IPPU.VRAMReadBuffer >> 8) & 0xff;
+				byte = (uint8_t) (IPPU.VRAMReadBuffer >> 8);
 				if (PPU.VMA.High)
 				{
-					if (PPU.VMA.FullGraphicCount)
-					{
-						uint32_t addr = PPU.VMA.Address;
-						uint32_t rem = addr & PPU.VMA.Mask1;
-						uint32_t address = (addr & ~PPU.VMA.Mask1) + (rem >> PPU.VMA.Shift) + ((rem & (PPU.VMA.FullGraphicCount - 1)) << 3);
-						IPPU.VRAMReadBuffer = READ_WORD(Memory.VRAM + ((address << 1) & 0xffff));
-					}
-					else
-						IPPU.VRAMReadBuffer = READ_WORD(Memory.VRAM + ((PPU.VMA.Address << 1) & 0xffff));
-
+					IPPU.VRAMReadBuffer = S9xVRAMWord(PPU.VMA.Address);
 					PPU.VMA.Address += PPU.VMA.Increment;
 				}
-#else
-				if (IPPU.FirstVRAMRead)
-					byte = Memory.VRAM[((PPU.VMA.Address << 1) + 1) & 0xffff];
-				else
-					if (PPU.VMA.FullGraphicCount)
-					{
-						uint32_t addr = PPU.VMA.Address - 1;
-						uint32_t rem = addr & PPU.VMA.Mask1;
-						uint32_t address = (addr & ~PPU.VMA.Mask1) + (rem >> PPU.VMA.Shift) + ((rem & (PPU.VMA.FullGraphicCount - 1)) << 3);
-						byte = Memory.VRAM[((address << 1) - 1) & 0xffff];
-					}
-					else
-						byte = Memory.VRAM[((PPU.VMA.Address << 1) - 1) & 0xffff];
-
-				if (PPU.VMA.High)
-				{
-					PPU.VMA.Address += PPU.VMA.Increment;
-					IPPU.FirstVRAMRead = FALSE;
-				}
-#endif
 				return (PPU.OpenBus1 = byte);
 
 			case 0x213b: /* CGDATAREAD*/
@@ -5448,9 +5373,6 @@ static void S9xDoDMA (void)
 								break;
 
 							case 0x18: /* VMDATAL */
-#ifndef CORRECT_VRAM_READS
-								IPPU.FirstVRAMRead = TRUE;
-#endif
 								do
 								{
 									Work = *(base + p);
@@ -5462,9 +5384,6 @@ static void S9xDoDMA (void)
 								break;
 
 							case 0x19: /* VMDATAH */
-#ifndef CORRECT_VRAM_READS
-								IPPU.FirstVRAMRead = TRUE;
-#endif
 								do
 								{
 									Work = *(base + p);
@@ -5534,9 +5453,6 @@ static void S9xDoDMA (void)
 							if (d->BAddress == 0x18)
 							{
 								/* VMDATAL*/
-#ifndef CORRECT_VRAM_READS
-								IPPU.FirstVRAMRead = TRUE;
-#endif
 								switch (b)
 								{
 									default:
@@ -6547,11 +6463,7 @@ void S9xSoftResetPPU (void)
 	memset(IPPU.TileCached[TILE_2BIT_ODD], 0,  MAX_2BIT_TILES);
 	memset(IPPU.TileCached[TILE_4BIT_EVEN], 0, MAX_4BIT_TILES);
 	memset(IPPU.TileCached[TILE_4BIT_ODD], 0,  MAX_4BIT_TILES);
-#ifdef CORRECT_VRAM_READS
-	IPPU.VRAMReadBuffer = 0; /* XXX: FIXME: anything better? */
-#else
-	IPPU.FirstVRAMRead = FALSE;
-#endif
+	IPPU.VRAMReadBuffer = 0;
 	IPPU.Interlace = FALSE;
 	IPPU.InterlaceOBJ = FALSE;
 	IPPU.DoubleWidthPixels = FALSE;

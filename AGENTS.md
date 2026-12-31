@@ -212,7 +212,7 @@ check bounds before the access rather than after it.
   frames that were run ahead. What can be worked out again is dropped after
   loading (`HDMAMemPointers`), and the rest is saved: a flag or two fit in
   `FillRAM` in the place of a register that can only be read, which keeps
-  states good in both directions (`IPPU.FirstVRAMRead`).
+  states good in both directions (`IPPU.VRAMReadBuffer`).
 - The makefile does not track headers: `make clean` after changing one.
 
 ## Tests
@@ -273,6 +273,10 @@ check bounds before the access rather than after it.
   function. The core is linked without libm; such a call links where the
   compiler expands it inline and leaves an undefined symbol where it
   does not.
+- `tools/vram_read_test.c` - random reads and writes of VRAM by the CPU and by
+  DMA, against a model of the word that the PPU reads ahead.
+- `tools/spc_wait_test.c` - random sound programs that wait, with the SPC700
+  left behind until it is needed and without.
 - `tools/dsp1_test.c` - runs a generated DSP-1 ROM through every DSP-1
   maths command and checks the results against the known digest. Run it
   against a normal build and a UBSan build of the core (see its header):
