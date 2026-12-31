@@ -930,6 +930,45 @@ static int test_mode7(uint16_t *palette)
          l->M7HOFS  = (short) ((rnd() & 1) ? rnd() : l->CentreX + rnd() % 1024);
          l->M7VOFS  = (short) ((rnd() & 1) ? rnd() : l->CentreY + rnd() % 1024);
       }
+      /* a picture that is stretched: a line is the one before it, or in the same row
+         of the map, or only one thing about it is not the same */
+      if (rnd() & 1)
+      {
+         /* turned about where the line begins, so that this stays where it is */
+         if (rnd() & 1)
+         {
+            LineMatrixData[0].M7HOFS = LineMatrixData[0].CentreX = (short) (rnd() % 1024);
+            LineMatrixData[0].M7VOFS = LineMatrixData[0].CentreY = (short) (rnd() % 1024);
+            if (!(rnd() & 7))
+            {
+               /* one pixel, the first of the map */
+               memset(&LineMatrixData[0], 0, sizeof(LineMatrixData[0]));
+               regs.StartY = 0;
+            }
+         }
+         for (i = 1; i < 8; i++)
+         {
+            struct SLineMatrixData *l = &LineMatrixData[i];
+
+            if (!(rnd() & 7))
+               continue;
+            *l = l[-1];
+            if (rnd() & 3)
+            {
+               l->MatrixB = 0;
+               l->MatrixD = (short) (rnd() % 160);
+            }
+            switch (rnd() & 15)
+            {
+               case 0: l->MatrixA++; break;
+               case 1: l->MatrixC = (short) (rnd() % 64); break;
+               case 2: l->M7HOFS++; break;
+               case 3: l->M7VOFS++; break;
+               case 4: l->MatrixB += 64; break;
+               default: break;
+            }
+         }
+      }
       regs.MosaicStart = (uint8_t) (rnd() % (regs.StartY + 1));
       regs.Mosaic      = (uint8_t) (1 + rnd() % 16);
       regs.BGMosaic[0] = rnd() & 1;

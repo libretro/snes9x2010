@@ -207,6 +207,10 @@ check bounds before the access rather than after it.
   renderer. Wider is not faster by itself: a 1x1 row is eight pixels, and
   drawing two at a time under AVX2 loses to SSE4.1 one at a time.
 
+- **A line of Mode 7 is kept until one is not the same** (`tile_mode7_run`):
+  with a picture that is stretched, half of them are. What a line depends
+  on has to be in that comparison.
+
 ## Sound
 
 - **`dsp_run` works on whole samples.** Nothing outside it runs in between,
