@@ -610,6 +610,7 @@ static bool S9xIdleLoopClose (void)
 	}
 
 	IdleLoop.Counts  = 0;
+	IdleLoop.Counter = S9X_IDLE_NOTHING;
 	IdleLoop.NotHead = S9X_IDLE_STEPS;
 	if (memory)
 	{
@@ -760,6 +761,30 @@ static INLINE int32_t S9xIdleLoopQuiet (void)
 /* The end of this scanline can be run in a wait, too, unless there is something in
  * it or in the next one that the CPU would see: a frame that ends or begins, an
  * interrupt, or the SuperFX. */
+/* Whether HDMA can be done in a trip that is not executed.  All that such a loop
+ * reads is memory, and there is one register that a channel can write that with,
+ * or $4210, which has nothing left that a read of it could take away.
+ * A counter can be what is left on the bus.  $2133 says which line is the last one.  Nothing but the CPU sets up a channel, or
+ * the first line, where none of this is done. */
+static bool S9xIdleLoopHDMA (void)
+{
+	/* the last of the registers that each mode writes to, from the first */
+	static const uint8_t	last[8] = { 0, 1, 0, 1, 3, 1, 0, 1 };
+	const struct SDMA	*p = DMA;
+	uint8_t	left;
+
+	if ((IdleLoop.Sources & ~S9X_IDLE_4210) || IdleLoop.Counter != S9X_IDLE_NOTHING)
+		return FALSE;
+	for (left = PPU.HDMA; left; left >>= 1, p++)
+	{
+		const uint8_t	more = last[p->TransferMode & 7];
+
+		if ((left & 1) && ((uint8_t) (0x80 - p->BAddress) <= more || (uint8_t) (0x33 - p->BAddress) <= more))
+			return FALSE;
+	}
+	return TRUE;
+}
+
 static bool S9xIdleLoopQuietEnd (void)
 {
 	const int32_t	next = CPU.V_Counter + 1;
@@ -779,7 +804,10 @@ static void S9xIdleLoopListen (void)
 	const int32_t	cycles = CPU.Cycles - IdleLoop.ListenCycles;
 
 	if (IdleLoop.Checks < S9X_IDLE_CHECKS && cycles <= 0xff)
+	{
+		IdleLoop.Bus[IdleLoop.Checks]     = OpenBus;
 		IdleLoop.Check[IdleLoop.Checks++] = (uint8_t) cycles;
+	}
 	else
 		IdleLoop.Checks = S9X_IDLE_CHECKS + 1;
 	IdleLoop.ListenCycles = CPU.Cycles;
@@ -881,6 +909,48 @@ static void S9xIdleLoopKeep (void)
 	}
 }
 
+static int32_t S9xIdleLoopLine (int32_t trip, int32_t *left);
+
+/* One trip, with an event in it: at the first time that it looks for one from
+ * CPU.NextEvent on.  Which one that is differs from line to line, so there is no
+ * branch for it. */
+static INLINE void S9xIdleLoopCross (void)
+{
+	const int32_t	next = CPU.NextEvent;
+	int32_t	end = CPU.Cycles, at, cycles;
+	int	i, step = IdleLoop.Checks;
+
+	for (i = 0; i < IdleLoop.Checks; i++)
+		end += IdleLoop.Check[i];
+	at = cycles = end;
+	for (i = IdleLoop.Checks; i > 0; i--)
+	{
+		step    = (cycles >= next) ? i : step;
+		at      = (cycles >= next) ? cycles : at;
+		cycles -= IdleLoop.Check[i - 1];
+	}
+	/* the last one is at the end of the trip, and that is not before next */
+	CPU.Cycles = at;
+	/* what HDMA gets where there is no memory */
+	OpenBus    = IdleLoop.Bus[step - 1];
+	S9xDoHEventProcessing();
+	end -= at;
+	if (CPU.Cycles + end < CPU.NextEvent)
+	{
+		CPU.Cycles += end;
+		return;
+	}
+	for (i = step; i < IdleLoop.Checks; i++)
+	{
+		CPU.Cycles += IdleLoop.Check[i];
+		if (CPU.Cycles >= CPU.NextEvent)
+		{
+			OpenBus = IdleLoop.Bus[i];
+			S9xDoHEventProcessing();
+		}
+	}
+}
+
 /* The CPU is before the instruction that the state is on record for, once more. */
 static void S9xIdleLoopRound (void)
 {
@@ -890,6 +960,7 @@ static void S9xIdleLoopRound (void)
 		int32_t trip = CPU.Cycles - IdleLoop.HeadCycles;
 		int32_t left = S9xIdleLoopLeft(), trips = 0;
 		int32_t quiet;
+		bool	hdma;
 
 		if (IdleLoop.HeadEvent != CPU.WhichEvent)
 		{
@@ -927,13 +998,14 @@ static void S9xIdleLoopRound (void)
 			IdleLoop.Inverse   = ((1u << 22) + (uint32_t) trip - 1) / (uint32_t) trip;
 		}
 
+		hdma = PPU.HDMA && S9xIdleLoopHDMA();
 		for (;;)
 		{
-			int32_t	i;
-
 			quiet = S9xIdleLoopQuiet();
 			if (quiet > IdleLoop.Limit)
 				quiet = IdleLoop.Limit;
+			else if (quiet && trip <= S9X_IDLE_LINE_TRIP && left > SNES_CYCLES_PER_SCANLINE && trip > 0 && !S9xTimerInLine())
+				trips += S9xIdleLoopLine(trip, &left);
 			while (trip > 0 && left > 0)
 			{
 				const int32_t until = CPU.NextEvent < IdleLoop.Limit ? CPU.NextEvent : IdleLoop.Limit;
@@ -958,16 +1030,14 @@ static void S9xIdleLoopRound (void)
 			}
 
 			/* $4212 has another answer then */
-			if (quiet != Timings.H_Max || left <= 0 || CPU.Cycles >= CPU.NextEvent || !IdleLoop.Trip
+			if ((quiet != Timings.H_Max && !(quiet == Timings.HDMAStart && hdma && CPU.WhichEvent == HC_HDMA_START_EVENT
+							&& !(S9xTimerInLine() && PPU.HTimerPosition >= quiet))) || left <= 0 || CPU.Cycles >= CPU.NextEvent || !IdleLoop.Trip
 					|| (IdleLoop.Sources & S9X_IDLE_4212) || !S9xIdleLoopQuietEnd()
 					|| IdleLoop.Checks == S9X_IDLE_NOT_TRIED || IdleLoop.Checks == S9X_IDLE_NOT_KNOWN)
 				break;
-			for (i = 0; i < IdleLoop.Checks; i++)
-			{
-				CPU.Cycles += IdleLoop.Check[i];
-				if (CPU.Cycles >= CPU.NextEvent)
-					S9xDoHEventProcessing();
-			}
+			S9xIdleLoopCross();
+			/* HDMA has used the bus */
+			OpenBus = IdleLoop.OpenBus;
 			trips++;
 			left--;
 		}
@@ -2480,6 +2550,36 @@ static INLINE void S9xDoNextEvent (void)
 }
 
 /* Runs the events that are due.  For when there is at least one. */
+/* The part of a line up to HDMA or its end, if the CPU does nothing but wait in it
+ * and there is no timer: as S9xDoNextEvent does it event by event.  Returns how
+ * many trips that was.  A trip is so short that no two events are in one. */
+static int32_t S9xIdleLoopLine (int32_t trip, int32_t *left)
+{
+	int32_t	n;
+
+	if (AfterOp & AFTER_SPEEDHACK)
+		return 0;
+	if (CPU.WhichEvent == HC_RENDER_EVENT)
+	{
+		if (CPU.V_Counter >= FIRST_VISIBLE_LINE && CPU.V_Counter <= PPU.ScreenHeight && !FrameEnded)
+			RenderLine((uint8_t) (CPU.V_Counter - FIRST_VISIBLE_LINE));
+	}
+	else if (CPU.WhichEvent != HC_WRAM_REFRESH_EVENT)
+		return 0;
+
+	CPU.NextEvent  = Timings.H_Max;
+	CPU.WhichEvent = HC_HCOUNTER_MAX_EVENT;
+	if (PPU.HDMA && CPU.V_Counter <= S9X_LAST_LINE)
+	{
+		CPU.NextEvent  = Timings.HDMAStart;
+		CPU.WhichEvent = HC_HDMA_START_EVENT;
+	}
+	n = (int32_t) (((uint32_t) (CPU.NextEvent - 1 - SNES_WRAM_REFRESH_CYCLES - CPU.Cycles) * IdleLoop.Inverse) >> 22);
+	CPU.Cycles += n * trip + SNES_WRAM_REFRESH_CYCLES;
+	*left      -= n;
+	return n;
+}
+
 void S9xDoHEventProcessing (void)
 {
 	do

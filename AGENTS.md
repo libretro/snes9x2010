@@ -67,6 +67,12 @@ the frames and samples must come out exactly as if it had not.
 - **When a trip looks for events is measured**, not decoded: in one trip
   there is an event at each of those (`HC_LISTEN_EVENT`). Whatever ends
   that trip early has to call `S9xIdleLoopListenEnd`.
+- **HDMA goes on in a wait** unless a channel reaches `$2180` or `$2133`
+  (`S9xIdleLoopHDMA`). It can read where there is no memory, and then it
+  gets `OpenBus` as it is at that point of the trip: that is measured
+  along with the event checks.
+- **`S9xIdleLoopLine` is `S9xDoNextEvent` for a line in which the CPU
+  only waits.** What is changed in one of them has to be in the other.
 - **A read decoding cannot judge counts as an effect**
   (`IdleLoop.Effects`): any that leaves directly mapped memory. Anything
   else that can change what the CPU observes between two of its own

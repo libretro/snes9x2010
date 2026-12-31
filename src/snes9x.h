@@ -370,6 +370,7 @@ struct SCPUState
 #define S9X_IDLE_PLACES		4
 #define S9X_IDLE_STAYED		2	/* lines that end near one another */
 #define S9X_IDLE_SEARCH		4	/* one line in so many, a power of 2 */
+#define S9X_IDLE_LINE_TRIP	512	/* no two events in one that is as long */
 #define S9X_IDLE_PAUSE		4	/* and so many of those until work is looked at again */
 
 /* Code that does work */
@@ -438,6 +439,7 @@ struct SIdleLoop
 	uint8_t	WorkPlace;
 	uint8_t	Checks;		/* how many times a trip looks for events, or S9X_IDLE_... */
 	uint8_t	Check[S9X_IDLE_CHECKS];	/* the cycles from each to the next */
+	uint8_t	Bus[S9X_IDLE_CHECKS];	/* and what OpenBus was at each */
 };
 
 #define S9X_IDLE_NO_LIMIT	0x7fffffff

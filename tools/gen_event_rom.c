@@ -429,6 +429,26 @@ int main (int argc, char **argv)
 				if (rnd(2))
 					PUT(cli);
 			}
+			if (rnd(2))
+			{
+				/* HDMA to what the loops look at, to the height of the
+				   picture, to the sound CPU, or next to those: the
+				   register can be any of those that the mode writes to */
+				static const unsigned char	near_to[] = { 0x80, 0x80, 0x33, 0x40, 0x32, 0x7f, 0x81 };
+				static const unsigned char	last[8]   = { 0, 1, 0, 1, 3, 1, 0, 1 };
+				const unsigned	channel = rnd(8), mode = rnd(8), to = 0x4300 + channel * 16;
+
+				set(0x2181, 0x10 + rnd(0x30));
+				set(0x2182, 0);
+				set(0x2183, 0);
+				set(to, mode | (rnd(8) ? 0 : 0x80));
+				set(to + 1, PICK(near_to) - rnd(last[mode] + 1));
+				set(0x420c, (1 << channel) | (rnd(2) ? rnd(256) : 0));
+				random_loop();
+				set(to, 0);
+				set(to + 1, 0x21);
+				continue;
+			}
 			random_loop();
 			continue;
 		}
