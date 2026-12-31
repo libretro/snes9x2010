@@ -13,6 +13,11 @@
  * through many samples at once, and which have to give what the same number of
  * samples does one by one.
  *
+ * Last are voices that are silent and go round the loop of their sample, which is
+ * not decoded again if it is the same as before.  Now and then a loop changes: in
+ * one of its bytes, or in how long it is.  It has to come to the same as if every
+ * group was decoded at once.
+ *
  * Build and run from the top of the tree, with the core's own objects:
  *
  *   make -f Makefile.libretro
@@ -32,6 +37,7 @@
 #define ROUNDS		400
 #define STEPS		600
 #define LONG_ROUNDS	4000
+#define SILENT_ROUNDS	1500
 
 struct SSettings Settings;
 struct SCPUState CPU;
@@ -261,6 +267,103 @@ static int long_runs (int mode)
 	return 0;
 }
 
+/* Silent voices in loops without a filter 0, with what they owe kept and settled
+ * at each sample */
+static int silent_loops (void)
+{
+	static uint8_t end [2] [SPC_SAVE_STATE_BLOCK_SIZE];
+	int round, i, way, step;
+
+	rng             = 0x51ED270Bu;
+	dsp_interp_mode = DSP_INTERP_GAUSSIAN;
+	S9xInitAPU();
+
+	for (round = 0; round < SILENT_ROUNDS; round++)
+	{
+		int start [VOICE_COUNT], blocks [VOICE_COUNT];
+		uint32_t seed;
+
+		S9xResetAPU();
+		spc_enable_rom( 0 );
+		for (i = 0; i < 0x10000; i++)
+			m.ram.ram [i] = (uint8_t) rnd(256);
+		poke( R_FLG, 0x20 );
+		poke( R_DIR, 0x01 );
+		for (i = 0; i < VOICE_COUNT; i++)
+		{
+			int k;
+
+			start [i]  = 0x1000 + i * 0x1000;
+			blocks [i] = 1 + rnd(rnd(3) ? 12 : 80);
+			for (k = 0; k < blocks [i]; k++)
+				m.ram.ram [start [i] + k * BRR_BLOCK_SIZE] = (uint8_t) (rnd(13) << 4 | (1 + rnd(3)) << 2 | (k == blocks [i] - 1 ? 3 : 0));
+			for (k = 0; k < 4; k += 2)
+				SET_LE16( &m.ram.ram [0x100 + i * 4 + k], start [i] );
+			poke( i * 0x10 + V_SRCN, i );
+			poke( i * 0x10 + V_PITCHL, rnd(256) );
+			poke( i * 0x10 + V_PITCHH, 0x08 + rnd(0x38) );
+			poke( i * 0x10 + V_ADSR0, 0xFF );
+			poke( i * 0x10 + V_VOLL, 0x7F );
+		}
+		S9xAPUSaveState( state [0] );
+		seed = rng;
+
+		for (way = 0; way < 2; way++)
+		{
+			rng = seed;
+			S9xAPULoadState( state [0] );
+			poke( R_KON, 0xFF );
+			for (step = 0; step < 16; step++)
+			{
+				int n = step ? rnd(rnd(3) ? 1500 : 60) : 20;
+				const int v = rnd(VOICE_COUNT);
+				uint8_t *const at = &m.ram.ram [start [v] + rnd(blocks [v]) * BRR_BLOCK_SIZE];
+
+				if (!way)
+				{
+					if (n)
+						DSP_RUN( n );
+				}
+				else
+					while (n--)
+					{
+						DSP_RUN( 1 );
+						for (i = 0; i < VOICE_COUNT; i++)
+							if (dsp_m.voices [i].owed)
+								dsp_settle_brr( &dsp_m.voices [i] );
+					}
+
+				if (!step)
+				{
+					poke( R_KON, 0 );
+					poke( R_KOFF, 0xFF );
+				}
+				else switch (rnd(6))
+				{
+					case 0: at [1 + rnd(8)] ^= (uint8_t) (1 << rnd(8)); break;
+					case 1: at [0] ^= (uint8_t) (0x10 << rnd(2)); break;  /* the shift */
+					case 2: at [0] ^= 3; break;                           /* the end */
+					case 3: /* it begins again, and is let go of at once */
+						poke( R_KOFF, 0 );
+						poke( R_KON, 1 << v );
+						DSP_RUN( 2 + 2 * rnd(2) );
+						poke( R_KON, 0 );
+						poke( R_KOFF, 0xFF );
+						break;
+					default: break;
+				}
+			}
+			S9xAPUSaveState( end [way] );
+		}
+		if (memcmp( end [0], end [1], sizeof end [0] ))
+		{
+			printf( "silent loops FAILED: round %d\n", round );
+			return 1;
+		}
+	}
+	return 0;
+}
+
 int main (void)
 {
 	static const uint32_t expected [3] = { 0x44741F6Cu, 0x3C6784EEu, 0xEC79E26Fu };
@@ -278,5 +381,7 @@ int main (void)
 		bad = long_runs( i );
 	if (!bad)
 		printf( "long runs ok\n" );
+	if (!bad && !(bad = silent_loops()))
+		printf( "silent loops ok\n" );
 	return bad;
 }

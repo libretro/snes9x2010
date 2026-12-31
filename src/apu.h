@@ -280,6 +280,8 @@ typedef struct
 	/* groups read but not decoded, and the first of them since KON */
 	int owed;
 	int owed_kon;
+	/* how many times that was since the sample last looped */
+	int owed_part;
 	/* decoded samples (twice the size to simplify wrap handling) */
 	int16_t buf [BRR_BUF_SIZE_X2];
 	/* the groups: buffer position, header, and the four nybbles */

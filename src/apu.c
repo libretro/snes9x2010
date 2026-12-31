@@ -1034,6 +1034,84 @@ static void dsp_settle_brr( dsp_voice_t* v )
 	v->owed_kon = 0;
 }
 
+/* A silent voice goes round and round the loop of its sample, and what it owes is
+ * the same each time.  What the same groups leave only depends on the two samples
+ * before them, which come back as well: the filters end up in a cycle that is a few
+ * rounds long.  So that is kept for the groups that a loop has, in as many parts as
+ * it takes. */
+#define BRR_LOOP_PARTS	4
+#define BRR_LOOP_LEAST	32	/* so many groups, if the loop is a short one */
+#define BRR_LOOP_WAYS	64	/* results for one part, a power of 2 */
+
+typedef struct
+{
+	uint32_t before;                /* the two samples */
+	uint32_t groups;                /* those that it is for, or 0 */
+	int16_t last [BRR_BUF_SIZE];    /* what is in the buffer after it, oldest first */
+} brr_result_t;
+
+typedef struct
+{
+	uint32_t brr [BRR_OWED_MAX];
+	uint32_t groups;                /* goes up when they are others */
+	int count;
+	brr_result_t results [BRR_LOOP_WAYS];
+} brr_loop_t;
+
+static brr_loop_t brr_loops [VOICE_COUNT] [BRR_LOOP_PARTS];
+
+/* Settles what a silent voice owes, from where its sample loops or from the last
+ * time that there was no more room.  Those are never less than three groups. */
+static void dsp_settle_silent( dsp_voice_t* v )
+{
+	brr_loop_t *l;
+	brr_result_t *r;
+	const int owed = v->owed;
+	const uint32_t *const last = &v->owed_brr [owed - BRR_BUF_SIZE / 4];
+	const int16_t *const buf   = &v->buf [v->owed_brr [0] >> 24];
+	uint32_t before, other;
+	int i;
+
+	if ( v->owed_kon || v->owed_part >= BRR_LOOP_PARTS )
+	{
+		dsp_settle_brr( v );
+		return;
+	}
+
+	l      = &brr_loops [(v->regs - dsp_m.regs) >> 4] [v->owed_part];
+	before = (uint32_t) (uint16_t) buf [BRR_BUF_SIZE - 1] << 16 | (uint16_t) buf [BRR_BUF_SIZE - 2];
+	r      = &l->results [(before * 0x9E3779B1u) >> 16 & (BRR_LOOP_WAYS - 1)];
+
+	/* the same but for where they are in the buffer? */
+	other = l->count ^ owed;
+	for ( i = 0; i < owed; i++ )
+		other |= (l->brr [i] ^ v->owed_brr [i]) << 8;
+	if ( other )
+	{
+		l->count = owed;
+		l->groups++;
+		memcpy( l->brr, v->owed_brr, owed * sizeof l->brr [0] );
+	}
+	else if ( r->groups == l->groups && r->before == before )
+	{
+		for ( i = 0; i < BRR_BUF_SIZE / 4; i++ )
+		{
+			int16_t *const to = &v->buf [last [i] >> 24];
+
+			memcpy( to, &r->last [i * 4], 4 * sizeof to [0] );
+			memcpy( to + BRR_BUF_SIZE, &r->last [i * 4], 4 * sizeof to [0] );
+		}
+		v->owed = 0;
+		return;
+	}
+
+	dsp_settle_brr( v );
+	r->before = before;
+	r->groups = l->groups;
+	for ( i = 0; i < BRR_BUF_SIZE / 4; i++ )
+		memcpy( &r->last [i * 4], &v->buf [last [i] >> 24], 4 * sizeof r->last [0] );
+}
+
 /* Voices */
 
 /* A sample is 32 clocks, and dsp_run is only ever asked for whole ones,
@@ -1132,7 +1210,10 @@ static S9X_ALWAYS_INLINE int dsp_voice_advance( dsp_voice_t* v, dsp_fetch_t *f, 
 				v->owed_kon     = 0;
 			}
 			else if ( v->owed == BRR_OWED_MAX )
-				dsp_settle_brr( v );
+			{
+				dsp_settle_silent( v );
+				v->owed_part++;
+			}
 		}
 		else
 			dsp_decode_brr( v, &brr, 1 );
@@ -1145,6 +1226,15 @@ static S9X_ALWAYS_INLINE int dsp_voice_advance( dsp_voice_t* v, dsp_fetch_t *f, 
 			{
 				v->brr_addr = dir ? dsp_dir_read( v, dir, loop ) : f->next_addr;
 				looped      = v->vbit;
+
+				/* From here it is as it was the last time.  A filter 0 at
+				 * the front keeps it from growing in the end. */
+				if ( silent && (!v->owed || (v->owed >= BRR_LOOP_LEAST && BRR_FILTER( v->owed_brr [0] ))) )
+				{
+					if ( v->owed )
+						dsp_settle_silent( v );
+					v->owed_part = 0;
+				}
 			}
 			v->brr_offset = 1;
 		}
