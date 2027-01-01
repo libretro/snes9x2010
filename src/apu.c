@@ -2179,6 +2179,18 @@ static void dsp_reset (void)
 		0xF7,0x74,0x1C,0xE5,0x39,0x3D,0x73,0xC1,0x00,0x00,0x7A,0xB3,0xFF,0x4E,0x7B,0xFF
 	};
 
+	/* Nothing of the game before, except where things are */
+	uint8_t *const rom    = dsp_m.rom;
+	uint8_t *const hi_ram = dsp_m.hi_ram;
+	uint8_t *const ram    = dsp_m.ram;
+	const int rom_enabled = dsp_m.rom_enabled;
+
+	memset( &dsp_m, 0, sizeof dsp_m );
+	dsp_m.rom         = rom;
+	dsp_m.hi_ram      = hi_ram;
+	dsp_m.ram         = ram;
+	dsp_m.rom_enabled = rom_enabled;
+
 	/* Resets DSP and uses supplied values to initialize registers */
    memcpy(dsp_m.regs,initial_regs,REGISTER_COUNT);
 	for ( i = 0; i < ECHO_HIST_SIZE; i++ )
@@ -5049,6 +5061,7 @@ static void spc_reset_common( int timer_counter_init )
 		Timer* t = &m.timers [i];
 		t->next_time = 1;
 		t->divider   = 0;
+		t->counter   = 0;
 	}
 	
 	/* Registers were just loaded. Applies these new values. */

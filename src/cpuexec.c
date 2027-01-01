@@ -1867,6 +1867,15 @@ void S9xFrameStateSave (void)
 	Memory.FillRAM[0x213d] = (uint8_t) (0x80 | (FrameEnded << 3) | (GFX.DoInterlace << 1) | GFX.InterlaceFrame);
 }
 
+/* Power on: no picture has been started. */
+void S9xScreenRefreshReset (void)
+{
+	FrameEnded         = FALSE;
+	FirstFieldRows     = 0;
+	GFX.DoInterlace    = 0;
+	GFX.InterlaceFrame = 0;
+}
+
 /* Everything the scheduler goes by, after a state has been loaded.  Where
  * the events of a line are belongs to the cartridge and is kept, not taken
  * from the state.  What the state says about where the machine was in the

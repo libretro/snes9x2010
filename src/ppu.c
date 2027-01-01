@@ -6259,6 +6259,8 @@ void S9xResetPPU (void)
 	PPU.M7HOFS = 0;
 	PPU.M7VOFS = 0;
 	PPU.M7byte = 0;
+	PPU.MosaicStart = 0;
+	PPU.VMA.Mask1 = 0;
 }
 
 void S9xForgetTiles (void)

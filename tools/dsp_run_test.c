@@ -366,7 +366,7 @@ static int silent_loops (void)
 
 int main (void)
 {
-	static const uint32_t expected [3] = { 0x44741F6Cu, 0x3C6784EEu, 0xEC79E26Fu };
+	static const uint32_t expected [3] = { 0x44741F6Cu, 0xC43BD62Fu, 0x10BD0262u };
 	static const char *const names [3] = { "gaussian", "cubic", "sinc" };
 	int i, bad = 0;
 

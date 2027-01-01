@@ -189,8 +189,19 @@
 #include "cheats.h"
 #include "tile.h"
 
+extern uint8_t	*HDMAMemPointers[8];
+
 static void S9xSoftResetCPU (void)
 {
+	/* First: reading the vector takes time, and events come with it. */
+	PPU.HTimerEnabled = FALSE;
+	PPU.VTimerEnabled = FALSE;
+	Timings.InterlaceField = FALSE;
+	Timings.H_Max = Timings.H_Max_Master;
+	Timings.V_Max = Timings.V_Max_Master;
+	Timings.NMITriggerPos = 0xffff;
+	Timings.WRAMRefreshPos = SNES_WRAM_REFRESH_HC_v2;
+
 	CPU.Cycles = 182; /* Or 188. This is the cycle count just after the jump to the Reset Vector. */
 	CPU.PrevCycles = -1;
 	CPU.V_Counter = 0;
@@ -229,12 +240,6 @@ static void S9xSoftResetCPU (void)
 	SetFlags(MemoryFlag | IndexFlag | IRQ | Emulation);
 	ClearFlags(Decimal);
 
-	Timings.InterlaceField = FALSE;
-	Timings.H_Max = Timings.H_Max_Master;
-	Timings.V_Max = Timings.V_Max_Master;
-	Timings.NMITriggerPos = 0xffff;
-	Timings.WRAMRefreshPos = SNES_WRAM_REFRESH_HC_v2;
-
 	S9xSetPCBase(Registers.PBPC);
 
 	ICPU.S9xOpcodes = S9xOpcodesE1;
@@ -245,6 +250,9 @@ static void S9xSoftResetCPU (void)
 
 static void S9xResetCPU (void)
 {
+	/* Nothing of the game before */
+	CPU.Flags = 0;
+	S9xScreenRefreshReset();
 	S9xSoftResetCPU();
 	Registers.SL = 0xff;
 	Registers.P.W = 0;
@@ -253,6 +261,7 @@ static void S9xResetCPU (void)
 	Registers.Y.W = 0;
 	SetFlags(MemoryFlag | IndexFlag | IRQ | Emulation);
 	ClearFlags(Decimal);
+	S9xUnpackStatus();
 }
 
 static void S9xResetDMA (void)
@@ -277,6 +286,7 @@ static void S9xResetDMA (void)
 		DMA[d].UnknownByte = 0xff;
 		DMA[d].DoTransfer = FALSE;
 		DMA[d].UnusedBit43x0 = 1;
+		HDMAMemPointers[d] = NULL;
 	}
 }
 

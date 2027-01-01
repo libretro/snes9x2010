@@ -229,6 +229,7 @@ void S9xReset (void);
 void S9xSoftReset (void);
 void S9xDoHEventProcessing (void);
 void S9xFrameStateSave (void);
+void S9xScreenRefreshReset (void);
 void S9xTimingPostLoadState (const struct STimings *own);
 void S9xDeinitUpdate (int width, int height);
 
