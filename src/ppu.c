@@ -396,7 +396,7 @@ void SetupOBJ (void)
 
 	if (!S9xCurRenderRegs->OAMPriorityRotation || !(S9xCurRenderRegs->OAMFlip & S9xCurRenderRegs->OAMAddr & 1)) /* normal case*/
 	{
-		int i, j;
+		int i;
 		uint8_t	LineOBJ[SNES_HEIGHT_EXTENDED], FirstSprite;
 
 		memset(LineOBJ, 0, sizeof(LineOBJ));
@@ -405,8 +405,6 @@ void SetupOBJ (void)
 		{
 			GFX.OBJLines[i].RTOFlags = 0;
 			GFX.OBJLines[i].Tiles = (reduce_sprite_flicker ? 60 : 34);
-			for ( j = 0; j < 32; j++)
-				GFX.OBJLines[i].OBJ[j].Sprite = -1;
 		}
 
 		FirstSprite = S9xCurRenderRegs->FirstSprite;
@@ -468,6 +466,11 @@ void SetupOBJ (void)
 
 			S = (S + 1) & 0x7f;
 		} while (S != FirstSprite);
+
+		/* The list of a line ends at the first that is not there. */
+		for ( i = 0; i < SNES_HEIGHT_EXTENDED; i++)
+			if (LineOBJ[i] < 32)
+				GFX.OBJLines[i].OBJ[LineOBJ[i]].Sprite = -1;
 	}
 	else /* evil FirstSprite+Y case*/
 	{
