@@ -287,6 +287,7 @@ typedef struct
 	/* the groups: buffer position, header, and the four nybbles */
 	uint32_t owed_brr [BRR_OWED_MAX];
 	uint8_t t_envx_out;
+	int brr_last;                   /* in brr_kept: what it decoded last */
 } dsp_voice_t;
 
 typedef struct

@@ -1079,6 +1079,74 @@ static void dsp_settle_brr( dsp_voice_t* v )
 	v->owed_kon = 0;
 }
 
+/* Samples are played again and again, and a group that was decoded with the same two
+ * samples before it gives the same.  So the results are kept, and each has the one
+ * that came after it the last time.  Mostly that is the one that is needed, and it
+ * does not have to be looked for. */
+#define BRR_KEPT	8192	/* powers of 2 */
+#define BRR_KEPT_WAYS	16384	/* 14 bits: the hash is shifted by 18 */
+
+typedef struct
+{
+	uint32_t brr;           /* the header and the two bytes */
+	uint32_t before;        /* the two samples */
+	int16_t out [4];
+	uint32_t next;
+} brr_kept_t;
+
+/* All zero is right as well: a group of zeros after zeros. */
+static brr_kept_t brr_kept [BRR_KEPT];
+static uint16_t brr_kept_at [BRR_KEPT_WAYS];
+static uint32_t brr_kept_new;   /* where the next one goes, over the oldest */
+
+/* When it is another one that comes now */
+static S9X_NOINLINE_HOT uint32_t dsp_decode_other( dsp_voice_t* v, uint32_t brr, uint32_t before )
+{
+	const uint32_t group = brr & 0xFFFFFF;
+	uint32_t hash = (group ^ (before << 7 | before >> 25)) * 0x9E3779B1u;
+	uint32_t at;
+	uint16_t *way;
+	brr_kept_t *k;
+
+	hash ^= hash >> 15;
+	way   = &brr_kept_at [(hash * 0x85EBCA77u) >> 18];
+	at    = *way;
+	k     = &brr_kept [at];
+	if ( k->brr != group || k->before != before )
+	{
+		at   = brr_kept_new;
+		brr_kept_new = (at + 1) & (BRR_KEPT - 1);
+		*way = (uint16_t) at;
+		dsp_decode_brr( v, &brr, 1 );
+		k         = &brr_kept [at];
+		k->brr    = group;
+		k->before = before;
+		k->next   = brr_kept_new; /* most likely */
+		memcpy( k->out, &v->buf [brr >> 24], sizeof k->out );
+	}
+	brr_kept [v->brr_last].next = at;
+	return at;
+}
+
+/* Decodes one group of a voice that is heard. */
+static INLINE void dsp_decode_one( dsp_voice_t* v, uint32_t brr )
+{
+	int16_t *const pos = &v->buf [brr >> 24];
+	uint32_t at = brr_kept [v->brr_last].next;
+	uint32_t before;
+	const brr_kept_t *k = &brr_kept [at];
+
+	memcpy( &before, &pos [BRR_BUF_SIZE - 2], sizeof before );
+	if ( k->brr != (brr & 0xFFFFFF) || k->before != before )
+	{
+		at = dsp_decode_other( v, brr, before );
+		k  = &brr_kept [at];
+	}
+	v->brr_last = (int) at;
+	memcpy( pos, k->out, sizeof k->out );
+	memcpy( &pos [BRR_BUF_SIZE], k->out, sizeof k->out );
+}
+
 /* A silent voice goes round and round the loop of its sample, and what it owes is
  * the same each time.  What the same groups leave only depends on the two samples
  * before them, which come back as well: the filters end up in a cycle that is a few
@@ -1261,7 +1329,7 @@ static S9X_ALWAYS_INLINE int dsp_voice_advance( dsp_voice_t* v, dsp_fetch_t *f, 
 			}
 		}
 		else
-			dsp_decode_brr( v, &brr, 1 );
+			dsp_decode_one( v, brr );
 
 		if ( (v->brr_offset += 2) >= BRR_BLOCK_SIZE )
 		{
