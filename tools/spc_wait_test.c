@@ -82,6 +82,7 @@ static int ram_or_port (void)
 
 /* Where samples, the directory and the echo are, and a function next to that */
 static int far [4], home;
+static int same; /* it writes what is there already to the DSP */
 static int busy; /* it has notes, and writes to their samples all the time */
 
 /* One of the things that a wait has.  It goes on after it, whatever it finds. */
@@ -95,6 +96,31 @@ static void part (int calls)
 	uint8_t *from = at;
 	int i, k;
 
+	if (same && !rnd(3))
+	{
+		/* a register of the DSP gets what it has, as most do that a sound program
+		   writes, or one more, or it is only read */
+		i = rnd(3) ? rnd(128) : rnd(2) ? 0x08 + rnd(2) + 0x10 * rnd(8) : rnd(2) ? 0x7C : 0x4C;
+		put( 3, 0x8F, rnd(20) ? i : rnd(256), 0xF2 );
+		i = rnd(40);
+		if (i < 10)
+			put( 3, 0xFA, 0xF3, 0xF3 );                    /* mov $F3,$F3 */
+		else
+		{
+			if (i < 25)
+				put( 2, 0xE4, 0xF3, 0 );                /* mov a,$F3 */
+			else
+				put( 3, 0xE5, 0xF3, 0 );                /* mov a,!$F3 */
+			if (i == 39)
+				put( 1, 0xBC, 0, 0 );                   /* inc a */
+			if (i % 5)
+				put( 2, 0xC4, 0xF3, 0 );
+			else if (i % 3)
+				put( 3, 0xC5, 0xF3, 0 );
+		}
+		if (rnd(3))
+			return;
+	}
 	switch (busy && rnd(3) ? 20 : rnd(22))
 	{
 		case 0: case 1: /* waits for a timer or a port here */
@@ -184,6 +210,7 @@ static void program (uint8_t *ram)
 	ram [home + 0x80] = 0x00;
 	ram [home + 0x81] = 0x6F;                                      /* nop, ret */
 	busy = !rnd(2);
+	same = !rnd(2);
 	if (busy)
 	{
 		put( 3, 0x8F, 0x4C, 0xF2 );

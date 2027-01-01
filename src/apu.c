@@ -2832,6 +2832,27 @@ static S9X_NOINLINE_HOT void dsp_catch_up_for( void )
 			dsp_late_done(); \
 	}
 
+/* Most of what sound drivers write is there already.  That is nothing for the DSP,
+ * so it stays behind if it is.  What is due up to then is counted as at the end of a
+ * line, as it reads the RAM before what the SPC700 writes to that later.  0 if it has
+ * to run. */
+static S9X_NOINLINE_HOT int dsp_stay( int time )
+{
+	const int late = dsp_late.count;
+	int due        = time - m.dsp_time;
+
+	if ( due < 0 )
+		return 1;
+	due = due / CLOCKS_PER_SAMPLE + 1;
+	return due <= late || (due < DSP_LATE_MAX && dsp_late_add( due - late ));
+}
+
+/* ENVX, OUTX and ENDX are what the DSP writes itself.  Any write clears ENDX. */
+#define DSP_OWN( reg )	(((reg) & 0x0E) == V_ENVX || (reg) == R_ENDX)
+
+#define DSP_SAME( reg, data ) \
+	((reg) > 0x7F || (dsp_m.regs [reg] == (data) && !DSP_OWN( reg ) && ((reg) != R_KON || dsp_m.new_kon == (data))))
+
 static INLINE void spc_dsp_write( const uint8_t data )
 {
 	uint_fast8_t addr;
@@ -2864,6 +2885,28 @@ static INLINE void spc_dsp_write( const uint8_t data )
 			break;
 	}
 	/* dprintf( "SPC wrote to DSP register > $7F\n" ); */
+}
+
+/* The SPC700 writes to a register of the DSP, and reads one. */
+#define DSP_WRITE( time, data ) \
+{ \
+	const int dsp_reg = m.smp_regs[0][R_DSPADDR]; \
+	if ( !dsp_late.count || !DSP_SAME( dsp_reg, (uint8_t) (data) ) || !dsp_stay( (time) - reg_times [dsp_reg] ) ) \
+	{ \
+		RUN_DSP( time, reg_times [dsp_reg] ); \
+		if ( dsp_reg <= 0x7F ) \
+			spc_dsp_write( (uint8_t) (data) ); \
+	} \
+}
+
+#define DSP_READ( time, out ) \
+{ \
+	const int dsp_reg = m.smp_regs[0][R_DSPADDR] & 0x7F; \
+	if ( !dsp_late.count || DSP_OWN( dsp_reg ) || !dsp_stay( (time) - reg_times [dsp_reg] ) ) \
+	{ \
+		RUN_DSP( time, reg_times [dsp_reg] ); \
+	} \
+	out = dsp_m.regs [dsp_reg]; /* 0xF3 */ \
 }
 
 
@@ -2989,9 +3032,7 @@ static void spc_cpu_write_io( unsigned data, uint16_t addr, int32_t time )
 		{
 			if ( reg == R_DSPDATA ) /* 99% */
 			{
-				RUN_DSP(time, reg_times [m.smp_regs[0][R_DSPADDR]] );
-				if (m.smp_regs[0][R_DSPADDR] <= 0x7F )
-					spc_dsp_write( data );
+				DSP_WRITE( time, data )
 			}
 			else
 				spc_cpu_write_smp_reg_( data, time, reg);
@@ -3082,9 +3123,7 @@ static int spc_cpu_read_io ( uint16_t addr, int32_t time )
 			result = m.smp_regs[0][R_DSPADDR];
 			if ( (uint32_t) reg_tmp == 1 )
 			{
-				RUN_DSP( time, reg_times [m.smp_regs[0][R_DSPADDR] & 0x7F] );
-
-				result = dsp_m.regs[m.smp_regs[0][R_DSPADDR] & 0x7F]; /* 0xF3 */
+				DSP_READ( time, result )
 			}
 		}
 	}
@@ -3156,8 +3195,7 @@ static INLINE int spc_cpu_read_fn( uint16_t addr, int32_t time )
 				out = m.smp_regs[0][R_DSPADDR]; \
 				if ( (unsigned) reg == 1 ) \
 				{ \
-					RUN_DSP( adj_time, reg_times [m.smp_regs[0][R_DSPADDR] & 0x7F] ); \
-					out = dsp_m.regs[m.smp_regs[0][R_DSPADDR] & 0x7F ]; /* 0xF3 */ \
+					DSP_READ( adj_time, out ) \
 				} \
 			} \
 		} \
@@ -3368,9 +3406,7 @@ loop:
 						  {
 							  if ( i == R_DSPDATA ) /* 99% */
 							  {
-								  RUN_DSP(rel_time, reg_times [m.smp_regs[0][R_DSPADDR]] );
-								  if (m.smp_regs[0][R_DSPADDR] <= 0x7F )
-									  spc_dsp_write( data );
+								  DSP_WRITE( rel_time, data )
 							  }
 							  else
 								  spc_cpu_write_smp_reg_( data, rel_time, i);
@@ -3392,9 +3428,7 @@ loop:
 
 						  if ( sel == 1 ) /* 51% $F3 */
 						  {
-							  RUN_DSP(rel_time, reg_times [m.smp_regs[0][R_DSPADDR]] );
-							  if (m.smp_regs[0][R_DSPADDR] <= 0x7F )
-								  spc_dsp_write( a );
+							  DSP_WRITE( rel_time, a )
 						  }
 						  else if ( sel > 1 ) /* 1% not $F2 or $F3 */
 							  spc_cpu_write_smp_reg_( a, rel_time, i );
@@ -4803,6 +4837,13 @@ static void spc_end_line( void )
 	{
 		int due = (-MAX_REG_TIME - m.dsp_time) / CLOCKS_PER_SAMPLE + 1;
 
+		if ( due <= dsp_late.count )
+		{
+			/* A write in this line has counted them, which can be one more. */
+			if ( !DSP_LATE_CODE( m.cpu_regs.pc ) )
+				dsp_catch_up();
+			return;
+		}
 		if ( due < DSP_LATE_MAX && dsp_late.pause <= 0 )
 		{
 			/* What it reads is marked for as long as it is behind. */

@@ -218,6 +218,11 @@ check bounds before the access rather than after it.
 
 ## Sound
 
+- **A write of what a register of the DSP has already is no write**
+  (`dsp_stay`). Nearly all that sound drivers write is that, and each
+  would cut what the DSP does at once. `DSP_OWN` has the registers for
+  which it does not hold. The samples up to then are counted all the same:
+  the DSP reads RAM as it was at that time.
 - **`dsp_run` works on whole samples.** Nothing outside it runs in between,
   so what a voice passes on is kept in locals and only written back at the
   end, where save states look for it. The order of its RAM reads and
