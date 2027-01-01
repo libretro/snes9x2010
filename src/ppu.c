@@ -2671,18 +2671,30 @@ static void S9xComputeClipWindows (void)
 	}
 }
 
-/* Each pixel of the first rows of a field factor times */
+/* Each pixel of the first rows of a field factor times, which is 2 or 4.  The row is
+ * put aside first, so that a compiler can do several at once. */
 static void S9xWidenRows (uint16_t *row, uint32_t rows, int factor)
 {
+	uint16_t	from[SNES_WIDTH];
+	int	x;
+
 	for (; rows; rows--, row += GFX.PPL)
 	{
-		const uint16_t *p = row + 255;
-		uint16_t       *q = row + 256 * factor - 1;
-		int             x, i;
-
-		for (x = 255; x >= 0; x--, p--)
-			for (i = 0; i < factor; i++, q--)
-				*q = *p;
+		memcpy(from, row, sizeof(from));
+		if (factor == 2)
+			for (x = 0; x < SNES_WIDTH; x++)
+			{
+				row[2 * x]     = from[x];
+				row[2 * x + 1] = from[x];
+			}
+		else
+			for (x = 0; x < SNES_WIDTH; x++)
+			{
+				row[4 * x]     = from[x];
+				row[4 * x + 1] = from[x];
+				row[4 * x + 2] = from[x];
+				row[4 * x + 3] = from[x];
+			}
 	}
 }
 

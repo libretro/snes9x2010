@@ -368,69 +368,6 @@ static INLINE __m128i tile_select_sub_or_fixed_sse2(__m128i sd_byte_lo,
                         _mm_andnot_si128(bit16, vFixed));
 }
 
-/* 2x1 helper: from 8 contiguous u16s [v0..v7], produce an 8-u16 register
- * where each EVEN-position value is duplicated into both halves of its
- * 32-bit pair: result = [v0, v0, v2, v2, v4, v4, v6, v6].
- *
- * Used to broadcast a "per source pixel" lookup (SubScreen, SubZBuffer
- * as u16) into the dest-aligned 8-pixel layout for Normal2x1 paths. */
-static INLINE __m128i tile_broadcast_even_u16_sse2(__m128i v)
-{
-    /* Per 32-bit lane: keep low u16, replicate it into high u16. */
-    const __m128i lo_mask_32 = _mm_set1_epi32(0x0000FFFF);
-    __m128i lo = _mm_and_si128(v, lo_mask_32);
-    return _mm_or_si128(lo, _mm_slli_epi32(lo, 16));
-}
-
-/* 2x1 helper: from 8 contiguous u8s [b0..b7] loaded into low 8 bytes of
- * an __m128i, return a 16-bit-lane mask where each lane spans the byte
- * pair (2i, 2i+1) and is FFFF iff b[2i] == 0. Used as the Z-test mask
- * for Normal2x1 backdrop paths.
- *
- * Same value works as an 8-byte store mask (since each 16-bit lane
- * covers 2 bytes with the same FFFF/0000 value). */
-static INLINE __m128i tile_z2x1_mask_sse2(__m128i db8)
-{
-    const __m128i mLowByte = _mm_set1_epi16(0x00FF);
-    __m128i db_even = _mm_and_si128(db8, mLowByte);
-    return _mm_cmpeq_epi16(db_even, _mm_setzero_si128());
-}
-
-/* 2x1 helper: build the per-pair SubZBuffer-bit-5 select mask from an
- * 8-byte SDB load. The 8 SubZBuffer bytes hold values at byte
- * positions 0..7; the scalar 2x1 path reads only positions 0, 2, 4,
- * 6 for the 4 source pixels of a batch. The select mask must cover
- * BOTH dest u16 lanes (2i, 2i+1) of source pixel i with the same
- * FFFF/0000 value derived from SDB[2i] & 0x20.
- *
- * Treat the 8-byte SDB load as four meaningful 16-bit byte pairs in
- * the low half; AND with 0x00FF isolates the even (source-aligned)
- * byte into the low byte of each lane; AND with 0x0020 then cmpeq
- * against 0x0020 yields a 4-lane mask; unpacklo_epi16 duplicates
- * each of the 4 source masks into adjacent lane pairs, giving the
- * correct 8-lane per-pair mask.
- *
- * The previous landed version used tile_broadcast_even_u16_sse2 on
- * the masked SDB load. That helper broadcasts even-INDEXED u16 lanes
- * (correct for the SubScreen path where the data is u16-aligned in
- * memory), but for SubZBuffer the source-aligned values are at every
- * other BYTE — packed into the low byte of each u16 lane after the
- * 0x00FF mask. Broadcasting at u16-lane granularity then dropped
- * lanes 1 and 3 (which held SDB[2] and SDB[6]), producing wrong
- * select results for those two source pixels of every 4-pixel batch
- * in the Normal2x1 color-math variants. The bug was latent because
- * Normal2x1 + backdrop color math only fires in HiRes Mode 5/6 or
- * HD Mode 7 with backdrop CGADSUB enabled — combinations not
- * exercised by the regression corpus when the original patch landed. */
-static INLINE __m128i tile_z2x1_sd_select_mask_sse2(__m128i sdb_loaded)
-{
-    const __m128i mLowByte = _mm_set1_epi16(0x00FF);
-    const __m128i v20      = _mm_set1_epi16(0x0020);
-    __m128i masked = _mm_and_si128(sdb_loaded, mLowByte);
-    __m128i pair   = _mm_cmpeq_epi16(_mm_and_si128(masked, v20), v20);
-    return _mm_unpacklo_epi16(pair, pair);
-}
-
 #endif /* TILE_HAVE_SSE2 */
 
 #if defined(TILE_HAVE_NEON)
@@ -557,50 +494,6 @@ static INLINE uint16x8_t tile_select_sub_or_fixed_neon(uint8x8_t sd_byte_lo,
     uint16x8_t bit16 = vreinterpretq_u16_u8(tile_neon_dup_each_byte(bit8));
     return vorrq_u16(vandq_u16(bit16, vSub),
                      vandq_u16(vmvnq_u16(bit16), vFixed));
-}
-
-/* 2x1 helper: from 8 contiguous u16s [v0..v7], produce
- * [v0, v0, v2, v2, v4, v4, v6, v6] for SubScreen broadcast. */
-static INLINE uint16x8_t tile_broadcast_even_u16_neon(uint16x8_t v)
-{
-    const uint32x4_t lo_mask_32 = vdupq_n_u32(0x0000FFFFu);
-    uint32x4_t v32 = vreinterpretq_u32_u16(v);
-    uint32x4_t lo  = vandq_u32(v32, lo_mask_32);
-    uint32x4_t dup = vorrq_u32(lo, vshlq_n_u32(lo, 16));
-    return vreinterpretq_u16_u32(dup);
-}
-
-/* 2x1 helper: Normal2x1 Z-test mask from an 8-byte DB load. Reinterpret
- * the 8 bytes as four u16 byte pairs in the low half; cmpeq the
- * even-position byte (low byte of each lane after 0x00FF mask)
- * against zero. Returns a 4-lane half-register; the same value
- * naturally covers both bytes of each pair for the byte-wide DB
- * store and is widened by tile_z2x1_mask_widen_neon for the pixel
- * store. */
-static INLINE uint16x4_t tile_z2x1_mask_neon(uint8x8_t db8)
-{
-    uint16x4_t pair = vreinterpret_u16_u8(db8);
-    uint16x4_t even = vand_u16(pair, vdup_n_u16(0x00FF));
-    return vceq_u16(even, vdup_n_u16(0));
-}
-
-static INLINE uint16x8_t tile_z2x1_mask_widen_neon(uint16x4_t mask4)
-{
-    uint16x4x2_t z = vzip_u16(mask4, mask4);
-    return vcombine_u16(z.val[0], z.val[1]);
-}
-
-/* 2x1 helper: per-pair SD select mask from an 8-byte SDB load. Same
- * shape and rationale as tile_z2x1_sd_select_mask_sse2 - cmpeq at
- * u16-lane granularity, then double via vzip_u16. */
-static INLINE uint16x8_t tile_z2x1_sd_select_mask_neon(uint8x8_t sdb8)
-{
-    uint16x4_t pair = vreinterpret_u16_u8(sdb8);
-    uint16x4_t even = vand_u16(pair, vdup_n_u16(0x00FF));
-    uint16x4_t bit4 = vceq_u16(vand_u16(even, vdup_n_u16(0x0020)),
-                               vdup_n_u16(0x0020));
-    uint16x4x2_t z = vzip_u16(bit4, bit4);
-    return vcombine_u16(z.val[0], z.val[1]);
 }
 
 #endif /* TILE_HAVE_NEON */
@@ -5170,9 +5063,9 @@ static void (*Renderers_DrawMosaicPixel16HiresInterlace[9]) (uint32_t, uint32_t,
  * 4x, or 2x-hires). N is unparenthesized inside the body to match
  * the original DRAW_PIXEL_* substitution semantics. */
 
-/* Normal1x1: writes one pixel at Offset + N. */
-#define BACKDROP_PIXEL_N1x1(N, MATH_SELECTOR, MATH_OP) \
-    if (1 > GFX.DB[Offset + N] && (1)) \
+/* Normal1x1: writes one pixel at Offset + N.  M is there for TILE_BY_MATH. */
+#define BACKDROP_PIXEL_N1x1(N, M, MATH_SELECTOR, MATH_OP) \
+    if (1 > GFX.DB[Offset + N] && (M)) \
     { \
         GFX.S[Offset + N] = MATH_SELECTOR(MATH_OP, \
             GFX.ScreenColors[0], \
@@ -5182,8 +5075,8 @@ static void (*Renderers_DrawMosaicPixel16HiresInterlace[9]) (uint32_t, uint32_t,
     }
 
 /* Normal2x1: writes two adjacent pixels at Offset + 2*N and +2*N+1. */
-#define BACKDROP_PIXEL_N2x1(N, MATH_SELECTOR, MATH_OP) \
-    if (1 > GFX.DB[Offset + 2 * N] && (1)) \
+#define BACKDROP_PIXEL_N2x1(N, M, MATH_SELECTOR, MATH_OP) \
+    if (1 > GFX.DB[Offset + 2 * N] && (M)) \
     { \
         GFX.S[Offset + 2 * N] = GFX.S[Offset + 2 * N + 1] = MATH_SELECTOR(MATH_OP, \
             GFX.ScreenColors[0], \
@@ -5193,7 +5086,6 @@ static void (*Renderers_DrawMosaicPixel16HiresInterlace[9]) (uint32_t, uint32_t,
     }
 
 /* Normal4x1: writes four adjacent pixels at Offset + 4*N..+4*N+3. */
-/* M is there for TILE_BY_MATH */
 #define BACKDROP_PIXEL_N4x1(N, M, MATH_SELECTOR, MATH_OP) \
     if (1 > GFX.DB[Offset + 4 * N] && (M)) \
     { \
@@ -5210,8 +5102,8 @@ static void (*Renderers_DrawMosaicPixel16HiresInterlace[9]) (uint32_t, uint32_t,
 /* Same anomie placement as DRAW_PIXEL_H2x1; N here is the absolute x in
  * the line, so OffsetInLine is not needed: the edge subpixels are x == 0
  * (and RealPPL/2 on the interleaved pair) and the last column. */
-#define BACKDROP_PIXEL_H2x1(N, MATH_SELECTOR, MATH_OP) \
-    if (1 > GFX.DB[Offset + 2 * N]) \
+#define BACKDROP_PIXEL_H2x1(N, M, MATH_SELECTOR, MATH_OP) \
+    if (1 > GFX.DB[Offset + 2 * N] && (M)) \
     { \
         GFX.S[Offset + 2 * N + 1] = MATH_SELECTOR(MATH_OP, \
             GFX.ScreenColors[0], \
@@ -5242,722 +5134,172 @@ static void (*Renderers_DrawMosaicPixel16HiresInterlace[9]) (uint32_t, uint32_t,
  * Normal2x1, Normal4x1, Hires). 4 NAME2 x 7 math = 28 functions
  * plus 4 dispatch arrays. */
 
-/* DrawBackdrop16 NAME2 = Normal1x1: 7 math variants. */
-static void DrawBackdrop16_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
+/* Sixteen pixels of a backdrop at a time, and nothing to do for those where all are
+ * drawn.  This is with the same colour for all of them. */
+static void tile_backdrop_flat (uint32_t Offset, uint32_t Left, uint32_t Right, uint16_t color)
 {
-    uint32_t l, x;
-    uint16_t fill_color;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    fill_color = GFX.ScreenColors[0];
+	uint32_t	Line = S9xCurRenderRegs->StartY, x;
+
+	for (; Line <= S9xCurRenderRegs->EndY; Line++, Offset += S9xCurRenderRegs->PPL)
+	{
+		x = Left;
 #if defined(TILE_HAVE_SSE2)
-    /* Backdrop NOMATH inner loop:
-     *   if (1 > DB[N]) { S[N] = ScreenColors[0]; DB[N] = 1; }
-     * which is "fill pixel where Z buffer is still zero". DB is u8,
-     * S is u16, both contiguous on the row, no palette gather, no
-     * color math. pcmpeqb on DB gives the write mask, and
-     * taking it (-1) away from DB the 1 to store there. */
-    {
-        const __m128i vColor = _mm_set1_epi16((short) fill_color);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            /* Sixteen at a time, and nothing to do where all are drawn */
-            for (; x + 16 <= Right; x += 16)
-            {
-                uint16_t *s   = GFX.S + Offset + x;
-                __m128i db    = _mm_loadu_si128((const __m128i *)(GFX.DB + Offset + x));
-                __m128i mask8 = _mm_cmpeq_epi8(db, _mm_setzero_si128());
-                int     todo  = _mm_movemask_epi8(mask8);
+		{
+			const __m128i	c = _mm_set1_epi16((short) color);
 
-                if (!todo)
-                    continue;
-                _mm_storeu_si128((__m128i *)(GFX.DB + Offset + x), _mm_sub_epi8(db, mask8));
-                if (todo != 0xffff)
-                {
-                    __m128i lo = _mm_unpacklo_epi8(mask8, mask8);
-                    __m128i hi = _mm_unpackhi_epi8(mask8, mask8);
-                    __m128i s0 = _mm_loadu_si128((const __m128i *) s);
-                    __m128i s1 = _mm_loadu_si128((const __m128i *) (s + 8));
+			for (; x + 16 <= Right; x += 16)
+			{
+				__m128i	*to = (__m128i *) (GFX.S + Offset + x);
+				const __m128i	was = _mm_loadu_si128((const __m128i *) (GFX.DB + Offset + x));
+				const __m128i	m = _mm_cmpeq_epi8(was, _mm_setzero_si128());
+				const int	todo = _mm_movemask_epi8(m);
 
-                    _mm_storeu_si128((__m128i *) s,       _mm_or_si128(_mm_and_si128(lo, vColor), _mm_andnot_si128(lo, s0)));
-                    _mm_storeu_si128((__m128i *) (s + 8), _mm_or_si128(_mm_and_si128(hi, vColor), _mm_andnot_si128(hi, s1)));
-                }
-                else
-                {
-                    _mm_storeu_si128((__m128i *) s,       vColor);
-                    _mm_storeu_si128((__m128i *) (s + 8), vColor);
-                }
-            }
-            /* Clip windows can leave a few. */
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, NOMATH, ADD)
-        }
-    }
+				if (!todo)
+					continue;
+				_mm_storeu_si128((__m128i *) (GFX.DB + Offset + x), _mm_sub_epi8(was, m));
+				if (todo != 0xffff)
+				{
+					_mm_storeu_si128(to,     tile_pick_sse2(_mm_unpacklo_epi8(m, m), c, _mm_loadu_si128(to)));
+					_mm_storeu_si128(to + 1, tile_pick_sse2(_mm_unpackhi_epi8(m, m), c, _mm_loadu_si128(to + 1)));
+				}
+				else
+				{
+					_mm_storeu_si128(to,     c);
+					_mm_storeu_si128(to + 1, c);
+				}
+			}
+		}
 #elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vColor = vdupq_n_u16(fill_color);
-        const uint8x8_t  vOne8  = vdup_n_u8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 8 <= Right; x += 8)
-            {
-                uint8_t  *db_ptr = GFX.DB + Offset + x;
-                uint16_t *s_ptr  = GFX.S  + Offset + x;
-                uint8x8_t  db    = vld1_u8(db_ptr);
-                uint8x8_t  mask8 = vceq_u8(db, vdup_n_u8(0));
-                uint8x8_t  newdb = vbsl_u8(mask8, vOne8, db);
-                vst1_u8(db_ptr, newdb);
-                uint16x8_t mask16 = vreinterpretq_u16_u8(tile_neon_dup_each_byte(mask8));
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, vColor, sOld);
-                vst1q_u16(s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, NOMATH, ADD)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N1x1(x, NOMATH, ADD)
-    }
+		{
+			const uint16x8_t	c = vdupq_n_u16(color);
+
+			for (; x + 16 <= Right; x += 16)
+			{
+				uint16_t	*to = GFX.S + Offset + x;
+				const uint8x16_t	was = vld1q_u8(GFX.DB + Offset + x);
+				const uint8x16_t	m = vceqq_u8(was, vdupq_n_u8(0));
+
+				if (!tile_any_neon(vorr_u8(vget_low_u8(m), vget_high_u8(m))))
+					continue;
+				vst1q_u8(GFX.DB + Offset + x, vsubq_u8(was, m));
+				vst1q_u16(to,     vbslq_u16(tile_wide_neon(vget_low_u8(m)),  c, vld1q_u16(to)));
+				vst1q_u16(to + 8, vbslq_u16(tile_wide_neon(vget_high_u8(m)), c, vld1q_u16(to + 8)));
+			}
+		}
 #endif
-    (void) fill_color;
+		/* Clip windows can leave a few. */
+		for (; x < Right; x++)
+			if (!GFX.DB[Offset + x])
+			{
+				GFX.S[Offset + x]  = color;
+				GFX.DB[Offset + x] = 1;
+			}
+	}
 }
 
-static void DrawBackdrop16Add_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
+/* DrawBackdrop16 NAME2 = Normal1x1, for each kind of math */
+static S9X_ALWAYS_INLINE void tile_backdrop (uint32_t Offset, uint32_t Left, uint32_t Right, const int math)
 {
-    uint32_t l, x;
-    uint16_t main_color, fixed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
+	uint32_t	Line = S9xCurRenderRegs->StartY, x;
+	uint16_t	color;
+
+	GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
+	color = GFX.ScreenColors[0];
+	if (math == MATH_NONE)
+	{
+		tile_backdrop_flat(Offset, Left, Right, color);
+		return;
+	}
+	if (math == MATH_ADDF12 || math == MATH_SUBF12)
+	{
+		/* the subscreen does not count */
+		tile_backdrop_flat(Offset, Left, Right, (uint16_t) ((math == MATH_ADDF12) ? MATHF1_2(ADD, color, 0, 0) : MATHF1_2(SUB, color, 0, 0)));
+		return;
+	}
+	if ((math == MATH_SUB || math == MATH_SUBS12) && !color)
+	{
+		/* there is nothing to take away from black */
+		tile_backdrop_flat(Offset, Left, Right, 0);
+		return;
+	}
+	for (; Line <= S9xCurRenderRegs->EndY; Line++, Offset += S9xCurRenderRegs->PPL)
+	{
+		x = Left;
 #if defined(TILE_HAVE_SSE2)
-    /* REGMATH ADD scalar body:
-     *   if (DB[N] == 0) {
-     *       sd = SubZBuffer[N];
-     *       operand = (sd & 0x20) ? SubScreen[N] : FixedColour;
-     *       S[N] = COLOR_ADD(main_color, operand);
-     *       DB[N] = 1;
-     *   }
-     * SSE2 processes 16 pixels per pass: Z-mask, per-pixel select Sub
-     * vs Fixed, per-channel saturating add via the helper (no LUT). */
-    {
-        const __m128i vMain  = _mm_set1_epi16((short) main_color);
-        const __m128i vFixed = _mm_set1_epi16((short) fixed);
-        const __m128i vFlat  = tile_color_add_sse2(vMain, vFixed);
-        const __m128i v20    = _mm_set1_epi8(0x20);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 16 <= Right; x += 16)
-            {
-                uint16_t *s   = GFX.S + Offset + x;
-                const uint16_t *sub = GFX.SubScreen + Offset + x;
-                __m128i db    = _mm_loadu_si128((const __m128i *)(GFX.DB + Offset + x));
-                __m128i mask8 = _mm_cmpeq_epi8(db, _mm_setzero_si128());
-                __m128i sd, bit, m, pix;
+		{
+			const __m128i	none = _mm_setzero_si128(), v20 = _mm_set1_epi8(0x20);
+			const __m128i	c    = _mm_set1_epi16((short) color);
+			/* where the subscreen has nothing */
+			const __m128i	flat = tile_math_sse2(c, none, none, math);
 
-                if (!_mm_movemask_epi8(mask8))
-                    continue;
-                _mm_storeu_si128((__m128i *)(GFX.DB + Offset + x), _mm_sub_epi8(db, mask8));
+			for (; x + 16 <= Right; x += 16)
+			{
+				uint16_t	*to = GFX.S + Offset + x;
+				const __m128i	was = _mm_loadu_si128((const __m128i *) (GFX.DB + Offset + x));
+				const __m128i	m = _mm_cmpeq_epi8(was, none);
+				const int	todo = _mm_movemask_epi8(m);
+				__m128i	a = flat, b = flat, there;
 
-                /* Nothing on the subscreen here: one colour */
-                sd  = _mm_loadu_si128((const __m128i *)(GFX.SubZBuffer + Offset + x));
-                bit = _mm_cmpeq_epi8(_mm_and_si128(sd, v20), v20);
-                if (!_mm_movemask_epi8(_mm_and_si128(bit, mask8)))
-                {
-                    m   = _mm_unpacklo_epi8(mask8, mask8);
-                    pix = _mm_loadu_si128((const __m128i *) s);
-                    _mm_storeu_si128((__m128i *) s, _mm_or_si128(_mm_and_si128(m, vFlat), _mm_andnot_si128(m, pix)));
-                    m   = _mm_unpackhi_epi8(mask8, mask8);
-                    pix = _mm_loadu_si128((const __m128i *) (s + 8));
-                    _mm_storeu_si128((__m128i *) (s + 8), _mm_or_si128(_mm_and_si128(m, vFlat), _mm_andnot_si128(m, pix)));
-                    continue;
-                }
+				if (!todo)
+					continue;
+				_mm_storeu_si128((__m128i *) (GFX.DB + Offset + x), _mm_sub_epi8(was, m));
+				there = _mm_loadu_si128((const __m128i *) (GFX.SubZBuffer + Offset + x));
+				if (todo & _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(there, v20), v20)))
+				{
+					const uint16_t	*with = GFX.SubScreen + Offset + x;
 
-                pix = tile_color_add_sse2(vMain, tile_select_sub_or_fixed_sse2(sd, _mm_loadu_si128((const __m128i *) sub), vFixed));
-                m   = _mm_unpacklo_epi8(mask8, mask8);
-                _mm_storeu_si128((__m128i *) s, _mm_or_si128(_mm_and_si128(m, pix),
-                        _mm_andnot_si128(m, _mm_loadu_si128((const __m128i *) s))));
-                pix = tile_color_add_sse2(vMain, tile_select_sub_or_fixed_sse2(_mm_unpackhi_epi64(sd, sd),
-                        _mm_loadu_si128((const __m128i *) (sub + 8)), vFixed));
-                m   = _mm_unpackhi_epi8(mask8, mask8);
-                _mm_storeu_si128((__m128i *) (s + 8), _mm_or_si128(_mm_and_si128(m, pix),
-                        _mm_andnot_si128(m, _mm_loadu_si128((const __m128i *) (s + 8)))));
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, REGMATH, ADD)
-        }
-    }
+					a = tile_math_sse2(c, there, _mm_loadu_si128((const __m128i *) with), math);
+					b = tile_math_sse2(c, _mm_unpackhi_epi64(there, there), _mm_loadu_si128((const __m128i *) (with + 8)), math);
+				}
+				if (todo != 0xffff)
+				{
+					a = tile_pick_sse2(_mm_unpacklo_epi8(m, m), a, _mm_loadu_si128((const __m128i *) to));
+					b = tile_pick_sse2(_mm_unpackhi_epi8(m, m), b, _mm_loadu_si128((const __m128i *) (to + 8)));
+				}
+				_mm_storeu_si128((__m128i *) to, a);
+				_mm_storeu_si128((__m128i *) (to + 8), b);
+			}
+		}
 #elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vMain  = vdupq_n_u16(main_color);
-        const uint16x8_t vFixed = vdupq_n_u16(fixed);
-        const uint8x8_t  vOne8  = vdup_n_u8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 8 <= Right; x += 8)
-            {
-                uint8_t  *db_ptr  = GFX.DB + Offset + x;
-                uint8_t  *sdb_ptr = GFX.SubZBuffer + Offset + x;
-                uint16_t *s_ptr   = GFX.S  + Offset + x;
-                uint16_t *sub_ptr = GFX.SubScreen + Offset + x;
-                uint8x8_t  db    = vld1_u8(db_ptr);
-                uint8x8_t  mask8 = vceq_u8(db, vdup_n_u8(0));
+		{
+			const uint16x8_t	c = vdupq_n_u16(color);
 
-                uint8x8_t  sd      = vld1_u8(sdb_ptr);
-                uint16x8_t vSub    = vld1q_u16(sub_ptr);
-                uint16x8_t operand = tile_select_sub_or_fixed_neon(sd, vSub, vFixed);
-                uint16x8_t pix     = tile_color_add_neon(vMain, operand);
+			for (; x + 8 <= Right; x += 8)
+			{
+				uint16_t	*to = GFX.S + Offset + x;
+				const uint8x8_t	was = vld1_u8(GFX.DB + Offset + x);
+				const uint8x8_t	m   = vceq_u8(was, vdup_n_u8(0));
 
-                uint16x8_t mask16 = vreinterpretq_u16_u8(tile_neon_dup_each_byte(mask8));
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, pix, sOld);
-                vst1q_u16(s_ptr, sNew);
-                uint8x8_t  newdb = vbsl_u8(mask8, vOne8, db);
-                vst1_u8(db_ptr, newdb);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, REGMATH, ADD)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N1x1(x, REGMATH, ADD)
-    }
+				if (!tile_any_neon(m))
+					continue;
+				vst1_u8(GFX.DB + Offset + x, vsub_u8(was, m));
+				vst1q_u16(to, vbslq_u16(tile_wide_neon(m),
+					tile_math_neon(c, vld1_u8(GFX.SubZBuffer + Offset + x), vld1q_u16(GFX.SubScreen + Offset + x), math), vld1q_u16(to)));
+			}
+		}
 #endif
-    (void) main_color; (void) fixed;
+		/* Clip windows can leave a few. */
+		for (; x < Right; x++)
+			TILE_BY_MATH(BACKDROP_PIXEL_N1x1, x, 1)
+	}
 }
 
-static void DrawBackdrop16AddBrightness_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    /* Scalar only: the SSE2 backdrop kernel implements the plain
-     * saturating ADD and cannot express the brightness cap. This
-     * path only runs with color math at S9xCurRenderRegs->Brightness < 15. */
-    uint32_t l, x;
-    uint16_t main_color, fixed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N1x1(x, REGMATH, ADD_BRIGHTNESS)
-    }
-    (void) main_color; (void) fixed;
+#define BACKDROP_1X1(NAME, MATH) \
+static void NAME (uint32_t Offset, uint32_t Left, uint32_t Right) \
+{ \
+	tile_backdrop(Offset, Left, Right, MATH); \
 }
 
-static void DrawBackdrop16AddF1_2_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    uint16_t main_color, fixed, computed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-    /* MATHF1_2 fixed-color path: both operands (Main and FixedColour)
-     * are loop-invariant within this function, so the math result is
-     * a single constant for the entire fill. ClipColors selects
-     * between the half-intensity and full-intensity form. */
-    if (GFX.ClipColors)
-    {
-        unsigned r = ((main_color >> 11) & 0x1F) + ((fixed >> 11) & 0x1F);
-        unsigned g = ((main_color >>  5) & 0x3F) + ((fixed >>  5) & 0x3F);
-        unsigned b =  (main_color        & 0x1F) +  (fixed        & 0x1F);
-        if (r > 0x1F) r = 0x1F;
-        if (g > 0x3F) g = 0x3F;
-        if (b > 0x1F) b = 0x1F;
-        computed = (uint16_t) ((r << 11) | (g << 5) | b);
-    }
-    else
-    {
-        computed = (uint16_t) (((((main_color & 0xF7DE) + (fixed & 0xF7DE)) >> 1)
-                                + (main_color & fixed & 0x0821)) | ALPHA_BITS_MASK);
-    }
-#if defined(TILE_HAVE_SSE2)
-    {
-        const __m128i vCol  = _mm_set1_epi16((short) computed);
-        const __m128i vOne8 = _mm_set1_epi8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 8 <= Right; x += 8)
-            {
-                __m128i db = _mm_loadl_epi64((const __m128i *)(GFX.DB + Offset + x));
-                __m128i mask8 = _mm_cmpeq_epi8(db, _mm_setzero_si128());
-                __m128i newdb = _mm_or_si128(_mm_and_si128(mask8, vOne8),
-                                             _mm_andnot_si128(mask8, db));
-                _mm_storel_epi64((__m128i *)(GFX.DB + Offset + x), newdb);
-                __m128i mask16 = _mm_unpacklo_epi8(mask8, mask8);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)(GFX.S + Offset + x));
-                __m128i sNew = _mm_or_si128(_mm_and_si128(mask16, vCol),
-                                            _mm_andnot_si128(mask16, sOld));
-                _mm_storeu_si128((__m128i *)(GFX.S + Offset + x), sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, MATHF1_2, ADD)
-        }
-    }
-#elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vCol  = vdupq_n_u16(computed);
-        const uint8x8_t  vOne8 = vdup_n_u8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 8 <= Right; x += 8)
-            {
-                uint8_t  *db_ptr = GFX.DB + Offset + x;
-                uint16_t *s_ptr  = GFX.S  + Offset + x;
-                uint8x8_t  db    = vld1_u8(db_ptr);
-                uint8x8_t  mask8 = vceq_u8(db, vdup_n_u8(0));
-                uint8x8_t  newdb = vbsl_u8(mask8, vOne8, db);
-                vst1_u8(db_ptr, newdb);
-                uint16x8_t mask16 = vreinterpretq_u16_u8(tile_neon_dup_each_byte(mask8));
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, vCol, sOld);
-                vst1q_u16(s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, MATHF1_2, ADD)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N1x1(x, MATHF1_2, ADD)
-    }
-#endif
-    (void) main_color; (void) fixed; (void) computed;
-}
-
-static void DrawBackdrop16AddS1_2_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    uint16_t main_color, fixed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-#if defined(TILE_HAVE_SSE2)
-    /* MATHS1_2 ADD scalar:
-     *   ClipColors=true:  REGMATH ADD  -> COLOR_ADD(Main, sub_or_fixed)
-     *   ClipColors=false: per-pixel    -> (sd&0x20 ? COLOR_ADD1_2(Main, Sub)
-     *                                              : COLOR_ADD(Main, FixedColour))
-     * ClipColors is loop-invariant so we branch outside the loop. */
-    {
-        const __m128i vMain  = _mm_set1_epi16((short) main_color);
-        const __m128i vFixed = _mm_set1_epi16((short) fixed);
-        const __m128i vOne8  = _mm_set1_epi8(1);
-        const __m128i v20    = _mm_set1_epi8(0x20);
-        const uint8_t clip   = GFX.ClipColors;
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 8 <= Right; x += 8)
-            {
-                __m128i db = _mm_loadl_epi64((const __m128i *)(GFX.DB + Offset + x));
-                __m128i zmask8 = _mm_cmpeq_epi8(db, _mm_setzero_si128());
-                if (_mm_movemask_epi8(zmask8) == 0) continue;
-
-                __m128i sd = _mm_loadl_epi64((const __m128i *)(GFX.SubZBuffer + Offset + x));
-                __m128i sd8 = _mm_cmpeq_epi8(_mm_and_si128(sd, v20), v20);
-                __m128i sd16 = _mm_unpacklo_epi8(sd8, sd8);
-                __m128i vSub = _mm_loadu_si128((const __m128i *)(GFX.SubScreen + Offset + x));
-
-                __m128i pix;
-                if (clip)
-                {
-                    __m128i operand = _mm_or_si128(_mm_and_si128(sd16, vSub),
-                                                   _mm_andnot_si128(sd16, vFixed));
-                    pix = tile_color_add_sse2(vMain, operand);
-                }
-                else
-                {
-                    __m128i half = tile_color_add_half_sse2(vMain, vSub);
-                    __m128i full = tile_color_add_sse2(vMain, vFixed);
-                    pix = _mm_or_si128(_mm_and_si128(sd16, half),
-                                       _mm_andnot_si128(sd16, full));
-                }
-
-                __m128i zmask16 = _mm_unpacklo_epi8(zmask8, zmask8);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)(GFX.S + Offset + x));
-                __m128i sNew = _mm_or_si128(_mm_and_si128(zmask16, pix),
-                                            _mm_andnot_si128(zmask16, sOld));
-                _mm_storeu_si128((__m128i *)(GFX.S + Offset + x), sNew);
-                __m128i newdb = _mm_or_si128(_mm_and_si128(zmask8, vOne8),
-                                             _mm_andnot_si128(zmask8, db));
-                _mm_storel_epi64((__m128i *)(GFX.DB + Offset + x), newdb);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, MATHS1_2, ADD)
-        }
-    }
-#elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vMain  = vdupq_n_u16(main_color);
-        const uint16x8_t vFixed = vdupq_n_u16(fixed);
-        const uint8x8_t  vOne8  = vdup_n_u8(1);
-        const uint8x8_t  v20    = vdup_n_u8(0x20);
-        const uint8_t    clip   = GFX.ClipColors;
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 8 <= Right; x += 8)
-            {
-                uint8_t  *db_ptr  = GFX.DB + Offset + x;
-                uint8_t  *sdb_ptr = GFX.SubZBuffer + Offset + x;
-                uint16_t *s_ptr   = GFX.S  + Offset + x;
-                uint16_t *sub_ptr = GFX.SubScreen + Offset + x;
-                uint8x8_t  db    = vld1_u8(db_ptr);
-                uint8x8_t  mask8 = vceq_u8(db, vdup_n_u8(0));
-
-                uint8x8_t  sd    = vld1_u8(sdb_ptr);
-                uint8x8_t  sd8   = vceq_u8(vand_u8(sd, v20), v20);
-                uint16x8_t sd16  = vreinterpretq_u16_u8(tile_neon_dup_each_byte(sd8));
-                uint16x8_t vSub  = vld1q_u16(sub_ptr);
-
-                uint16x8_t pix;
-                if (clip)
-                {
-                    uint16x8_t operand = vbslq_u16(sd16, vSub, vFixed);
-                    pix = tile_color_add_neon(vMain, operand);
-                }
-                else
-                {
-                    uint16x8_t half = tile_color_add_half_neon(vMain, vSub);
-                    uint16x8_t full = tile_color_add_neon(vMain, vFixed);
-                    pix = vbslq_u16(sd16, half, full);
-                }
-
-                uint16x8_t mask16 = vreinterpretq_u16_u8(tile_neon_dup_each_byte(mask8));
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, pix, sOld);
-                vst1q_u16(s_ptr, sNew);
-                uint8x8_t  newdb = vbsl_u8(mask8, vOne8, db);
-                vst1_u8(db_ptr, newdb);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, MATHS1_2, ADD)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N1x1(x, MATHS1_2, ADD)
-    }
-#endif
-    (void) main_color; (void) fixed;
-}
-
-static void DrawBackdrop16AddS1_2Brightness_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    /* Scalar only: the SSE2 backdrop kernel implements the plain
-     * saturating ADD and cannot express the brightness cap. This
-     * path only runs with color math at S9xCurRenderRegs->Brightness < 15. */
-    uint32_t l, x;
-    uint16_t main_color, fixed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N1x1(x, MATHS1_2, ADD_BRIGHTNESS)
-    }
-    (void) main_color; (void) fixed;
-}
-
-static void DrawBackdrop16Sub_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    uint16_t main_color, fixed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-#if defined(TILE_HAVE_SSE2)
-    /* REGMATH SUB: COLOR_SUB(Main, sub_or_fixed). Structurally
-     * identical to Add but using the per-channel saturating-sub
-     * helper. */
-    {
-        const __m128i vMain  = _mm_set1_epi16((short) main_color);
-        const __m128i vFixed = _mm_set1_epi16((short) fixed);
-        const __m128i vOne8  = _mm_set1_epi8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 8 <= Right; x += 8)
-            {
-                __m128i db = _mm_loadl_epi64((const __m128i *)(GFX.DB + Offset + x));
-                __m128i zmask8 = _mm_cmpeq_epi8(db, _mm_setzero_si128());
-                if (_mm_movemask_epi8(zmask8) == 0) continue;
-
-                __m128i sd = _mm_loadl_epi64((const __m128i *)(GFX.SubZBuffer + Offset + x));
-                __m128i vSub = _mm_loadu_si128((const __m128i *)(GFX.SubScreen + Offset + x));
-                __m128i operand = tile_select_sub_or_fixed_sse2(sd, vSub, vFixed);
-                __m128i pix = tile_color_sub_sse2(vMain, operand);
-
-                __m128i zmask16 = _mm_unpacklo_epi8(zmask8, zmask8);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)(GFX.S + Offset + x));
-                __m128i sNew = _mm_or_si128(_mm_and_si128(zmask16, pix),
-                                            _mm_andnot_si128(zmask16, sOld));
-                _mm_storeu_si128((__m128i *)(GFX.S + Offset + x), sNew);
-                __m128i newdb = _mm_or_si128(_mm_and_si128(zmask8, vOne8),
-                                             _mm_andnot_si128(zmask8, db));
-                _mm_storel_epi64((__m128i *)(GFX.DB + Offset + x), newdb);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, REGMATH, SUB)
-        }
-    }
-#elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vMain  = vdupq_n_u16(main_color);
-        const uint16x8_t vFixed = vdupq_n_u16(fixed);
-        const uint8x8_t  vOne8  = vdup_n_u8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 8 <= Right; x += 8)
-            {
-                uint8_t  *db_ptr  = GFX.DB + Offset + x;
-                uint8_t  *sdb_ptr = GFX.SubZBuffer + Offset + x;
-                uint16_t *s_ptr   = GFX.S  + Offset + x;
-                uint16_t *sub_ptr = GFX.SubScreen + Offset + x;
-                uint8x8_t  db    = vld1_u8(db_ptr);
-                uint8x8_t  mask8 = vceq_u8(db, vdup_n_u8(0));
-
-                uint8x8_t  sd      = vld1_u8(sdb_ptr);
-                uint16x8_t vSub    = vld1q_u16(sub_ptr);
-                uint16x8_t operand = tile_select_sub_or_fixed_neon(sd, vSub, vFixed);
-                uint16x8_t pix     = tile_color_sub_neon(vMain, operand);
-
-                uint16x8_t mask16 = vreinterpretq_u16_u8(tile_neon_dup_each_byte(mask8));
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, pix, sOld);
-                vst1q_u16(s_ptr, sNew);
-                uint8x8_t  newdb = vbsl_u8(mask8, vOne8, db);
-                vst1_u8(db_ptr, newdb);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, REGMATH, SUB)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N1x1(x, REGMATH, SUB)
-    }
-#endif
-    (void) main_color; (void) fixed;
-}
-
-static void DrawBackdrop16SubF1_2_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    uint16_t main_color, fixed, computed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-    /* Constant-per-row, same shape as AddF1_2 with SUB math. */
-    if (GFX.ClipColors)
-    {
-        unsigned mr = main_color & 0xF800, fr = fixed & 0xF800;
-        unsigned mg = main_color & 0x07E0, fg = fixed & 0x07E0;
-        unsigned mb = main_color & 0x001F, fb = fixed & 0x001F;
-        unsigned r = (mr > fr) ? mr - fr : 0;
-        unsigned g = (mg > fg) ? mg - fg : 0;
-        unsigned b = (mb > fb) ? mb - fb : 0;
-        computed = (uint16_t) (r | g | b);
-    }
-    else
-    {
-        uint32_t expr = (((uint32_t) main_color | (uint32_t) RGB_HI_BITS_MASKx2)
-                       - ((uint32_t) fixed & RGB_REMOVE_LOW_BITS_MASK)) >> 1;
-        unsigned r = (expr & 0x8000) ? (expr & 0x7800) : 0;
-        unsigned g = (expr & 0x0400) ? (expr & 0x03E0) : 0;
-        unsigned b = (expr & 0x0010) ? (expr & 0x000F) : 0;
-        computed = (uint16_t) (r | g | b);
-    }
-#if defined(TILE_HAVE_SSE2)
-    {
-        const __m128i vCol  = _mm_set1_epi16((short) computed);
-        const __m128i vOne8 = _mm_set1_epi8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 8 <= Right; x += 8)
-            {
-                __m128i db = _mm_loadl_epi64((const __m128i *)(GFX.DB + Offset + x));
-                __m128i mask8 = _mm_cmpeq_epi8(db, _mm_setzero_si128());
-                __m128i newdb = _mm_or_si128(_mm_and_si128(mask8, vOne8),
-                                             _mm_andnot_si128(mask8, db));
-                _mm_storel_epi64((__m128i *)(GFX.DB + Offset + x), newdb);
-                __m128i mask16 = _mm_unpacklo_epi8(mask8, mask8);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)(GFX.S + Offset + x));
-                __m128i sNew = _mm_or_si128(_mm_and_si128(mask16, vCol),
-                                            _mm_andnot_si128(mask16, sOld));
-                _mm_storeu_si128((__m128i *)(GFX.S + Offset + x), sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, MATHF1_2, SUB)
-        }
-    }
-#elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vCol  = vdupq_n_u16(computed);
-        const uint8x8_t  vOne8 = vdup_n_u8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 8 <= Right; x += 8)
-            {
-                uint8_t  *db_ptr = GFX.DB + Offset + x;
-                uint16_t *s_ptr  = GFX.S  + Offset + x;
-                uint8x8_t  db    = vld1_u8(db_ptr);
-                uint8x8_t  mask8 = vceq_u8(db, vdup_n_u8(0));
-                uint8x8_t  newdb = vbsl_u8(mask8, vOne8, db);
-                vst1_u8(db_ptr, newdb);
-                uint16x8_t mask16 = vreinterpretq_u16_u8(tile_neon_dup_each_byte(mask8));
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, vCol, sOld);
-                vst1q_u16(s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, MATHF1_2, SUB)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N1x1(x, MATHF1_2, SUB)
-    }
-#endif
-    (void) main_color; (void) fixed; (void) computed;
-}
-
-static void DrawBackdrop16SubS1_2_Normal1x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    uint16_t main_color, fixed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-#if defined(TILE_HAVE_SSE2)
-    /* MATHS1_2 SUB: mirror of AddS1_2 with SUB math. */
-    {
-        const __m128i vMain  = _mm_set1_epi16((short) main_color);
-        const __m128i vFixed = _mm_set1_epi16((short) fixed);
-        const __m128i vOne8  = _mm_set1_epi8(1);
-        const __m128i v20    = _mm_set1_epi8(0x20);
-        const uint8_t clip   = GFX.ClipColors;
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 8 <= Right; x += 8)
-            {
-                __m128i db = _mm_loadl_epi64((const __m128i *)(GFX.DB + Offset + x));
-                __m128i zmask8 = _mm_cmpeq_epi8(db, _mm_setzero_si128());
-                if (_mm_movemask_epi8(zmask8) == 0) continue;
-
-                __m128i sd = _mm_loadl_epi64((const __m128i *)(GFX.SubZBuffer + Offset + x));
-                __m128i sd8 = _mm_cmpeq_epi8(_mm_and_si128(sd, v20), v20);
-                __m128i sd16 = _mm_unpacklo_epi8(sd8, sd8);
-                __m128i vSub = _mm_loadu_si128((const __m128i *)(GFX.SubScreen + Offset + x));
-
-                __m128i pix;
-                if (clip)
-                {
-                    __m128i operand = _mm_or_si128(_mm_and_si128(sd16, vSub),
-                                                   _mm_andnot_si128(sd16, vFixed));
-                    pix = tile_color_sub_sse2(vMain, operand);
-                }
-                else
-                {
-                    __m128i half = tile_color_sub_half_sse2(vMain, vSub);
-                    __m128i full = tile_color_sub_sse2(vMain, vFixed);
-                    pix = _mm_or_si128(_mm_and_si128(sd16, half),
-                                       _mm_andnot_si128(sd16, full));
-                }
-
-                __m128i zmask16 = _mm_unpacklo_epi8(zmask8, zmask8);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)(GFX.S + Offset + x));
-                __m128i sNew = _mm_or_si128(_mm_and_si128(zmask16, pix),
-                                            _mm_andnot_si128(zmask16, sOld));
-                _mm_storeu_si128((__m128i *)(GFX.S + Offset + x), sNew);
-                __m128i newdb = _mm_or_si128(_mm_and_si128(zmask8, vOne8),
-                                             _mm_andnot_si128(zmask8, db));
-                _mm_storel_epi64((__m128i *)(GFX.DB + Offset + x), newdb);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, MATHS1_2, SUB)
-        }
-    }
-#elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vMain  = vdupq_n_u16(main_color);
-        const uint16x8_t vFixed = vdupq_n_u16(fixed);
-        const uint8x8_t  vOne8  = vdup_n_u8(1);
-        const uint8x8_t  v20    = vdup_n_u8(0x20);
-        const uint8_t    clip   = GFX.ClipColors;
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 8 <= Right; x += 8)
-            {
-                uint8_t  *db_ptr  = GFX.DB + Offset + x;
-                uint8_t  *sdb_ptr = GFX.SubZBuffer + Offset + x;
-                uint16_t *s_ptr   = GFX.S  + Offset + x;
-                uint16_t *sub_ptr = GFX.SubScreen + Offset + x;
-                uint8x8_t  db    = vld1_u8(db_ptr);
-                uint8x8_t  mask8 = vceq_u8(db, vdup_n_u8(0));
-
-                uint8x8_t  sd    = vld1_u8(sdb_ptr);
-                uint8x8_t  sd8   = vceq_u8(vand_u8(sd, v20), v20);
-                uint16x8_t sd16  = vreinterpretq_u16_u8(tile_neon_dup_each_byte(sd8));
-                uint16x8_t vSub  = vld1q_u16(sub_ptr);
-
-                uint16x8_t pix;
-                if (clip)
-                {
-                    uint16x8_t operand = vbslq_u16(sd16, vSub, vFixed);
-                    pix = tile_color_sub_neon(vMain, operand);
-                }
-                else
-                {
-                    uint16x8_t half = tile_color_sub_half_neon(vMain, vSub);
-                    uint16x8_t full = tile_color_sub_neon(vMain, vFixed);
-                    pix = vbslq_u16(sd16, half, full);
-                }
-
-                uint16x8_t mask16 = vreinterpretq_u16_u8(tile_neon_dup_each_byte(mask8));
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, pix, sOld);
-                vst1q_u16(s_ptr, sNew);
-                uint8x8_t  newdb = vbsl_u8(mask8, vOne8, db);
-                vst1_u8(db_ptr, newdb);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N1x1(x, MATHS1_2, SUB)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N1x1(x, MATHS1_2, SUB)
-    }
-#endif
-    (void) main_color; (void) fixed;
-}
+BACKDROP_1X1(DrawBackdrop16_Normal1x1,                  MATH_NONE)
+BACKDROP_1X1(DrawBackdrop16Add_Normal1x1,               MATH_ADD)
+BACKDROP_1X1(DrawBackdrop16AddF1_2_Normal1x1,           MATH_ADDF12)
+BACKDROP_1X1(DrawBackdrop16AddS1_2_Normal1x1,           MATH_ADDS12)
+BACKDROP_1X1(DrawBackdrop16Sub_Normal1x1,               MATH_SUB)
+BACKDROP_1X1(DrawBackdrop16SubF1_2_Normal1x1,           MATH_SUBF12)
+BACKDROP_1X1(DrawBackdrop16SubS1_2_Normal1x1,           MATH_SUBS12)
+BACKDROP_1X1(DrawBackdrop16AddBrightness_Normal1x1,     MATH_ADDB)
+BACKDROP_1X1(DrawBackdrop16AddS1_2Brightness_Normal1x1, MATH_ADDS12B)
+#undef BACKDROP_1X1
 
 static void (*Renderers_DrawBackdrop16Normal1x1[9]) (uint32_t, uint32_t, uint32_t) =
 {
@@ -5972,777 +5314,80 @@ static void (*Renderers_DrawBackdrop16Normal1x1[9]) (uint32_t, uint32_t, uint32_
     DrawBackdrop16AddS1_2Brightness_Normal1x1,
 };
 
-/* DrawBackdrop16 NAME2 = Normal2x1: 7 math variants.
- *
- * 2x1 writes 2 dest pixels per source pixel index. Scalar macro:
- *   if (DB[2N] == 0) {
- *       S[2N] = S[2N+1] = MATH_SELECTOR(...);
- *       DB[2N] = DB[2N+1] = 1;
- *   }
- * Z-test reads only the EVEN-position DB byte, then writes both dest
- * positions of the pair. SIMD strategy: 4 source pixels per pass =
- * 8 dest pixels per pass. The Z mask is built from even DB bytes via
- * tile_z2x1_mask_sse2; the resulting 16-bit-lane mask naturally
- * covers both bytes of each pair for the DB store and, after
- * unpack-low to widen each lane, gives the 8-lane mask for the
- * 16-bit-pixel store. SubScreen / SubZBuffer source-pixel reads are
- * also at even positions only, broadcast to both halves via
- * tile_broadcast_even_u16_sse2. */
-static void DrawBackdrop16_Normal2x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
+/* The wider ones, where nothing else has been drawn: each pixel is two of the frame
+ * or four, or in the hires modes one and the subscreen's */
+static S9X_ALWAYS_INLINE void tile_backdrop_wide (uint32_t Offset, uint32_t Left, uint32_t Right, const int math, const int shape)
 {
-    uint32_t l, x;
-    uint16_t fill_color;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    fill_color = GFX.ScreenColors[0];
-#if defined(TILE_HAVE_SSE2)
-    {
-        const __m128i vColor = _mm_set1_epi16((short) fill_color);
-        const __m128i vOne8  = _mm_set1_epi8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr = GFX.DB + Offset + 2 * x;
-                uint16_t *s_ptr  = GFX.S  + Offset + 2 * x;
-                __m128i db8    = _mm_loadl_epi64((const __m128i *)db_ptr);
-                __m128i mask16 = tile_z2x1_mask_sse2(db8);
-                __m128i newdb = _mm_or_si128(_mm_and_si128(mask16, vOne8),
-                                             _mm_andnot_si128(mask16, db8));
-                _mm_storel_epi64((__m128i *)db_ptr, newdb);
-                __m128i mask_pix = _mm_unpacklo_epi16(mask16, mask16);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)s_ptr);
-                __m128i sNew = _mm_or_si128(_mm_and_si128(mask_pix, vColor),
-                                            _mm_andnot_si128(mask_pix, sOld));
-                _mm_storeu_si128((__m128i *)s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, NOMATH, ADD)
-        }
-    }
-#elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vColor = vdupq_n_u16(fill_color);
-        const uint8x8_t  vOne8  = vdup_n_u8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr = GFX.DB + Offset + 2 * x;
-                uint16_t *s_ptr  = GFX.S  + Offset + 2 * x;
-                uint8x8_t  db8    = vld1_u8(db_ptr);
-                uint16x4_t mask4  = tile_z2x1_mask_neon(db8);
-                uint8x8_t  mask8  = vreinterpret_u8_u16(mask4);
-                uint8x8_t  newdb  = vbsl_u8(mask8, vOne8, db8);
-                vst1_u8(db_ptr, newdb);
-                uint16x8_t mask16 = tile_z2x1_mask_widen_neon(mask4);
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, vColor, sOld);
-                vst1q_u16(s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, NOMATH, ADD)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N2x1(x, NOMATH, ADD)
-    }
-#endif
-    (void) fill_color;
-}
-
-static void DrawBackdrop16Add_Normal2x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    uint16_t main_color, fixed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-#if defined(TILE_HAVE_SSE2)
-    {
-        const __m128i vMain  = _mm_set1_epi16((short) main_color);
-        const __m128i vFixed = _mm_set1_epi16((short) fixed);
-        const __m128i vOne8  = _mm_set1_epi8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr  = GFX.DB + Offset + 2 * x;
-                uint8_t  *sdb_ptr = GFX.SubZBuffer + Offset + 2 * x;
-                uint16_t *s_ptr   = GFX.S  + Offset + 2 * x;
-                uint16_t *sub_ptr = GFX.SubScreen + Offset + 2 * x;
-
-                __m128i db8     = _mm_loadl_epi64((const __m128i *)db_ptr);
-                __m128i mask16  = tile_z2x1_mask_sse2(db8);
-                if (_mm_movemask_epi8(mask16) == 0) continue;
-
-                __m128i sdb_loaded = _mm_loadl_epi64((const __m128i *)sdb_ptr);
-                __m128i sd_mask    = tile_z2x1_sd_select_mask_sse2(sdb_loaded);
-                __m128i sub_loaded = _mm_loadu_si128((const __m128i *)sub_ptr);
-                __m128i vSubBcast  = tile_broadcast_even_u16_sse2(sub_loaded);
-
-                __m128i operand = _mm_or_si128(_mm_and_si128(sd_mask, vSubBcast),
-                                               _mm_andnot_si128(sd_mask, vFixed));
-                __m128i pix = tile_color_add_sse2(vMain, operand);
-
-                __m128i newdb = _mm_or_si128(_mm_and_si128(mask16, vOne8),
-                                             _mm_andnot_si128(mask16, db8));
-                _mm_storel_epi64((__m128i *)db_ptr, newdb);
-                __m128i mask_pix = _mm_unpacklo_epi16(mask16, mask16);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)s_ptr);
-                __m128i sNew = _mm_or_si128(_mm_and_si128(mask_pix, pix),
-                                            _mm_andnot_si128(mask_pix, sOld));
-                _mm_storeu_si128((__m128i *)s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, REGMATH, ADD)
-        }
-    }
-#elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vMain  = vdupq_n_u16(main_color);
-        const uint16x8_t vFixed = vdupq_n_u16(fixed);
-        const uint8x8_t  vOne8  = vdup_n_u8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr  = GFX.DB + Offset + 2 * x;
-                uint8_t  *sdb_ptr = GFX.SubZBuffer + Offset + 2 * x;
-                uint16_t *s_ptr   = GFX.S  + Offset + 2 * x;
-                uint16_t *sub_ptr = GFX.SubScreen + Offset + 2 * x;
-                uint8x8_t  db8    = vld1_u8(db_ptr);
-                uint16x4_t mask4  = tile_z2x1_mask_neon(db8);
-
-                uint8x8_t  sdb8       = vld1_u8(sdb_ptr);
-                uint16x8_t sd_mask    = tile_z2x1_sd_select_mask_neon(sdb8);
-                uint16x8_t sub_loaded = vld1q_u16(sub_ptr);
-                uint16x8_t vSubBcast  = tile_broadcast_even_u16_neon(sub_loaded);
-                uint16x8_t operand    = vbslq_u16(sd_mask, vSubBcast, vFixed);
-                uint16x8_t pix        = tile_color_add_neon(vMain, operand);
-
-                uint8x8_t  newdb = vbsl_u8(vreinterpret_u8_u16(mask4), vOne8, db8);
-                vst1_u8(db_ptr, newdb);
-                uint16x8_t mask16 = tile_z2x1_mask_widen_neon(mask4);
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, pix, sOld);
-                vst1q_u16(s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, REGMATH, ADD)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N2x1(x, REGMATH, ADD)
-    }
-#endif
-    (void) main_color; (void) fixed;
-}
-
-static void DrawBackdrop16AddBrightness_Normal2x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    /* Scalar only: the SSE2 backdrop kernel implements the plain
-     * saturating ADD and cannot express the brightness cap. This
-     * path only runs with color math at S9xCurRenderRegs->Brightness < 15. */
-    uint32_t l, x;
-    uint16_t main_color, fixed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N2x1(x, REGMATH, ADD_BRIGHTNESS)
-    }
-    (void) main_color; (void) fixed;
-}
-
-static void DrawBackdrop16AddF1_2_Normal2x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    uint16_t main_color, fixed, computed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-    if (GFX.ClipColors)
-    {
-        unsigned r = ((main_color >> 11) & 0x1F) + ((fixed >> 11) & 0x1F);
-        unsigned g = ((main_color >>  5) & 0x3F) + ((fixed >>  5) & 0x3F);
-        unsigned b =  (main_color        & 0x1F) +  (fixed        & 0x1F);
-        if (r > 0x1F) r = 0x1F;
-        if (g > 0x3F) g = 0x3F;
-        if (b > 0x1F) b = 0x1F;
-        computed = (uint16_t) ((r << 11) | (g << 5) | b);
-    }
-    else
-    {
-        computed = (uint16_t) (((((main_color & 0xF7DE) + (fixed & 0xF7DE)) >> 1)
-                                + (main_color & fixed & 0x0821)) | ALPHA_BITS_MASK);
-    }
-#if defined(TILE_HAVE_SSE2)
-    {
-        const __m128i vCol  = _mm_set1_epi16((short) computed);
-        const __m128i vOne8 = _mm_set1_epi8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr = GFX.DB + Offset + 2 * x;
-                uint16_t *s_ptr  = GFX.S  + Offset + 2 * x;
-                __m128i db8     = _mm_loadl_epi64((const __m128i *)db_ptr);
-                __m128i mask16  = tile_z2x1_mask_sse2(db8);
-                __m128i newdb = _mm_or_si128(_mm_and_si128(mask16, vOne8),
-                                             _mm_andnot_si128(mask16, db8));
-                _mm_storel_epi64((__m128i *)db_ptr, newdb);
-                __m128i mask_pix = _mm_unpacklo_epi16(mask16, mask16);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)s_ptr);
-                __m128i sNew = _mm_or_si128(_mm_and_si128(mask_pix, vCol),
-                                            _mm_andnot_si128(mask_pix, sOld));
-                _mm_storeu_si128((__m128i *)s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, MATHF1_2, ADD)
-        }
-    }
-#elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vCol  = vdupq_n_u16(computed);
-        const uint8x8_t  vOne8 = vdup_n_u8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr = GFX.DB + Offset + 2 * x;
-                uint16_t *s_ptr  = GFX.S  + Offset + 2 * x;
-                uint8x8_t  db8    = vld1_u8(db_ptr);
-                uint16x4_t mask4  = tile_z2x1_mask_neon(db8);
-                uint8x8_t  newdb  = vbsl_u8(vreinterpret_u8_u16(mask4), vOne8, db8);
-                vst1_u8(db_ptr, newdb);
-                uint16x8_t mask16 = tile_z2x1_mask_widen_neon(mask4);
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, vCol, sOld);
-                vst1q_u16(s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, MATHF1_2, ADD)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N2x1(x, MATHF1_2, ADD)
-    }
-#endif
-    (void) main_color; (void) fixed; (void) computed;
-}
-
-static void DrawBackdrop16AddS1_2_Normal2x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    uint16_t main_color, fixed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-#if defined(TILE_HAVE_SSE2)
-    {
-        const __m128i vMain  = _mm_set1_epi16((short) main_color);
-        const __m128i vFixed = _mm_set1_epi16((short) fixed);
-        const __m128i vOne8  = _mm_set1_epi8(1);
-        const uint8_t clip   = GFX.ClipColors;
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr  = GFX.DB + Offset + 2 * x;
-                uint8_t  *sdb_ptr = GFX.SubZBuffer + Offset + 2 * x;
-                uint16_t *s_ptr   = GFX.S  + Offset + 2 * x;
-                uint16_t *sub_ptr = GFX.SubScreen + Offset + 2 * x;
-
-                __m128i db8     = _mm_loadl_epi64((const __m128i *)db_ptr);
-                __m128i mask16  = tile_z2x1_mask_sse2(db8);
-                if (_mm_movemask_epi8(mask16) == 0) continue;
-
-                __m128i sdb_loaded = _mm_loadl_epi64((const __m128i *)sdb_ptr);
-                __m128i sd_mask    = tile_z2x1_sd_select_mask_sse2(sdb_loaded);
-                __m128i sub_loaded = _mm_loadu_si128((const __m128i *)sub_ptr);
-                __m128i vSubBcast  = tile_broadcast_even_u16_sse2(sub_loaded);
-
-                __m128i pix;
-                if (clip)
-                {
-                    __m128i operand = _mm_or_si128(_mm_and_si128(sd_mask, vSubBcast),
-                                                   _mm_andnot_si128(sd_mask, vFixed));
-                    pix = tile_color_add_sse2(vMain, operand);
-                }
-                else
-                {
-                    __m128i half = tile_color_add_half_sse2(vMain, vSubBcast);
-                    __m128i full = tile_color_add_sse2(vMain, vFixed);
-                    pix = _mm_or_si128(_mm_and_si128(sd_mask, half),
-                                       _mm_andnot_si128(sd_mask, full));
-                }
-
-                __m128i newdb = _mm_or_si128(_mm_and_si128(mask16, vOne8),
-                                             _mm_andnot_si128(mask16, db8));
-                _mm_storel_epi64((__m128i *)db_ptr, newdb);
-                __m128i mask_pix = _mm_unpacklo_epi16(mask16, mask16);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)s_ptr);
-                __m128i sNew = _mm_or_si128(_mm_and_si128(mask_pix, pix),
-                                            _mm_andnot_si128(mask_pix, sOld));
-                _mm_storeu_si128((__m128i *)s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, MATHS1_2, ADD)
-        }
-    }
-#elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vMain  = vdupq_n_u16(main_color);
-        const uint16x8_t vFixed = vdupq_n_u16(fixed);
-        const uint8x8_t  vOne8  = vdup_n_u8(1);
-        const uint8_t    clip   = GFX.ClipColors;
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr  = GFX.DB + Offset + 2 * x;
-                uint8_t  *sdb_ptr = GFX.SubZBuffer + Offset + 2 * x;
-                uint16_t *s_ptr   = GFX.S  + Offset + 2 * x;
-                uint16_t *sub_ptr = GFX.SubScreen + Offset + 2 * x;
-                uint8x8_t  db8    = vld1_u8(db_ptr);
-                uint16x4_t mask4  = tile_z2x1_mask_neon(db8);
-
-                uint8x8_t  sdb8       = vld1_u8(sdb_ptr);
-                uint16x8_t sd_mask    = tile_z2x1_sd_select_mask_neon(sdb8);
-                uint16x8_t sub_loaded = vld1q_u16(sub_ptr);
-                uint16x8_t vSubBcast  = tile_broadcast_even_u16_neon(sub_loaded);
-
-                uint16x8_t pix;
-                if (clip)
-                {
-                    uint16x8_t operand = vbslq_u16(sd_mask, vSubBcast, vFixed);
-                    pix = tile_color_add_neon(vMain, operand);
-                }
-                else
-                {
-                    uint16x8_t half = tile_color_add_half_neon(vMain, vSubBcast);
-                    uint16x8_t full = tile_color_add_neon(vMain, vFixed);
-                    pix = vbslq_u16(sd_mask, half, full);
-                }
-
-                uint8x8_t  newdb = vbsl_u8(vreinterpret_u8_u16(mask4), vOne8, db8);
-                vst1_u8(db_ptr, newdb);
-                uint16x8_t mask16 = tile_z2x1_mask_widen_neon(mask4);
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, pix, sOld);
-                vst1q_u16(s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, MATHS1_2, ADD)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N2x1(x, MATHS1_2, ADD)
-    }
-#endif
-    (void) main_color; (void) fixed;
-}
-
-static void DrawBackdrop16AddS1_2Brightness_Normal2x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    /* Scalar only: the SSE2 backdrop kernel implements the plain
-     * saturating ADD and cannot express the brightness cap. This
-     * path only runs with color math at S9xCurRenderRegs->Brightness < 15. */
-    uint32_t l, x;
-    uint16_t main_color, fixed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N2x1(x, MATHS1_2, ADD_BRIGHTNESS)
-    }
-    (void) main_color; (void) fixed;
-}
-
-static void DrawBackdrop16Sub_Normal2x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    uint16_t main_color, fixed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-#if defined(TILE_HAVE_SSE2)
-    {
-        const __m128i vMain  = _mm_set1_epi16((short) main_color);
-        const __m128i vFixed = _mm_set1_epi16((short) fixed);
-        const __m128i vOne8  = _mm_set1_epi8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr  = GFX.DB + Offset + 2 * x;
-                uint8_t  *sdb_ptr = GFX.SubZBuffer + Offset + 2 * x;
-                uint16_t *s_ptr   = GFX.S  + Offset + 2 * x;
-                uint16_t *sub_ptr = GFX.SubScreen + Offset + 2 * x;
-
-                __m128i db8     = _mm_loadl_epi64((const __m128i *)db_ptr);
-                __m128i mask16  = tile_z2x1_mask_sse2(db8);
-                if (_mm_movemask_epi8(mask16) == 0) continue;
-
-                __m128i sdb_loaded = _mm_loadl_epi64((const __m128i *)sdb_ptr);
-                __m128i sd_mask    = tile_z2x1_sd_select_mask_sse2(sdb_loaded);
-                __m128i sub_loaded = _mm_loadu_si128((const __m128i *)sub_ptr);
-                __m128i vSubBcast  = tile_broadcast_even_u16_sse2(sub_loaded);
-
-                __m128i operand = _mm_or_si128(_mm_and_si128(sd_mask, vSubBcast),
-                                               _mm_andnot_si128(sd_mask, vFixed));
-                __m128i pix = tile_color_sub_sse2(vMain, operand);
-
-                __m128i newdb = _mm_or_si128(_mm_and_si128(mask16, vOne8),
-                                             _mm_andnot_si128(mask16, db8));
-                _mm_storel_epi64((__m128i *)db_ptr, newdb);
-                __m128i mask_pix = _mm_unpacklo_epi16(mask16, mask16);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)s_ptr);
-                __m128i sNew = _mm_or_si128(_mm_and_si128(mask_pix, pix),
-                                            _mm_andnot_si128(mask_pix, sOld));
-                _mm_storeu_si128((__m128i *)s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, REGMATH, SUB)
-        }
-    }
-#elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vMain  = vdupq_n_u16(main_color);
-        const uint16x8_t vFixed = vdupq_n_u16(fixed);
-        const uint8x8_t  vOne8  = vdup_n_u8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr  = GFX.DB + Offset + 2 * x;
-                uint8_t  *sdb_ptr = GFX.SubZBuffer + Offset + 2 * x;
-                uint16_t *s_ptr   = GFX.S  + Offset + 2 * x;
-                uint16_t *sub_ptr = GFX.SubScreen + Offset + 2 * x;
-                uint8x8_t  db8    = vld1_u8(db_ptr);
-                uint16x4_t mask4  = tile_z2x1_mask_neon(db8);
-
-                uint8x8_t  sdb8       = vld1_u8(sdb_ptr);
-                uint16x8_t sd_mask    = tile_z2x1_sd_select_mask_neon(sdb8);
-                uint16x8_t sub_loaded = vld1q_u16(sub_ptr);
-                uint16x8_t vSubBcast  = tile_broadcast_even_u16_neon(sub_loaded);
-                uint16x8_t operand    = vbslq_u16(sd_mask, vSubBcast, vFixed);
-                uint16x8_t pix        = tile_color_sub_neon(vMain, operand);
-
-                uint8x8_t  newdb = vbsl_u8(vreinterpret_u8_u16(mask4), vOne8, db8);
-                vst1_u8(db_ptr, newdb);
-                uint16x8_t mask16 = tile_z2x1_mask_widen_neon(mask4);
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, pix, sOld);
-                vst1q_u16(s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, REGMATH, SUB)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N2x1(x, REGMATH, SUB)
-    }
-#endif
-    (void) main_color; (void) fixed;
-}
-
-static void DrawBackdrop16SubF1_2_Normal2x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    uint16_t main_color, fixed, computed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-    if (GFX.ClipColors)
-    {
-        unsigned mr = main_color & 0xF800, fr = fixed & 0xF800;
-        unsigned mg = main_color & 0x07E0, fg = fixed & 0x07E0;
-        unsigned mb = main_color & 0x001F, fb = fixed & 0x001F;
-        unsigned r = (mr > fr) ? mr - fr : 0;
-        unsigned g = (mg > fg) ? mg - fg : 0;
-        unsigned b = (mb > fb) ? mb - fb : 0;
-        computed = (uint16_t) (r | g | b);
-    }
-    else
-    {
-        uint32_t expr = (((uint32_t) main_color | (uint32_t) RGB_HI_BITS_MASKx2)
-                       - ((uint32_t) fixed & RGB_REMOVE_LOW_BITS_MASK)) >> 1;
-        unsigned r = (expr & 0x8000) ? (expr & 0x7800) : 0;
-        unsigned g = (expr & 0x0400) ? (expr & 0x03E0) : 0;
-        unsigned b = (expr & 0x0010) ? (expr & 0x000F) : 0;
-        computed = (uint16_t) (r | g | b);
-    }
-#if defined(TILE_HAVE_SSE2)
-    {
-        const __m128i vCol  = _mm_set1_epi16((short) computed);
-        const __m128i vOne8 = _mm_set1_epi8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr = GFX.DB + Offset + 2 * x;
-                uint16_t *s_ptr  = GFX.S  + Offset + 2 * x;
-                __m128i db8     = _mm_loadl_epi64((const __m128i *)db_ptr);
-                __m128i mask16  = tile_z2x1_mask_sse2(db8);
-                __m128i newdb = _mm_or_si128(_mm_and_si128(mask16, vOne8),
-                                             _mm_andnot_si128(mask16, db8));
-                _mm_storel_epi64((__m128i *)db_ptr, newdb);
-                __m128i mask_pix = _mm_unpacklo_epi16(mask16, mask16);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)s_ptr);
-                __m128i sNew = _mm_or_si128(_mm_and_si128(mask_pix, vCol),
-                                            _mm_andnot_si128(mask_pix, sOld));
-                _mm_storeu_si128((__m128i *)s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, MATHF1_2, SUB)
-        }
-    }
-#elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vCol  = vdupq_n_u16(computed);
-        const uint8x8_t  vOne8 = vdup_n_u8(1);
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr = GFX.DB + Offset + 2 * x;
-                uint16_t *s_ptr  = GFX.S  + Offset + 2 * x;
-                uint8x8_t  db8    = vld1_u8(db_ptr);
-                uint16x4_t mask4  = tile_z2x1_mask_neon(db8);
-                uint8x8_t  newdb  = vbsl_u8(vreinterpret_u8_u16(mask4), vOne8, db8);
-                vst1_u8(db_ptr, newdb);
-                uint16x8_t mask16 = tile_z2x1_mask_widen_neon(mask4);
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, vCol, sOld);
-                vst1q_u16(s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, MATHF1_2, SUB)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N2x1(x, MATHF1_2, SUB)
-    }
-#endif
-    (void) main_color; (void) fixed; (void) computed;
-}
-
-static void DrawBackdrop16SubS1_2_Normal2x1 (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    uint16_t main_color, fixed;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    main_color = GFX.ScreenColors[0];
-    fixed = GFX.FixedColour;
-#if defined(TILE_HAVE_SSE2)
-    {
-        const __m128i vMain  = _mm_set1_epi16((short) main_color);
-        const __m128i vFixed = _mm_set1_epi16((short) fixed);
-        const __m128i vOne8  = _mm_set1_epi8(1);
-        const uint8_t clip   = GFX.ClipColors;
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr  = GFX.DB + Offset + 2 * x;
-                uint8_t  *sdb_ptr = GFX.SubZBuffer + Offset + 2 * x;
-                uint16_t *s_ptr   = GFX.S  + Offset + 2 * x;
-                uint16_t *sub_ptr = GFX.SubScreen + Offset + 2 * x;
-
-                __m128i db8     = _mm_loadl_epi64((const __m128i *)db_ptr);
-                __m128i mask16  = tile_z2x1_mask_sse2(db8);
-                if (_mm_movemask_epi8(mask16) == 0) continue;
-
-                __m128i sdb_loaded = _mm_loadl_epi64((const __m128i *)sdb_ptr);
-                __m128i sd_mask    = tile_z2x1_sd_select_mask_sse2(sdb_loaded);
-                __m128i sub_loaded = _mm_loadu_si128((const __m128i *)sub_ptr);
-                __m128i vSubBcast  = tile_broadcast_even_u16_sse2(sub_loaded);
-
-                __m128i pix;
-                if (clip)
-                {
-                    __m128i operand = _mm_or_si128(_mm_and_si128(sd_mask, vSubBcast),
-                                                   _mm_andnot_si128(sd_mask, vFixed));
-                    pix = tile_color_sub_sse2(vMain, operand);
-                }
-                else
-                {
-                    __m128i half = tile_color_sub_half_sse2(vMain, vSubBcast);
-                    __m128i full = tile_color_sub_sse2(vMain, vFixed);
-                    pix = _mm_or_si128(_mm_and_si128(sd_mask, half),
-                                       _mm_andnot_si128(sd_mask, full));
-                }
-
-                __m128i newdb = _mm_or_si128(_mm_and_si128(mask16, vOne8),
-                                             _mm_andnot_si128(mask16, db8));
-                _mm_storel_epi64((__m128i *)db_ptr, newdb);
-                __m128i mask_pix = _mm_unpacklo_epi16(mask16, mask16);
-                __m128i sOld = _mm_loadu_si128((const __m128i *)s_ptr);
-                __m128i sNew = _mm_or_si128(_mm_and_si128(mask_pix, pix),
-                                            _mm_andnot_si128(mask_pix, sOld));
-                _mm_storeu_si128((__m128i *)s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, MATHS1_2, SUB)
-        }
-    }
-#elif defined(TILE_HAVE_NEON)
-    {
-        const uint16x8_t vMain  = vdupq_n_u16(main_color);
-        const uint16x8_t vFixed = vdupq_n_u16(fixed);
-        const uint8x8_t  vOne8  = vdup_n_u8(1);
-        const uint8_t    clip   = GFX.ClipColors;
-        for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-        {
-            x = Left;
-            for (; x + 4 <= Right; x += 4)
-            {
-                uint8_t  *db_ptr  = GFX.DB + Offset + 2 * x;
-                uint8_t  *sdb_ptr = GFX.SubZBuffer + Offset + 2 * x;
-                uint16_t *s_ptr   = GFX.S  + Offset + 2 * x;
-                uint16_t *sub_ptr = GFX.SubScreen + Offset + 2 * x;
-                uint8x8_t  db8    = vld1_u8(db_ptr);
-                uint16x4_t mask4  = tile_z2x1_mask_neon(db8);
-
-                uint8x8_t  sdb8       = vld1_u8(sdb_ptr);
-                uint16x8_t sd_mask    = tile_z2x1_sd_select_mask_neon(sdb8);
-                uint16x8_t sub_loaded = vld1q_u16(sub_ptr);
-                uint16x8_t vSubBcast  = tile_broadcast_even_u16_neon(sub_loaded);
-
-                uint16x8_t pix;
-                if (clip)
-                {
-                    uint16x8_t operand = vbslq_u16(sd_mask, vSubBcast, vFixed);
-                    pix = tile_color_sub_neon(vMain, operand);
-                }
-                else
-                {
-                    uint16x8_t half = tile_color_sub_half_neon(vMain, vSubBcast);
-                    uint16x8_t full = tile_color_sub_neon(vMain, vFixed);
-                    pix = vbslq_u16(sd_mask, half, full);
-                }
-
-                uint8x8_t  newdb = vbsl_u8(vreinterpret_u8_u16(mask4), vOne8, db8);
-                vst1_u8(db_ptr, newdb);
-                uint16x8_t mask16 = tile_z2x1_mask_widen_neon(mask4);
-                uint16x8_t sOld   = vld1q_u16(s_ptr);
-                uint16x8_t sNew   = vbslq_u16(mask16, pix, sOld);
-                vst1q_u16(s_ptr, sNew);
-            }
-            for (; x < Right; x++)
-                BACKDROP_PIXEL_N2x1(x, MATHS1_2, SUB)
-        }
-    }
-#else
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_N2x1(x, MATHS1_2, SUB)
-    }
-#endif
-    (void) main_color; (void) fixed;
-}
-
-static void (*Renderers_DrawBackdrop16Normal2x1[9]) (uint32_t, uint32_t, uint32_t) =
-{
-    DrawBackdrop16_Normal2x1,
-    DrawBackdrop16Add_Normal2x1,
-    DrawBackdrop16AddF1_2_Normal2x1,
-    DrawBackdrop16AddS1_2_Normal2x1,
-    DrawBackdrop16Sub_Normal2x1,
-    DrawBackdrop16SubF1_2_Normal2x1,
-    DrawBackdrop16SubS1_2_Normal2x1,
-    DrawBackdrop16AddBrightness_Normal2x1,
-    DrawBackdrop16AddS1_2Brightness_Normal2x1,
-};
-
-/* DrawBackdrop16 NAME2 = Normal4x1, where nothing else has been drawn. */
-static S9X_ALWAYS_INLINE void backdrop_draw_4x1 (uint32_t Offset, uint32_t Left, uint32_t Right, const int math)
-{
+	const uint32_t	wide = (shape == TILE_X4) ? 4 : 2;
 	uint32_t	l, x;
 
 	GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
 	for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
 	{
 		x = Left;
+		while (x < Right)
+		{
+#if defined(TILE_HAVE_SIMD)
+			/* The first and the last of a line have rules of their own in hires. */
+			if (x + 8 <= Right && (shape != TILE_HIRES || (x && x < SNES_WIDTH - 8)))
+			{
 #if defined(TILE_HAVE_SSE2)
-		for (; x + 8 <= Right; x += 8)
-		{
-			const __m128i	none = _mm_setzero_si128();
-			const __m128i	m    = _mm_cmpeq_epi8(tile_first8_sse2(GFX.DB + Offset + 4 * x, TILE_X4), none);
+				const __m128i	none = _mm_setzero_si128();
+				const __m128i	m    = _mm_cmpeq_epi8(tile_first8_sse2(GFX.DB + Offset + wide * x, shape), none);
 
-			if (_mm_movemask_epi8(m) & 0xff)
-				tile_put_wide_sse2(Offset + 4 * x, m, _mm_set1_epi16((short) GFX.ScreenColors[0]), none, 1, math, TILE_X4);
-		}
-#elif defined(TILE_HAVE_NEON)
-		for (; x + 8 <= Right; x += 8)
-		{
-			const uint8x8_t	m = vceq_u8(tile_first8_neon(GFX.DB + Offset + 4 * x, TILE_X4), vdup_n_u8(0));
+				if (_mm_movemask_epi8(m) & 0xff)
+					tile_put_wide_sse2(Offset + wide * x, m, _mm_set1_epi16((short) GFX.ScreenColors[0]),
+						(shape == TILE_HIRES) ? _mm_set1_epi16((short) GFX.RealScreenColors[0]) : none, 1, math, shape);
+#else
+				const uint8x8_t	m = vceq_u8(tile_first8_neon(GFX.DB + Offset + wide * x, shape), vdup_n_u8(0));
 
-			if (tile_any_neon(m))
-				tile_put_wide_neon(Offset + 4 * x, m, vdupq_n_u16(GFX.ScreenColors[0]), vdupq_n_u16(0), 1, math, TILE_X4);
-		}
+				if (tile_any_neon(m))
+					tile_put_wide_neon(Offset + wide * x, m, vdupq_n_u16(GFX.ScreenColors[0]),
+						vdupq_n_u16((shape == TILE_HIRES) ? GFX.RealScreenColors[0] : 0), 1, math, shape);
 #endif
-		for (; x < Right; x++)
-			TILE_BY_MATH(BACKDROP_PIXEL_N4x1, x, 1)
+				x += 8;
+				continue;
+			}
+#endif
+			if (shape == TILE_X4)
+				TILE_BY_MATH(BACKDROP_PIXEL_N4x1, x, 1)
+			else if (shape == TILE_X2)
+				TILE_BY_MATH(BACKDROP_PIXEL_N2x1, x, 1)
+			else
+				TILE_BY_MATH(BACKDROP_PIXEL_H2x1, x, 1)
+			x++;
+		}
 	}
+	(void) wide;
 }
 
-#define BACKDROP_4X1(NAME, MATH) \
+#define BACKDROP_WIDE(NAME, MATH, SHAPE) \
 static void NAME (uint32_t Offset, uint32_t Left, uint32_t Right) \
 { \
-	backdrop_draw_4x1(Offset, Left, Right, MATH); \
+	tile_backdrop_wide(Offset, Left, Right, MATH, SHAPE); \
 }
-BACKDROP_4X1(DrawBackdrop16_Normal4x1,                  MATH_NONE)
-BACKDROP_4X1(DrawBackdrop16Add_Normal4x1,               MATH_ADD)
-BACKDROP_4X1(DrawBackdrop16AddF1_2_Normal4x1,           MATH_ADDF12)
-BACKDROP_4X1(DrawBackdrop16AddS1_2_Normal4x1,           MATH_ADDS12)
-BACKDROP_4X1(DrawBackdrop16Sub_Normal4x1,               MATH_SUB)
-BACKDROP_4X1(DrawBackdrop16SubF1_2_Normal4x1,           MATH_SUBF12)
-BACKDROP_4X1(DrawBackdrop16SubS1_2_Normal4x1,           MATH_SUBS12)
-BACKDROP_4X1(DrawBackdrop16AddBrightness_Normal4x1,     MATH_ADDB)
-BACKDROP_4X1(DrawBackdrop16AddS1_2Brightness_Normal4x1, MATH_ADDS12B)
-#undef BACKDROP_4X1
+#define BACKDROP_MATH(LAYOUT, SHAPE) \
+BACKDROP_WIDE(DrawBackdrop16Add_##LAYOUT,               MATH_ADD,     SHAPE) \
+BACKDROP_WIDE(DrawBackdrop16AddF1_2_##LAYOUT,           MATH_ADDF12,  SHAPE) \
+BACKDROP_WIDE(DrawBackdrop16AddS1_2_##LAYOUT,           MATH_ADDS12,  SHAPE) \
+BACKDROP_WIDE(DrawBackdrop16Sub_##LAYOUT,               MATH_SUB,     SHAPE) \
+BACKDROP_WIDE(DrawBackdrop16SubF1_2_##LAYOUT,           MATH_SUBF12,  SHAPE) \
+BACKDROP_WIDE(DrawBackdrop16SubS1_2_##LAYOUT,           MATH_SUBS12,  SHAPE) \
+BACKDROP_WIDE(DrawBackdrop16AddBrightness_##LAYOUT,     MATH_ADDB,    SHAPE) \
+BACKDROP_WIDE(DrawBackdrop16AddS1_2Brightness_##LAYOUT, MATH_ADDS12B, SHAPE)
 
+BACKDROP_WIDE(DrawBackdrop16_Normal2x1, MATH_NONE, TILE_X2)
+BACKDROP_MATH(Normal2x1, TILE_X2)
+BACKDROP_WIDE(DrawBackdrop16_Normal4x1, MATH_NONE, TILE_X4)
+BACKDROP_MATH(Normal4x1, TILE_X4)
+BACKDROP_MATH(Hires, TILE_HIRES)
+#undef BACKDROP_MATH
+#undef BACKDROP_WIDE
+
+static void (*Renderers_DrawBackdrop16Normal2x1[9]) (uint32_t, uint32_t, uint32_t) = TILE_WIDE_NINE(DrawBackdrop16, Normal2x1);
 static void (*Renderers_DrawBackdrop16Normal4x1[9]) (uint32_t, uint32_t, uint32_t) = TILE_WIDE_NINE(DrawBackdrop16, Normal4x1);
 
-/* DrawBackdrop16 NAME2 = Hires: 7 math variants. */
+/* DrawBackdrop16 NAME2 = Hires, without math */
 /* Eight backdrop pixels away from the line edges.  Pixel n shows where
  * the depth at 2n is still zero: the backdrop colour goes to 2n+1, the
  * subscreen's (black under a colour window) to 2n+2, and depth 1 to 2n
@@ -6829,7 +5474,7 @@ static void DrawBackdrop16_Hires (uint32_t Offset, uint32_t Left, uint32_t Right
 #if defined(TILE_HAVE_SSE2) || defined(TILE_HAVE_NEON)
         if (x == 0 && x < Right)
         {
-            BACKDROP_PIXEL_H2x1(x, NOMATH, ADD)
+            BACKDROP_PIXEL_H2x1(x, 1, NOMATH, ADD)
             x++;
         }
         for (; x + 8 <= last; x += 8)
@@ -6837,95 +5482,7 @@ static void DrawBackdrop16_Hires (uint32_t Offset, uint32_t Left, uint32_t Right
                 GFX.ClipColors ? NULL : GFX.SubScreen + Offset + 2 * x, color);
 #endif
         for (; x < Right; x++)
-            BACKDROP_PIXEL_H2x1(x, NOMATH, ADD)
-    }
-}
-
-static void DrawBackdrop16Add_Hires (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_H2x1(x, REGMATH, ADD)
-    }
-}
-
-static void DrawBackdrop16AddBrightness_Hires (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_H2x1(x, REGMATH, ADD_BRIGHTNESS)
-    }
-}
-
-static void DrawBackdrop16AddF1_2_Hires (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_H2x1(x, MATHF1_2, ADD)
-    }
-}
-
-static void DrawBackdrop16AddS1_2_Hires (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_H2x1(x, MATHS1_2, ADD)
-    }
-}
-
-static void DrawBackdrop16AddS1_2Brightness_Hires (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_H2x1(x, MATHS1_2, ADD_BRIGHTNESS)
-    }
-}
-
-static void DrawBackdrop16Sub_Hires (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_H2x1(x, REGMATH, SUB)
-    }
-}
-
-static void DrawBackdrop16SubF1_2_Hires (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_H2x1(x, MATHF1_2, SUB)
-    }
-}
-
-static void DrawBackdrop16SubS1_2_Hires (uint32_t Offset, uint32_t Left, uint32_t Right)
-{
-    uint32_t l, x;
-    GFX.ScreenColors = GFX.ClipColors ? BlackColourMap : GFX.RealScreenColors;
-    for (l = S9xCurRenderRegs->StartY; l <= S9xCurRenderRegs->EndY; l++, Offset += S9xCurRenderRegs->PPL)
-    {
-        for (x = Left; x < Right; x++)
-            BACKDROP_PIXEL_H2x1(x, MATHS1_2, SUB)
+            BACKDROP_PIXEL_H2x1(x, 1, NOMATH, ADD)
     }
 }
 

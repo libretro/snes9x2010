@@ -175,9 +175,35 @@ static int test_backdrop(const uint16_t *palette)
    return 0;
 }
 
-/* The backdrop of a 256 pixel line, plain and added to the subscreen or the
- * fixed colour. */
-static int test_backdrop_1x1(const uint16_t *palette)
+/* The colour math of a pixel, by the number the tables of renderers have. */
+static uint16_t blend(unsigned kind, uint16_t c, uint16_t sub, uint8_t sd)
+{
+   const uint16_t fixed = GFX.FixedColour, other = (sd & 0x20) ? sub : fixed;
+
+   /* clipped to black nothing is halved, and neither is it with the fixed
+    * colour where the subscreen would be */
+   if (GFX.ClipColors)
+      kind = kind == 2 ? 9 : kind == 5 ? 10 : kind == 3 ? 1 : kind == 6 ? 4 : kind == 8 ? 7 : kind;
+   else if (!(sd & 0x20))
+      kind = kind == 3 ? 9 : kind == 6 ? 10 : kind == 8 ? 7 : kind;
+   switch (kind)
+   {
+      case 0:  return c;
+      case 1:  return COLOR_ADD(c, other);
+      case 2:  return COLOR_ADD1_2(c, fixed);
+      case 3:
+      case 8:  return COLOR_ADD1_2(c, sub);
+      case 4:  return COLOR_SUB(c, other);
+      case 5:  return COLOR_SUB1_2(c, fixed);
+      case 6:  return COLOR_SUB1_2(c, sub);
+      case 7:  return COLOR_ADD_BRIGHTNESS(c, other);
+      case 9:  return COLOR_ADD(c, fixed);
+      default: return COLOR_SUB(c, fixed);
+   }
+}
+
+/* The backdrop of a 256 pixel line, with each kind of colour math */
+static int test_backdrop_1x1(uint16_t *palette)
 {
    unsigned round;
 
@@ -185,7 +211,7 @@ static int test_backdrop_1x1(const uint16_t *palette)
    for (round = 0; round < T_ROUNDS / 4; round++)
    {
       uint32_t left = (rnd() & 3) ? rnd() % 257 : 0, right = (rnd() & 3) ? rnd() % 257 : 256, i, l, x;
-      const int add = (int) (rnd() & 1);
+      const unsigned kind = round % 9;
       uint32_t at   = T_PPL * 2;
       uint16_t main_color;
 
@@ -200,6 +226,14 @@ static int test_backdrop_1x1(const uint16_t *palette)
       }
 
       GFX.ClipColors  = (uint8_t) (rnd() & 1);
+      palette[0]      = (uint16_t) ((rnd() & 3) ? rnd() : 0);
+      if (!(round % 64))
+      {
+         const unsigned k = rnd() & 0x1f;
+
+         for (i = 0; i < 64; i++)
+            brightness_cap[i] = (uint8_t) (i < k ? i : k);
+      }
       GFX.FixedColour = (uint16_t) rnd();
       regs.StartY     = 0;
       regs.EndY       = rnd() % 4;
@@ -210,17 +244,16 @@ static int test_backdrop_1x1(const uint16_t *palette)
          for (x = left; x < right; x++)
             if (!GFX.DB[at + x])
             {
-               uint16_t with    = (GFX.SubZBuffer[at + x] & 0x20) ? GFX.SubScreen[at + x] : GFX.FixedColour;
-               GFX.S[at + x]    = add ? COLOR_ADD(main_color, with) : main_color;
+               GFX.S[at + x]    = blend(kind, main_color, GFX.SubScreen[at + x], GFX.SubZBuffer[at + x]);
                GFX.DB[at + x]   = 1;
             }
       target(2);
-      (add ? DrawBackdrop16Add_Normal1x1 : DrawBackdrop16_Normal1x1)(T_PPL * 2, left, right);
+      Renderers_DrawBackdrop16Normal1x1[kind](T_PPL * 2, left, right);
 
       if (differ())
       {
-         printf("backdrop 1x1 FAIL: round %u left %u right %u add %d clip %u\n", round,
-               (unsigned) left, (unsigned) right, add, (unsigned) GFX.ClipColors);
+         printf("backdrop 1x1 FAIL: round %u left %u right %u kind %u clip %u\n", round,
+               (unsigned) left, (unsigned) right, kind, (unsigned) GFX.ClipColors);
          return 1;
       }
    }
@@ -388,18 +421,9 @@ static int test_mosaic_edge(void)
 /* A tile in two parts, a pixel at a time, is the one that is drawn whole. */
 static int test_clipped(uint16_t *palette)
 {
-   static uint16_t halves[0x10000];
    unsigned round, i, k;
 
    /* What subtracting half looks up, as S9xGraphicsInit makes it. */
-   for (i = 0; i < 0x10000; i++)
-   {
-      const uint32_t r = i >> 11, g = (i >> 5) & MAX_GREEN, b = i & 0x1f;
-
-      halves[i] = (uint16_t) BUILD_PIXEL2((r & 0x10) ? r & 0x0f : 0,
-            (g & GREEN_HI_BIT) ? g & ~GREEN_HI_BIT : 0, (b & 0x10) ? b & 0x0f : 0);
-   }
-   GFX.ZERO          = halves;
    S9xInstallTileRenderers();
    BG.Buffer         = cache[0];
    BG.BufferFlip     = cache[1];
@@ -452,33 +476,6 @@ static int test_clipped(uint16_t *palette)
 
    printf("clipped ok, %u tiles\n", (unsigned) T_ROUNDS);
    return 0;
-}
-
-/* The colour math of a pixel, by the number the tables of renderers have. */
-static uint16_t blend(unsigned kind, uint16_t c, uint16_t sub, uint8_t sd)
-{
-   const uint16_t fixed = GFX.FixedColour, other = (sd & 0x20) ? sub : fixed;
-
-   /* clipped to black nothing is halved, and neither is it with the fixed
-    * colour where the subscreen would be */
-   if (GFX.ClipColors)
-      kind = kind == 2 ? 9 : kind == 5 ? 10 : kind == 3 ? 1 : kind == 6 ? 4 : kind == 8 ? 7 : kind;
-   else if (!(sd & 0x20))
-      kind = kind == 3 ? 9 : kind == 6 ? 10 : kind == 8 ? 7 : kind;
-   switch (kind)
-   {
-      case 0:  return c;
-      case 1:  return COLOR_ADD(c, other);
-      case 2:  return COLOR_ADD1_2(c, fixed);
-      case 3:
-      case 8:  return COLOR_ADD1_2(c, sub);
-      case 4:  return COLOR_SUB(c, other);
-      case 5:  return COLOR_SUB1_2(c, fixed);
-      case 6:  return COLOR_SUB1_2(c, sub);
-      case 7:  return COLOR_ADD_BRIGHTNESS(c, other);
-      case 9:  return COLOR_ADD(c, fixed);
-      default: return COLOR_SUB(c, fixed);
-   }
 }
 
 /* The layouts of a frame that is wider than the screen, whole tiles and cut ones,
@@ -590,10 +587,12 @@ static int test_wide(uint16_t *palette)
 
    printf("wide ok, %u tiles\n", (unsigned) 2 * T_ROUNDS);
 
-   for (round = 0; round < T_ROUNDS / 4; round++)
+   for (round = 0; round < T_ROUNDS; round++)
    {
       const uint32_t left = (rnd() & 1) ? 0 : rnd() % 256;
       const uint32_t right = (rnd() & 1) ? 256 : left + rnd() % (257 - left);
+      /* 4 or 2 of the frame for a pixel, or 1 for hires */
+      const uint32_t shape = 1U << (round % 3), wide = shape == 4 ? 4 : 2;
       uint32_t l, x, c;
 
       for (i = 0; i < T_PPL * 6; i++)
@@ -609,24 +608,35 @@ static int test_wide(uint16_t *palette)
       for (l = regs.StartY; l <= regs.EndY; l++)
          for (x = left; x < right; x++)
          {
-            const uint32_t cell = l * T_PPL + 4 * x;
+            const uint32_t cell = l * T_PPL + wide * x;
             const uint16_t colour = blend(k, GFX.ClipColors ? 0 : palette[0], subs[cell], subz[cell]);
 
-            for (c = 0; !GFX.DB[cell] && c < 4; c++)
-               GFX.S[cell + 3 - c] = colour;
-            if (!GFX.DB[cell])
-               memset(&GFX.DB[cell], 1, 4);
+            if (GFX.DB[cell])
+               continue;
+            memset(&GFX.DB[cell], 1, wide);
+            if (shape == 1)
+            {
+               GFX.S[cell + 1] = colour;
+               if (x != 255)
+                  GFX.S[cell + 2] = blend(k, GFX.ClipColors ? 0 : subs[cell + 2], palette[0], subz[cell]);
+               if (x == 0)
+                  GFX.S[cell] = blend(k, GFX.ClipColors ? 0 : subs[cell], palette[0], subz[cell]);
+            }
+            else
+               for (c = 0; c < wide; c++)
+                  GFX.S[cell + c] = colour;
          }
       target(2);
-      Renderers_DrawBackdrop16Normal4x1[k](regs.StartY * T_PPL, left, right);
+      (shape == 4 ? Renderers_DrawBackdrop16Normal4x1 : shape == 2 ? Renderers_DrawBackdrop16Normal2x1
+            : Renderers_DrawBackdrop16Hires)[k](regs.StartY * T_PPL, left, right);
       if (differ())
       {
-         printf("backdrop 4x1 FAIL: kind %u, round %u, %u to %u\n", k, round, (unsigned) left, (unsigned) right);
+         printf("wide backdrop FAIL: shape %u, kind %u, round %u, %u to %u\n", (unsigned) shape, k, round, (unsigned) left, (unsigned) right);
          return 1;
       }
    }
    regs.StartY = regs.EndY = 0;
-   printf("backdrop 4x1 ok, %u spans\n", (unsigned) (T_ROUNDS / 4));
+   printf("wide backdrop ok, %u spans\n", (unsigned) T_ROUNDS);
    return 0;
 }
 
@@ -1012,6 +1022,7 @@ static int test_mode7(uint16_t *palette)
 
 int main(void)
 {
+   static uint16_t halves[0x10000];
    uint16_t *palette;
    unsigned i;
    int failed;
@@ -1043,6 +1054,15 @@ int main(void)
 
    for (i = 0; i < 256; i++)
       palette[i] = (uint16_t) rnd();
+
+   for (i = 0; i < 0x10000; i++)
+   {
+      const uint32_t r = i >> 11, g = (i >> 5) & MAX_GREEN, b = i & 0x1f;
+
+      halves[i] = (uint16_t) BUILD_PIXEL2((r & 0x10) ? r & 0x0f : 0,
+            (g & GREEN_HI_BIT) ? g & ~GREEN_HI_BIT : 0, (b & 0x10) ? b & 0x0f : 0);
+   }
+   GFX.ZERO = halves;
 
    failed = test_backdrop(palette);
    if (!failed)
