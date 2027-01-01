@@ -516,6 +516,7 @@ void SetupOBJ (void)
                   AnyOBJOnLine[Y_one] = TRUE;
                }
 
+					OBJOnLine[Y_one][S] = line;
 					if (S9xCurRenderRegs->OBJ[S].VFlip)
 						/* Yes, Width not Height. It so happens that the*/
 						/* sprites with H=2*W flip as two WxW sprites.*/
