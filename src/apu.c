@@ -665,6 +665,51 @@ static void dsp_init_gauss( void )
 	}
 }
 
+/* Eight samples at once.  DSP_VEC_MUL is the low half of the shifted product. */
+#if defined(__SSE2__)
+#define DSP_VEC
+typedef __m128i dsp_vec_t;
+#define DSP_VEC_LOAD( from )      _mm_loadu_si128( (const __m128i *) (from) )
+#define DSP_VEC_LOAD_2( lo, hi )  _mm_castps_si128( _mm_loadh_pi( _mm_castsi128_ps( \
+		_mm_loadl_epi64( (const __m128i *) (lo) ) ), (const __m64 *) (hi) ) )
+#define DSP_VEC_STORE( to, a )    _mm_storeu_si128( (__m128i *) (to), a )
+#define DSP_VEC_ALL( value )      _mm_set1_epi16( (short) (value) )
+#define DSP_VEC_ADD( a, b )       _mm_add_epi16( a, b )
+#define DSP_VEC_ADDS( a, b )      _mm_adds_epi16( a, b )
+#define DSP_VEC_EVEN( a )         _mm_and_si128( a, _mm_set1_epi16( -2 ) )
+#define DSP_VEC_HALF( a )         _mm_srai_epi16( a, 1 )
+#define DSP_VEC_DOWN( a, bits )   _mm_srli_epi64( a, bits )
+#define DSP_VEC_GET( a, i )       _mm_extract_epi16( a, i )
+#define DSP_VEC_ZIP( l, r, lo, hi ) \
+	(lo) = _mm_unpacklo_epi16( l, r ); \
+	(hi) = _mm_unpackhi_epi16( l, r )
+#define DSP_VEC_MUL( a, b, bits ) _mm_or_si128( \
+		_mm_srli_epi16( _mm_mullo_epi16( a, b ), bits ), \
+		_mm_slli_epi16( _mm_mulhi_epi16( a, b ), 16 - (bits) ) )
+#elif (defined(__ARM_NEON) || defined(__ARM_NEON__)) && !defined(MSB_FIRST)
+#define DSP_VEC
+typedef int16x8_t dsp_vec_t;
+#define DSP_VEC_LOAD( from )      vld1q_s16( from )
+#define DSP_VEC_LOAD_2( lo, hi )  vcombine_s16( vld1_s16( lo ), vld1_s16( hi ) )
+#define DSP_VEC_STORE( to, a )    vst1q_s16( to, a )
+#define DSP_VEC_ALL( value )      vdupq_n_s16( (int16_t) (value) )
+#define DSP_VEC_ADD( a, b )       vaddq_s16( a, b )
+#define DSP_VEC_ADDS( a, b )      vqaddq_s16( a, b )
+#define DSP_VEC_EVEN( a )         vandq_s16( a, vdupq_n_s16( -2 ) )
+#define DSP_VEC_HALF( a )         vshrq_n_s16( a, 1 )
+#define DSP_VEC_DOWN( a, bits )   vreinterpretq_s16_u64( vshrq_n_u64( vreinterpretq_u64_s16( a ), bits ) )
+#define DSP_VEC_GET( a, i )       vgetq_lane_s16( a, i )
+#define DSP_VEC_ZIP( l, r, lo, hi ) \
+{ \
+	const int16x8x2_t zip_ = vzipq_s16( l, r ); \
+	(lo) = zip_.val [0]; \
+	(hi) = zip_.val [1]; \
+}
+#define DSP_VEC_MUL( a, b, bits ) vcombine_s16( \
+		vshrn_n_s32( vmull_s16( vget_low_s16( a ),  vget_low_s16( b ) ),  bits ), \
+		vshrn_n_s32( vmull_s16( vget_high_s16( a ), vget_high_s16( b ) ), bits ) )
+#endif
+
 /* The oldest three wrap around and the newest is clamped, as in the echo
  * filter, and sixteen bits are enough here for the same reason. */
 static INLINE int dsp_interpolate( dsp_voice_t *v )
@@ -1646,7 +1691,56 @@ typedef struct
 			break; \
 	}
 
-/* Runs one voice.  0 if the echo is in the way. */
+#ifdef DSP_VEC
+/* The same with dsp_interpolate, two samples at a time as far as that goes. */
+#define DSP_BLOCK_GAUSS( output, count, on ) \
+{ \
+	const int16_t *const buf_ = &v->buf [v->buf_pos]; \
+	const int first_ = count; \
+	int pos_ = v->interp_pos; \
+	int16_t envs_ [8]; \
+	dsp_vec_t env_, step_; \
+	memset( envs_, 0, sizeof envs_ ); \
+	envs_ [0] = (int16_t) env; \
+	envs_ [4] = (int16_t) (env - step); \
+	env_  = DSP_VEC_LOAD( envs_ ); \
+	step_ = DSP_VEC_ALL( -2 * step ); \
+	while ( count >= 2 && pos_ < 0x4000 ) \
+	{ \
+		const int next_ = pos_ + pitch; \
+		const dsp_vec_t p_ = DSP_VEC_MUL( \
+				DSP_VEC_LOAD_2( &buf_ [pos_ >> 12], &buf_ [next_ >> 12] ), \
+				DSP_VEC_LOAD_2( gauss_phase [pos_ >> 4 & 0xFF], gauss_phase [next_ >> 4 & 0xFF] ), 11 ); \
+		dsp_vec_t s_ = DSP_VEC_ADD( p_, DSP_VEC_DOWN( p_, 16 ) ); \
+		s_    = DSP_VEC_ADD( s_, DSP_VEC_DOWN( p_, 32 ) ); \
+		s_    = DSP_VEC_ADDS( s_, DSP_VEC_DOWN( p_, 48 ) ); \
+		s_    = DSP_VEC_MUL( DSP_VEC_EVEN( s_ ), env_, 11 ); \
+		env_  = DSP_VEC_ADD( env_, step_ ); \
+		output [0] = (int16_t) (DSP_VEC_GET( s_, 0 ) & ~1); \
+		output [1] = (int16_t) (DSP_VEC_GET( s_, 4 ) & ~1); \
+		output += 2; \
+		count  -= 2; \
+		pos_ = next_; \
+		if ( next_ >= 0x4000 ) \
+		{ \
+			on   = 1; \
+			env += step; /* that one is for the caller */ \
+			break; \
+		} \
+		pos_ += pitch; \
+	} \
+	env -= (first_ - count) * step; \
+	v->interp_pos = pos_; \
+	if ( count && !on ) \
+		DSP_BLOCK_OUTPUT( (dsp_interpolate( v ) * env) >> 11 & ~1 ) \
+}
+#else
+#define DSP_BLOCK_GAUSS( output, count, on ) \
+	DSP_BLOCK_OUTPUT( (dsp_interpolate( v ) * env) >> 11 & ~1 )
+#endif
+
+/* Runs one voice.  0 if the echo is in the way, and 2 if it was silent for all
+ * of it. */
 static int dsp_block_voice( dsp_block_t *b, dsp_voice_t *v, int first, const int16_t *prev, int16_t *out )
 {
 	const int pitch = DSP_VOICE_PITCH( v );
@@ -1668,11 +1762,12 @@ static int dsp_block_voice( dsp_block_t *b, dsp_voice_t *v, int first, const int
 		{
 			/* Silent from here on: it only moves on through its sample. */
 			int m = (int) (end - o);
+			const int all = (o == out) ? 2 : 1;
 
 			memset( o, 0, m * sizeof *o );
 			v->t_envx_out = 0;
 			if ( !pitch && v->interp_pos < 0x4000 )
-				return 1;
+				return all;
 			do
 			{
 				if ( v->interp_pos < 0x4000 )
@@ -1690,7 +1785,7 @@ static int dsp_block_voice( dsp_block_t *b, dsp_voice_t *v, int first, const int
 						return 0;
 				}
 			} while ( --m );
-			return 1;
+			return all;
 		}
 
 		/* A released voice that is not at its end fades out by itself. */
@@ -1716,7 +1811,7 @@ static int dsp_block_voice( dsp_block_t *b, dsp_voice_t *v, int first, const int
 				if ( silent )
 					DSP_BLOCK_OUTPUT( 0 )
 				else if ( dsp_interp_mode == DSP_INTERP_GAUSSIAN )
-					DSP_BLOCK_OUTPUT( (dsp_interpolate( v ) * env) >> 11 & ~1 )
+					DSP_BLOCK_GAUSS( o, m, on )
 				else if ( dsp_interp_mode == DSP_INTERP_CUBIC )
 					DSP_BLOCK_OUTPUT( (dsp_interpolate_cubic( v ) * env) >> 11 & ~1 )
 				else
@@ -1789,36 +1884,143 @@ static int dsp_block_voice( dsp_block_t *b, dsp_voice_t *v, int first, const int
 	return 1;
 }
 
-/* Adds a voice's output on one side. */
-static void dsp_block_mix( int16_t *mix, const int16_t *out, int volume, int count )
+/* Adds a voice's output on one side, and to the echo if there is one. */
+static void dsp_block_mix( int16_t *mix, int16_t *echo, const int16_t *out, int volume, int count )
 {
 	int i = 0;
 
-#if defined(__SSE2__)
-	const __m128i vol = _mm_set1_epi16( (short) volume );
+#ifdef DSP_VEC
+	const dsp_vec_t vol = DSP_VEC_ALL( volume );
 
-	for ( ; i < count; i += 8 )
-	{
-		const __m128i o  = _mm_loadu_si128( (const __m128i *) &out [i] );
-		const __m128i lo = _mm_srli_epi16( _mm_mullo_epi16( o, vol ), 7 );
-		const __m128i hi = _mm_slli_epi16( _mm_mulhi_epi16( o, vol ), 9 );
+	if ( echo )
+		for ( ; i < count; i += 8 )
+		{
+			const dsp_vec_t amp = DSP_VEC_MUL( DSP_VEC_LOAD( &out [i] ), vol, 7 );
 
-		_mm_storeu_si128( (__m128i *) &mix [i], _mm_adds_epi16(
-					_mm_loadu_si128( (const __m128i *) &mix [i] ), _mm_or_si128( lo, hi ) ) );
-	}
-#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
-	for ( ; i < count; i += 4 )
-		vst1_s16( &mix [i], vqadd_s16( vld1_s16( &mix [i] ),
-					vshrn_n_s32( vmull_n_s16( vld1_s16( &out [i] ), (int16_t) volume ), 7 ) ) );
+			DSP_VEC_STORE( &mix [i], DSP_VEC_ADDS( DSP_VEC_LOAD( &mix [i] ), amp ) );
+			DSP_VEC_STORE( &echo [i], DSP_VEC_ADDS( DSP_VEC_LOAD( &echo [i] ), amp ) );
+		}
+	else
+		for ( ; i < count; i += 8 )
+			DSP_VEC_STORE( &mix [i], DSP_VEC_ADDS( DSP_VEC_LOAD( &mix [i] ),
+						DSP_VEC_MUL( DSP_VEC_LOAD( &out [i] ), vol, 7 ) ) );
 #else
 	for ( ; i < count; i++ )
 	{
-		int sum = mix [i] + ((out [i] * volume) >> 7);
+		const int amp = (out [i] * volume) >> 7;
+		int sum = mix [i] + amp;
 		CLAMP16( sum );
 		mix [i] = (int16_t) sum;
+		if ( echo )
+		{
+			sum = echo [i] + amp;
+			CLAMP16( sum );
+			echo [i] = (int16_t) sum;
+		}
 	}
 #endif
 }
+
+#ifdef DSP_VEC
+/* dsp_echo_run for many samples, if there is room for all.  If they write to the
+ * buffer as well they have to be in one piece of it, so that what they read is from
+ * before all of that.  Returns where the output goes on, or NULL. */
+static short *dsp_block_echo( const int16_t *main_l, const int16_t *main_r,
+		const int16_t *echo_l, const int16_t *echo_r, int flg, short *out, int count )
+{
+	int16_t line [ECHO_HIST_SIZE - 1 + DSP_BLOCK + 8] [2]; /* seven from before, and these */
+	int16_t back [DSP_BLOCK + 8] [2];
+	int16_t sums [DSP_BLOCK + 8] [2];
+	dsp_vec_t fir [ECHO_HIST_SIZE];
+	const dsp_vec_t mvol_l = DSP_VEC_ALL( (int8_t) dsp_m.regs [R_MVOLL] );
+	const dsp_vec_t mvol_r = DSP_VEC_ALL( (int8_t) dsp_m.regs [R_MVOLR] );
+	const dsp_vec_t evol_l = DSP_VEC_ALL( (int8_t) dsp_m.regs [R_EVOLL] );
+	const dsp_vec_t evol_r = DSP_VEC_ALL( (int8_t) dsp_m.regs [R_EVOLR] );
+	const dsp_vec_t efb    = DSP_VEC_ALL( (int8_t) dsp_m.regs [R_EFB] );
+	dsp_vec_t mvol, evol, unused;
+	const int page   = dsp_m.t_esa * 0x100;
+	const int edl    = (dsp_m.regs [R_EDL] & 0x0F) * 0x800;
+	int length = dsp_m.echo_offset ? dsp_m.echo_length : edl;
+	int offset = dsp_m.echo_offset;
+	int16_t (*hist) [2] = dsp_m.echo_hist_pos + 1;
+	int i, k;
+
+	if ( page + offset + 4 > 0xFFC0 || page + length > 0xFFC0 || page + edl > 0xFFC0
+			|| out + count * 2 > dsp_m.out_end || (!(flg & 0x20) && offset + count * 4 > length) )
+		return NULL;
+
+	DSP_VEC_ZIP( mvol_l, mvol_r, mvol, unused );
+	DSP_VEC_ZIP( evol_l, evol_r, evol, unused );
+	(void) unused;
+
+	if ( hist >= &dsp_m.echo_hist [ECHO_HIST_SIZE] )
+		hist = dsp_m.echo_hist;
+	memcpy( line [0], hist [1], (ECHO_HIST_SIZE - 1) * sizeof line [0] );
+	for ( i = 0; i < count; i += k )
+	{
+		/* One at least: with a length of 0 it is the first again and again. */
+		k = (length - offset) >> 2;
+		if ( k > count - i )
+			k = count - i;
+		if ( k < 1 )
+			k = 1;
+		memcpy( line [ECHO_HIST_SIZE - 1 + i], &dsp_m.ram [page + offset], k * sizeof line [0] );
+		if ( !offset )
+			length = edl;
+		offset += k * 4;
+		if ( offset >= length )
+		{
+			offset = 0;
+			if ( i + k < count )
+				length = edl;
+		}
+	}
+	for ( i = 0; i < ECHO_HIST_SIZE; i++ )
+		fir [i] = DSP_VEC_ALL( dsp_m.fir [i] [0] );
+
+	for ( i = 0; i < count; i += 4 )
+	{
+		int16_t (*const in) [2] = &line [i];
+		dsp_vec_t s, newest, m, e, next;
+
+		newest = DSP_VEC_HALF( DSP_VEC_LOAD( in [ECHO_HIST_SIZE - 1] ) );
+		DSP_VEC_STORE( in [ECHO_HIST_SIZE - 1], newest );
+
+		s = DSP_VEC_MUL( DSP_VEC_LOAD( in [0] ), fir [0], 6 );
+		for ( k = 1; k < ECHO_HIST_SIZE - 1; k++ )
+			s = DSP_VEC_ADD( s, DSP_VEC_MUL( DSP_VEC_LOAD( in [k] ), fir [k], 6 ) );
+		s = DSP_VEC_EVEN( DSP_VEC_ADDS( s, DSP_VEC_MUL( newest, fir [ECHO_HIST_SIZE - 1], 6 ) ) );
+
+		DSP_VEC_ZIP( DSP_VEC_LOAD( &main_l [i] ), DSP_VEC_LOAD( &main_r [i] ), m, next );
+		DSP_VEC_STORE( sums [i], DSP_VEC_ADDS( DSP_VEC_MUL( m, mvol, 7 ), DSP_VEC_MUL( s, evol, 7 ) ) );
+
+		DSP_VEC_ZIP( DSP_VEC_LOAD( &echo_l [i] ), DSP_VEC_LOAD( &echo_r [i] ), e, next );
+		DSP_VEC_STORE( back [i], DSP_VEC_EVEN( DSP_VEC_ADDS( e, DSP_VEC_MUL( s, efb, 7 ) ) ) );
+		(void) next;
+	}
+
+	if ( flg & 0x40 )
+		memset( out, 0, count * sizeof sums [0] );
+	else
+		memcpy( out, sums, count * sizeof sums [0] );
+	if ( !(flg & 0x20) )
+		memcpy( &dsp_m.ram [page + dsp_m.echo_offset], back, count * sizeof back [0] );
+
+	/* The last eight are the history of what comes next. */
+	k = (int) (dsp_m.echo_hist_pos - dsp_m.echo_hist);
+	for ( i = (count > ECHO_HIST_SIZE) ? count - ECHO_HIST_SIZE : 0; i < count; i++ )
+	{
+		const int to = (k + 1 + i) & (ECHO_HIST_SIZE - 1);
+		memcpy( dsp_m.echo_hist [to], line [ECHO_HIST_SIZE - 1 + i], sizeof line [0] );
+		memcpy( dsp_m.echo_hist [to + ECHO_HIST_SIZE], line [ECHO_HIST_SIZE - 1 + i], sizeof line [0] );
+	}
+	dsp_m.echo_hist_pos = &dsp_m.echo_hist [(k + count) & (ECHO_HIST_SIZE - 1)];
+
+	dsp_m.echo_length = length;
+	dsp_m.echo_offset = offset;
+	return out + count * 2;
+}
+#endif
 
 /* Runs up to this many samples and returns how many.  That is none if the echo is in
  * the way.  What is there for save states is left to the sample after them. */
@@ -1832,7 +2034,7 @@ static int dsp_run_block( int count )
 	const int flg     = dsp_m.regs [R_FLG];
 	const int counter = dsp_m.counter;
 	const int noise   = dsp_m.noise;
-	int endx, i, k, wait, sample;
+	int endx, i, k, wait, sample, silent;
 	int next = 0; /* what voice 0 leaves */
 	short *out = dsp_m.out;
 
@@ -1892,22 +2094,23 @@ static int dsp_run_block( int count )
 		if ( !i )
 		{
 			o [0] = (int16_t) dsp_m.t_output;
-			if ( !dsp_block_voice( &b, v, 1, NULL, &o [1] ) )
+			if ( !(silent = dsp_block_voice( &b, v, 1, NULL, &o [1] )) )
 				break;
+			if ( o [0] )
+				silent = 1;
+			next = o [count];
 			b.dir.second = b.dir.page + dsp_m.regs [0x20 + V_SRCN] * 4;
 		}
-		else if ( !dsp_block_voice( &b, v, 0, outs [~i & 1], o ) )
+		else if ( !(silent = dsp_block_voice( &b, v, 0, outs [~i & 1], o )) )
 			break;
 
-		dsp_block_mix( main_l, o, vol_l, count );
-		dsp_block_mix( main_r, o, vol_r, count );
-		if ( dsp_m.t_eon & v->vbit )
+		if ( silent != 2 )
 		{
-			dsp_block_mix( echo_l, o, vol_l, count );
-			dsp_block_mix( echo_r, o, vol_r, count );
+			const int eon = dsp_m.t_eon & v->vbit;
+
+			dsp_block_mix( main_l, eon ? echo_l : NULL, o, vol_l, count );
+			dsp_block_mix( main_r, eon ? echo_r : NULL, o, vol_r, count );
 		}
-		if ( !i )
-			next = o [count];
 	}
 	if ( i < VOICE_COUNT )
 	{
@@ -1924,10 +2127,17 @@ static int dsp_run_block( int count )
 	if ( dsp_m.counter < 0 )
 		dsp_m.counter += COUNTER_RANGE;
 
-	for ( k = 0; k < count; k++ )
+#ifdef DSP_VEC
+	out = dsp_block_echo( main_l, main_r, echo_l, echo_r, flg, out, count );
+	if ( !out )
+#endif
 	{
-		int in_l, in_r;
-		out = dsp_echo_run( main_l [k], main_r [k], echo_l [k], echo_r [k], flg, out, &in_l, &in_r );
+		out = dsp_m.out;
+		for ( k = 0; k < count; k++ )
+		{
+			int in_l, in_r;
+			out = dsp_echo_run( main_l [k], main_r [k], echo_l [k], echo_r [k], flg, out, &in_l, &in_r );
+		}
 	}
 	dsp_m.out      = out;
 	dsp_m.t_output = next;
@@ -2719,10 +2929,29 @@ static int dsp_late_add( int count )
 			{
 				dsp_voice_t *const v = &dsp_m.voices [i];
 				const dsp_dir_t *const from = i ? &dir : NULL;
+				const int pitch = DSP_VOICE_PITCH( v );
 				dsp_fetch_t f;
 
+				/* Mostly none of these samples gets to the next group. */
+				if ( v->interp_pos + (count - 1) * pitch < 0x4000 )
+				{
+					v->interp_pos += count * pitch;
+					if ( !i )
+					{
+						DSP_VOICE_FETCH( f, v, dir.page + v->regs [V_SRCN] * 4 );
+						dsp_m.regs [R_ENDX]  |= dsp_m.t_looped;
+						dsp_m.t_looped        = 0;
+						dsp_m.t_brr_next_addr = f.next_addr;
+						dsp_m.t_adsr0         = f.adsr0;
+						dsp_m.t_brr_header    = f.header;
+						dsp_m.t_brr_byte      = f.brr_byte;
+						dsp_m.t_pitch         = pitch;
+					}
+					continue;
+				}
+
 				f.next_addr = f.adsr0 = f.header = f.brr_byte = 0;
-				f.pitch     = DSP_VOICE_PITCH( v );
+				f.pitch     = pitch;
 				for ( k = count; k; k-- )
 				{
 					int looped = 0;
