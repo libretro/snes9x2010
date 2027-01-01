@@ -229,6 +229,11 @@ extern bool reduce_sprite_flicker;
 
 #define TILE_PLUS(t, x)	(((t) & 0xfc00) | (((t) + (x)) & 0x3ff))
 
+/* How much of each line of GFX.SubZBuffer is clear, and for which length of a line.
+ * See S9xClearDepth. */
+static uint16_t	SubDepthClear[MAX_SNES_HEIGHT + 2];
+static uint32_t	SubDepthPPL;
+
 uint8_t S9xGraphicsInit (void)
 {
 	uint32_t r, g, b;
@@ -260,6 +265,7 @@ uint8_t S9xGraphicsInit (void)
 	GFX.SubScreen  = (uint16_t *) malloc(GFX.ScreenSize * sizeof(uint16_t));
 	GFX.ZBuffer    = (uint8_t *)  malloc(GFX.ScreenSize);
 	GFX.SubZBuffer = (uint8_t *)  malloc(GFX.ScreenSize);
+	memset(SubDepthClear, 0, sizeof(SubDepthClear));
 
 	if (!GFX.X2 || !GFX.ZERO || !GFX.SubScreen || !GFX.ZBuffer || !GFX.SubZBuffer)
 	{
@@ -2791,17 +2797,31 @@ void S9xRenderDrain (void);
 /* Clears the depth of the pixels the span is about to draw, in both buffers:
  * colour math looks in that of the subscreen for what has been drawn there
  * even if nothing has.  No other part of them is read before it is cleared
- * for a span of its own. */
-static void S9xClearDepth (void)
+ * for a span of its own.
+ *
+ * That of the subscreen stays as it is where none is drawn, so a line of it that is
+ * clear does not have to be cleared again. */
+static void S9xClearDepth (int sub)
 {
 	const size_t width = S9xCurRenderRegs->RenderedScreenWidth;
 	size_t at          = S9xCurRenderRegs->StartY * S9xCurRenderRegs->PPL;
 	uint32_t y;
 
+	if (SubDepthPPL != S9xCurRenderRegs->PPL)
+	{
+		SubDepthPPL = S9xCurRenderRegs->PPL;
+		memset(SubDepthClear, 0, sizeof(SubDepthClear));
+	}
 	for (y = S9xCurRenderRegs->StartY; y <= S9xCurRenderRegs->EndY; y++, at += S9xCurRenderRegs->PPL)
 	{
 		memset(GFX.ZBuffer + at,    0, width);
-		memset(GFX.SubZBuffer + at, 0, width);
+		if (SubDepthClear[y] < width)
+		{
+			memset(GFX.SubZBuffer + at, 0, width);
+			SubDepthClear[y] = (uint16_t) width;
+		}
+		if (sub)
+			SubDepthClear[y] = 0;
 	}
 }
 
@@ -2848,7 +2868,7 @@ static void S9xRenderSpan (void)
 	   DRAW_BACKDROP_NO_MATH and DrawBackdrop macros below, which inline
 	   into this function's scope.  They look unused at this declaration
 	   point but the macros need them. */
-	int clip;
+	int clip, sub;
 	uint32_t Offset;
 
 	/* The renderer's own copy; see SRenderRegs.FixedColour. */
@@ -2870,15 +2890,16 @@ static void S9xRenderSpan (void)
 		if (S9xCurRenderRegs->RecomputeClipWindows)
 			S9xComputeClipWindows();
 
-		S9xClearDepth();
+		/* If hires (Mode 5/6 or pseudo-hires) or math is to be done
+		   involving the subscreen, then we need to render the subscreen... */
+		sub = S9xCurRenderRegs->BGMode == 5 || S9xCurRenderRegs->BGMode == 6 || S9xCurRenderRegs->PseudoHires ||
+			((S9xRenderFillRAM(0x2130) & 0x30) != 0x30 && (S9xRenderFillRAM(0x2130) & 2) && (S9xRenderFillRAM(0x2131) & 0x3f) && (S9xRenderFillRAM(0x212d) & 0x1f));
+		S9xClearDepth(sub || S9xCurRenderRegs->SFXSpeedupHack);
 
 		if(!S9xCurRenderRegs->SFXSpeedupHack)
 		{
-			if (S9xCurRenderRegs->BGMode == 5 || S9xCurRenderRegs->BGMode == 6 || S9xCurRenderRegs->PseudoHires ||
-					((S9xRenderFillRAM(0x2130) & 0x30) != 0x30 && (S9xRenderFillRAM(0x2130) & 2) && (S9xRenderFillRAM(0x2131) & 0x3f) && (S9xRenderFillRAM(0x212d) & 0x1f)))
+			if (sub)
 			{
-				/* If hires (Mode 5/6 or pseudo-hires) or math is to be done
-				   involving the subscreen, then we need to render the subscreen... */
 				RenderScreen(TRUE);
 				if(S9xCurRenderRegs->RenderSub)
 				{
