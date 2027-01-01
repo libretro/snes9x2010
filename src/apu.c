@@ -1807,15 +1807,15 @@ typedef struct
 	DSP_BLOCK_OUTPUT( (dsp_interpolate( v ) * env) >> 11 & ~1 )
 #endif
 
-/* Runs one voice.  0 if the echo is in the way, and 2 if it was silent for all
- * of it. */
-static int dsp_block_voice( dsp_block_t *b, dsp_voice_t *v, int first, const int16_t *prev, int16_t *out )
+/* Runs one voice for some samples, the first of which has this number in the block.
+ * 0 if the echo is in the way, and 2 if it was silent for all of it. */
+static int dsp_block_voice( dsp_block_t *b, dsp_voice_t *v, int first, const int16_t *prev, int16_t *out, int count )
 {
 	const int pitch = DSP_VOICE_PITCH( v );
 	const int adsr0 = v->regs [V_ADSR0];
 	const int slow  = (dsp_m.t_pmon | dsp_m.t_non) & v->vbit;
 	int16_t *o      = out;
-	int16_t *const end = out + b->count;
+	int16_t *const end = out + count;
 	int quiet = 0; /* for so many samples the envelope stays as it is */
 	int block = v->brr_addr;
 
@@ -2092,6 +2092,81 @@ static short *dsp_block_echo( const int16_t *main_l, const int16_t *main_r,
 
 /* Runs up to this many samples and returns how many.  That is none if the echo is in
  * the way.  What is there for save states is left to the sample after them. */
+/* The SPC700 mostly writes to the volume, the pitch and the envelope of a voice, and
+ * the other voices have nothing to do with that.  So if the DSP is left behind it can
+ * stay so: the write is kept, with how many samples were due before it, and the voice
+ * comes to it at that sample.
+ *
+ * The register has the new value at once, as the SPC700 can read it. */
+#define DSP_KEPT	64
+
+static struct
+{
+	int count;
+	int voices;             /* those that have any */
+	int done;               /* samples of this run that are over */
+	struct
+	{
+		uint8_t reg;
+		uint8_t value;  /* the other one: what was there, or what will be */
+		uint8_t there;
+		uint8_t at;
+	} write [DSP_KEPT];
+} dsp_kept;
+
+static INLINE void dsp_kept_swap( int i )
+{
+	uint8_t *const reg  = &dsp_m.regs [dsp_kept.write [i].reg];
+	const uint8_t value = *reg;
+
+	*reg = dsp_kept.write [i].value;
+	dsp_kept.write [i].value = value;
+	dsp_kept.write [i].there = !dsp_kept.write [i].there;
+}
+
+/* One voice of a block in pieces, between the writes to it, and its part of the sums.
+ * 0 as from dsp_block_voice. */
+static S9X_NOINLINE_HOT int dsp_block_pieces( dsp_block_t *b, dsp_voice_t *v, const int16_t *prev, int16_t *out,
+		int16_t *main_l, int16_t *main_r, int16_t *echo_l, int16_t *echo_r )
+{
+	const int voice = (int) (v - dsp_m.voices);
+	int at = 0, i = 0;
+
+	while ( at < b->count )
+	{
+		int16_t piece [DSP_BLOCK + 8];
+		int to = b->count, silent;
+
+		for ( ; i < dsp_kept.count; i++ )
+			if ( dsp_kept.write [i].reg >> 4 == voice && !dsp_kept.write [i].there )
+			{
+				const int then = dsp_kept.write [i].at - dsp_kept.done;
+
+				if ( then > at )
+				{
+					if ( then < to )
+						to = then;
+					break;
+				}
+				dsp_kept_swap( i );
+			}
+
+		silent = dsp_block_voice( b, v, at, prev + at, out + at, to - at );
+		if ( !silent )
+			return 0;
+		if ( silent != 2 )
+		{
+			/* The sums are done in eights, and get nothing after the end. */
+			memset( piece, 0, sizeof piece );
+			memcpy( piece, out + at, (to - at) * sizeof *out );
+			dsp_block_mix( main_l + at, echo_l ? echo_l + at : NULL, piece, (int8_t) v->regs [V_VOLL], to - at );
+			dsp_block_mix( main_r + at, echo_r ? echo_r + at : NULL, piece, (int8_t) v->regs [V_VOLR], to - at );
+		}
+		at = to;
+	}
+	return 1;
+}
+
 static int dsp_run_block( int count )
 {
 	static dsp_voice_t before [VOICE_COUNT];
@@ -2162,14 +2237,22 @@ static int dsp_run_block( int count )
 		if ( !i )
 		{
 			o [0] = (int16_t) dsp_m.t_output;
-			if ( !(silent = dsp_block_voice( &b, v, 1, NULL, &o [1] )) )
+			if ( !(silent = dsp_block_voice( &b, v, 1, NULL, &o [1], count )) )
 				break;
 			if ( o [0] )
 				silent = 1;
 			next = o [count];
 			b.dir.second = b.dir.page + dsp_m.regs [0x20 + V_SRCN] * 4;
 		}
-		else if ( !(silent = dsp_block_voice( &b, v, 0, outs [~i & 1], o )) )
+		else if ( dsp_kept.voices >> i & 1 )
+		{
+			const int eon = dsp_m.t_eon & v->vbit;
+
+			if ( !dsp_block_pieces( &b, v, outs [~i & 1], o, main_l, main_r, eon ? echo_l : NULL, eon ? echo_r : NULL ) )
+				break;
+			continue;
+		}
+		else if ( !(silent = dsp_block_voice( &b, v, 0, outs [~i & 1], o, count )) )
 			break;
 
 		if ( silent != 2 )
@@ -2182,6 +2265,9 @@ static int dsp_run_block( int count )
 	}
 	if ( i < VOICE_COUNT )
 	{
+		for ( k = dsp_kept.count - 1; k >= 0; k-- )
+			if ( dsp_kept.write [k].there && dsp_kept.write [k].at >= dsp_kept.done )
+				dsp_kept_swap( k );
 		memcpy( dsp_m.voices, before, sizeof before );
 		dsp_m.counter = counter;
 		dsp_m.noise   = noise;
@@ -2373,7 +2459,35 @@ static void dsp_run_each( int samples )
 static int dsp_settled; /* samples since a register was written, up to DSP_SETTLED */
 #define DSP_SETTLED	4
 
-static void dsp_run( int samples )
+/* One by one, with what was written in between */
+static void dsp_run_alone( int samples )
+{
+	while ( dsp_kept.count && samples )
+	{
+		int i, count = samples;
+
+		for ( i = 0; i < dsp_kept.count; i++ )
+			if ( !dsp_kept.write [i].there )
+			{
+				const int then = dsp_kept.write [i].at - dsp_kept.done;
+
+				if ( then > 0 )
+				{
+					if ( then < count )
+						count = then;
+					break;
+				}
+				dsp_kept_swap( i );
+			}
+		dsp_run_each( count );
+		dsp_kept.done += count;
+		samples       -= count;
+	}
+	if ( samples )
+		dsp_run_each( samples );
+}
+
+static void dsp_run_all( int samples )
 {
 	int alone = DSP_SETTLED - dsp_settled;
 
@@ -2390,7 +2504,7 @@ static void dsp_run( int samples )
 			int i, count, busy = 0;
 
 			if ( alone )
-				dsp_run_each( alone );
+				dsp_run_alone( alone );
 			samples -= alone;
 			alone    = 1;
 			for ( i = 0; i < VOICE_COUNT; i++ )
@@ -2402,6 +2516,7 @@ static void dsp_run( int samples )
 			{
 				count    = dsp_run_block( samples > DSP_BLOCK ? DSP_BLOCK : samples - 1 );
 				samples -= count;
+				dsp_kept.done += count;
 			} while ( count && samples > DSP_BLOCK_MIN );
 			if ( !count )
 				alone = samples > DSP_BLOCK ? DSP_BLOCK : samples;
@@ -2409,7 +2524,29 @@ static void dsp_run( int samples )
 		if ( !samples )
 			return;
 	}
-	dsp_run_each( samples );
+	dsp_run_alone( samples );
+}
+
+static void dsp_run( int samples )
+{
+	int i;
+
+	if ( !dsp_kept.count )
+	{
+		dsp_run_all( samples );
+		return;
+	}
+
+	/* First as it was before all of them, and in the end as it is now */
+	dsp_kept.done = 0;
+	for ( i = dsp_kept.count - 1; i >= 0; i-- )
+		dsp_kept_swap( i );
+	dsp_run_all( samples );
+	for ( i = 0; i < dsp_kept.count; i++ )
+		if ( !dsp_kept.write [i].there )
+			dsp_kept_swap( i );
+	dsp_kept.count  = 0;
+	dsp_kept.voices = 0;
 }
 
 /* Sets destination for output samples. The caller is responsible for
@@ -2778,6 +2915,8 @@ void spc_enable_rom( int enable )
  * well: what it reads is kept, and if that changes the DSP catches up.  The same is
  * done for one that writes, if that is nothing but zeros where there are zeros. */
 #define DSP_LATE_MAX	64	/* so many samples at the most */
+#define DSP_LATE_SAMPLES	(DSP_LATE_MAX + 8)
+#define DSP_LATE_GROUPS( v )	(((DSP_LATE_SAMPLES * DSP_VOICE_PITCH( v )) >> 14) + 2)
 #define DSP_LATE_PAUSE	2	/* lines before it is tried again */
 
 #define DSP_LATE_BITS	6	/* of an address, for what is marked as one */
@@ -2795,6 +2934,8 @@ static struct
 	int write_at [2];
 	int write_bytes [2];
 	int in_time;          /* the voices that are */
+	uint8_t reach [VOICE_COUNT]; /* so many blocks are marked for each voice */
+	int sources;          /* voices that got another sample */
 	int take_echo;
 	int marked;
 	uint8_t echo [4];     /* what an echo of no length reads */
@@ -2814,6 +2955,7 @@ static void dsp_late_done( void )
 	dsp_late.code_last    = 0x7FFF;
 	dsp_late.writes       = 0;
 	dsp_late.in_time      = 0;
+	dsp_late.sources      = 0;
 	dsp_late.take_echo    = 0;
 }
 
@@ -2835,7 +2977,7 @@ static int dsp_late_mark( int at, int bytes, int how )
 		const int what = dsp_late.what [i];
 
 		/* What a voice reads says where it goes on, and may not be written. */
-		if ( what && (how & DSP_WRITES) )
+		if ( what && ((what | how) & DSP_WRITES) )
 			return 0;
 		if ( !what )
 			dsp_late.mark [dsp_late.marked++] = (uint16_t) i;
@@ -2914,7 +3056,6 @@ static int dsp_late_echo_still( int at )
 /* Can it be left behind from here on? */
 static S9X_NOINLINE_HOT int dsp_late_begin( void )
 {
-	enum { SAMPLES = DSP_LATE_MAX + 8 };
 	const int dir  = dsp_m.regs [R_DIR] * 0x100;
 	const int echo = dsp_m.regs [R_ESA] * 0x100;
 	const int how  = (dsp_m.regs [R_FLG] & 0x20) ? DSP_READS : DSP_READS | DSP_WRITES;
@@ -2930,14 +3071,15 @@ static S9X_NOINLINE_HOT int dsp_late_begin( void )
 	for ( i = 0; i < VOICE_COUNT; i++ )
 	{
 		const dsp_voice_t *const v = &dsp_m.voices [i];
-		int groups = SAMPLES;
+		int groups = DSP_LATE_SAMPLES;
 
 		if ( v->kon_delay )
 			return 0;
 		/* a group is four samples at a pitch of 0x1000, and a block has four */
 		if ( !(pmon & v->vbit) )
-			groups = ((SAMPLES * DSP_VOICE_PITCH( v )) >> 14) + 2;
-		if ( dsp_late_voice( v, (groups >> 2) + 2 ) )
+			groups = DSP_LATE_GROUPS( v );
+		dsp_late.reach [i] = (uint8_t) ((groups >> 2) + 2);
+		if ( dsp_late_voice( v, dsp_late.reach [i] ) )
 			continue;
 
 		/* It has to be silent, and everything of it zero. */
@@ -2948,7 +3090,7 @@ static S9X_NOINLINE_HOT int dsp_late_begin( void )
 	}
 
 	/* The echo goes on from where it is, and then from its beginning. */
-	bytes  = SAMPLES * 4;
+	bytes  = DSP_LATE_SAMPLES * 4;
 	length = (dsp_m.regs [R_EDL] & 0x0F) * 0x800;
 	if ( !length && !dsp_m.echo_offset && (!(how & DSP_WRITES) || dsp_late_echo_still( echo )) )
 	{
@@ -3215,13 +3357,86 @@ static S9X_NOINLINE_HOT int dsp_stay( int time )
 #define DSP_SAME( reg, data ) \
 	((reg) > 0x7F || (dsp_m.regs [reg] == (data) && !DSP_OWN( reg ) && ((reg) != R_KON || dsp_m.new_kon == (data))))
 
+/* These are of one voice only, and the DSP takes them from there in the sample that
+ * they are for.  For voice 0, and for where voices 1 and 2 go on, it has them from
+ * before. */
+#define DSP_AT_ONCE( reg ) \
+	(((reg) & 0x0F) < V_ENVX && (reg) < 0x80 && (reg) >= (((reg) & 0x0F) == V_SRCN ? 0x30 : 0x10))
+
+/* A write while the DSP is behind.  0 if it has to run before that. */
+static S9X_NOINLINE_HOT int dsp_keep_write( int reg, uint8_t data )
+{
+	const int i                = reg >> 4 & 7;
+	const dsp_voice_t *const v = &dsp_m.voices [i];
+	const uint8_t was          = dsp_m.regs [reg];
+	int marked = 1;
+
+	if ( dsp_late.in_time >> i & 1 )
+	{
+		/* It has been run up to here. */
+		dsp_m.regs [reg] = data;
+		return 1;
+	}
+	if ( dsp_kept.count == DSP_KEPT )
+		return 0;
+
+	dsp_m.regs [reg] = data;
+	if ( (reg & 0x0F) == V_SRCN )
+	{
+		/* At the end of any block it can go on there. */
+		const int entry = dsp_m.regs [R_DIR] * 0x100 + data * 4;
+		const int at    = GET_LE16( &dsp_m.ram [(entry + 2) & 0xFFFF] );
+		int n;
+
+		for ( n = 1; n < dsp_late.reach [i] && !(dsp_m.ram [(at + (n - 1) * BRR_BLOCK_SIZE) & 0xFFFF] & 1); n++ )
+			;
+		dsp_late.sources |= v->vbit;
+		marked = dsp_late_mark( entry, 4, DSP_READS ) && dsp_late_mark( at, n * BRR_BLOCK_SIZE, DSP_READS );
+	}
+	else if ( (reg & 0x0E) == V_PITCHL )
+	{
+		const int reach = (DSP_LATE_GROUPS( v ) >> 2) + 2;
+
+		if ( reach > dsp_late.reach [i] )
+		{
+			/* It gets further. */
+			marked = !(dsp_late.sources & v->vbit) && dsp_late_voice( v, reach );
+			dsp_late.reach [i] = (uint8_t) reach;
+		}
+	}
+	if ( !marked )
+	{
+		dsp_m.regs [reg] = was;
+		return 0;
+	}
+
+	dsp_kept.write [dsp_kept.count].reg   = (uint8_t) reg;
+	dsp_kept.write [dsp_kept.count].value = was;
+	dsp_kept.write [dsp_kept.count].there = 1;
+	dsp_kept.write [dsp_kept.count].at    = (uint8_t) dsp_late.count;
+	dsp_kept.count++;
+	dsp_kept.voices |= v->vbit;
+	return 1;
+}
+
+/* Is this the level of a voice that is silent?  It is that until the DSP runs. */
+static S9X_NOINLINE_HOT int dsp_level_is_still( int reg )
+{
+	const dsp_voice_t *const v = &dsp_m.voices [reg >> 4];
+
+	return (reg & 0x0E) == V_ENVX && DSP_VOICE_IDLE( v, 0 )
+		&& !(dsp_m.regs [(reg & 0x70) + V_ENVX] | dsp_m.regs [(reg & 0x70) + V_OUTX] | v->t_envx_out)
+		&& (reg >> 4 || !dsp_m.t_output);
+}
+
 static INLINE void spc_dsp_write( const uint8_t data )
 {
 	uint_fast8_t addr;
 
 	/* Writes DSP registers. */
-	addr = m.smp_regs[0][R_DSPADDR];
-	dsp_settled       = 0;
+	addr = m.smp_regs[0][R_DSPADDR] & 0x7F; /* not for one that is higher */
+	if ( !DSP_AT_ONCE( addr ) )
+		dsp_settled = 0;
 	dsp_m.regs [addr] = data;
 	switch ( addr & 0x0F )
 	{
@@ -3254,7 +3469,9 @@ static INLINE void spc_dsp_write( const uint8_t data )
 #define DSP_WRITE( time, data ) \
 { \
 	const int dsp_reg = m.smp_regs[0][R_DSPADDR]; \
-	if ( !dsp_late.count || !DSP_SAME( dsp_reg, (uint8_t) (data) ) || !dsp_stay( (time) - reg_times [dsp_reg] ) ) \
+	const int dsp_same = DSP_SAME( dsp_reg, (uint8_t) (data) ); \
+	if ( !dsp_late.count || !(dsp_same || DSP_AT_ONCE( dsp_reg )) || !dsp_stay( (time) - reg_times [dsp_reg] ) \
+			|| !(dsp_same || dsp_keep_write( dsp_reg, (uint8_t) (data) )) ) \
 	{ \
 		RUN_DSP( time, reg_times [dsp_reg] ); \
 		if ( dsp_reg <= 0x7F ) \
@@ -3265,7 +3482,7 @@ static INLINE void spc_dsp_write( const uint8_t data )
 #define DSP_READ( time, out ) \
 { \
 	const int dsp_reg = m.smp_regs[0][R_DSPADDR] & 0x7F; \
-	if ( !dsp_late.count || DSP_OWN( dsp_reg ) || !dsp_stay( (time) - reg_times [dsp_reg] ) ) \
+	if ( !dsp_late.count || (DSP_OWN( dsp_reg ) && !dsp_level_is_still( dsp_reg )) || !dsp_stay( (time) - reg_times [dsp_reg] ) ) \
 	{ \
 		RUN_DSP( time, reg_times [dsp_reg] ); \
 	} \
@@ -5371,6 +5588,8 @@ static void spc_reset_common( int timer_counter_init )
 	int i;
 
 	spc_wait_free();
+	dsp_kept.count  = 0;
+	dsp_kept.voices = 0;
 	dsp_late_done();
 	for ( i = 0; i < TIMER_COUNT; i++ )
 		m.smp_regs[1][R_T0OUT + i] = timer_counter_init;

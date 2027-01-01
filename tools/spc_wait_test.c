@@ -20,10 +20,11 @@
  *
  *   cc -O2 -Isrc -Ilibretro -Ilibretro/libretro-common/include \
  *      -D__LIBRETRO__ -DINLINE=inline -o spc_wait_test tools/spc_wait_test.c
- *   ./spc_wait_test [programs [seed]]
+ *   ./spc_wait_test [programs [seed [notes]]]
  *
  * Some faults are in one of 50000 programs: run some 100000 after a change, with a
- * few seeds.
+ * few seeds.  With "notes" all of them change how voices are heard and write to
+ * samples that are playing, which finds faults in what is marked.
  *
  * It includes apu.c, and needs nothing else of the core. */
 
@@ -89,6 +90,8 @@ static int ram_or_port (void)
 /* Where samples, the directory and the echo are, and a function next to that */
 static int far [4], home;
 static int same; /* it writes what is there already to the DSP */
+static int only_notes; /* an option: that, and writes to the samples, in all programs */
+static int notes; /* it changes how voices are heard, all the time */
 static int busy; /* it has notes, and writes to their samples all the time */
 
 /* One of the things that a wait has.  It goes on after it, whatever it finds. */
@@ -102,6 +105,39 @@ static void part (int calls)
 	uint8_t *from = at;
 	int i, k;
 
+	if (notes && !rnd(3))
+	{
+		/* registers of a voice, one after the other, with what changes or not */
+		static const uint8_t regs [14] = { 0, 1, 3, 3, 3, 3, 4, 4, 2, 5, 6, 7, 8, 9 };
+		const int few = notes == 2;
+
+		k = few ? 3 + rnd(5) : rnd(8);
+		for (i = 1 + rnd(few ? 2 : 6); i; i--)
+		{
+			int reg = regs [rnd(few ? 8 : 14)];
+
+			if (!rnd(4))
+				k = few ? 3 + rnd(5) : rnd(8);
+			if (!few && !rnd(40))
+				reg = rnd(2) ? 0x0C : 0x0D;
+			put( 3, 0x8F, k * 0x10 + reg, 0xF2 );
+			if (reg == 8 || reg == 9)
+			{
+				put( 2, 0xE4, 0xF3, 0 );                /* mov a,$F3 */
+				put( 2, 0xC4, 0x35, 0 );
+			}
+			else if (few ? rnd(3) == 0 : rnd(3))
+			{
+				put( 2, 0xAB, 0x36, 0 );                /* inc $36 */
+				put( 2, 0xE4, 0x36, 0 );
+				put( 2, 0x28, reg == 4 ? 7 : reg == 3 ? 0x3F : 0xFF, 0 );
+				put( 2, 0xC4, 0xF3, 0 );
+			}
+			else
+				put( 3, 0x8F, reg == 4 ? rnd(8) : reg == 3 && rnd(few ? 2 : 6) ? rnd(few ? 4 : 0x20) : rnd(256), 0xF3 );
+		}
+		return;
+	}
 	if (same && !rnd(3))
 	{
 		/* a register of the DSP gets what it has, as most do that a sound program
@@ -221,23 +257,96 @@ static void program (uint8_t *ram)
 	ram [home + 0x81] = 0x6F;                                      /* nop, ret */
 	busy = !rnd(2);
 	same = !rnd(2);
-	if (busy)
+	notes = !rnd(3);
+	if (only_notes)
+		busy = 1, notes = 1 + rnd(2);  /* 2: only what the DSP can stay behind for */
+	if (busy || (notes && rnd(4)))
 	{
 		put( 3, 0x8F, 0x4C, 0xF2 );
 		put( 3, 0x8F, rnd(256), 0xF3 );                        /* KON */
 	}
 	k = 0x200 + (int) (at - (ram + 0x200));
-	for (i = 1 + rnd(8); i; i--)
+	for (i = 1 + rnd(8); i && at < ram + 0x2B0; i--)
 		part( 1 );
 	put( 3, 0x5F, k, k >> 8 );                                     /* jmp */
 
 	for (k = 0; k < 3; k++)
 	{
 		at = ram + 0x300 + k * 0x100;
-		for (i = rnd(4); i; i--)
+		for (i = rnd(4); i && at < ram + 0x3B0 + k * 0x100; i--)
 			part( 0 );
 		put( 1, 0x6F, 0, 0 );                                  /* ret */
 	}
+}
+
+static void dsp_put (int reg, int value)
+{
+	put( 3, 0x8F, reg, 0xF2 );
+	put( 3, 0x8F, value, 0xF3 );
+}
+
+static void wait (int n)
+{
+	put( 2, 0xCD, n, 0 );           /* mov x,#n */
+	put( 1, 0x1D, 0, 0 );           /* dec x */
+	put( 2, 0xD0, 0xFD, 0 );        /* bne */
+}
+
+/* A voice gets to where it would not have got with what it had before, and then that is
+ * written to, when it is over or just before. */
+static void chase (uint8_t *ram)
+{
+	const int voice = 0x10 * (3 + rnd(5));
+	int i, k, n;
+
+	for (k = 2; k < 4; k++)
+		for (i = 0; i < 40; i++)
+			ram [(far [k] + i * BRR_BLOCK_SIZE) & 0xFFFF] &= 0xFC;
+	for (k = 2; k < 4; k++)
+	{
+		i = 1 + rnd(k == 2 ? 8 : 30);
+		ram [(far [k] + i * BRR_BLOCK_SIZE) & 0xFFFF] |= 3;
+		SET_LE16( &ram [far [0] + (k - 2) * 4], far [k] );
+		SET_LE16( &ram [far [0] + (k - 2) * 4 + 2], far [k] );
+	}
+
+	at = ram + 0x200;
+	dsp_put( R_FLG, 0x20 );
+	dsp_put( R_PMON, 0 );
+	dsp_put( voice + V_ADSR0, 0 );
+	dsp_put( voice + V_GAIN, 0x7F );
+	dsp_put( voice + V_SRCN, 0 );
+	dsp_put( voice + V_PITCHH, rnd(3) );
+	dsp_put( R_KON, 1 << (voice >> 4) );
+	wait( 0 );
+	dsp_put( R_KON, 0 );
+	k = 0x200 + (int) (at - (ram + 0x200));
+	wait( 1 + rnd(255) );
+	n = rnd(3);
+	if (n)
+		dsp_put( voice + V_PITCHH, rnd(0x40) );
+	if (n != 1)
+		dsp_put( voice + V_SRCN, rnd(4) ? 1 : 0 );
+	if (!rnd(3))
+		dsp_put( voice + V_PITCHH, rnd(0x40) );
+	for (i = 1 + rnd(3); i; i--)
+	{
+		wait( 1 + rnd(255) );
+		n = rnd(4) ? far [2 + rnd(2)] + rnd(40 * BRR_BLOCK_SIZE) : far [0] + rnd(8);
+		put( 2, 0xAB, 0x34, 0 );        /* inc $34 */
+		put( 2, 0xE4, 0x34, 0 );
+		if (n < far [0] || n >= far [0] + 8)
+		{
+			/* not the headers, so that it is where it was to be */
+			if (rnd(4) && (n - far [2]) % BRR_BLOCK_SIZE == 0)
+				n++;
+		}
+		put( 3, 0xC5, n, n >> 8 );
+	}
+	wait( 1 + rnd(255) );
+	dsp_put( voice + V_PITCHH, rnd(3) );
+	dsp_put( voice + V_SRCN, 0 );
+	put( 3, 0x5F, k, k >> 8 );
 }
 
 int main (int argc, char **argv)
@@ -249,6 +358,7 @@ int main (int argc, char **argv)
 	Settings.HardDisableAudio = FALSE;
 	if (argc > 2)
 		rng ^= (uint32_t) atoi( argv [2] ) * 0x9E3779B1u;
+	only_notes = argc > 3;
 	S9xInitAPU();
 
 	for (n = 0; n < programs; n++)
@@ -273,6 +383,8 @@ int main (int argc, char **argv)
 			SET_LE16( &m.ram.ram [far [0] + i * 2], rnd(8) ? far [2 + rnd(2)] : rnd(0x10000) );
 		still = !rnd(4);
 		program( m.ram.ram );
+		if (only_notes && rnd(2))
+			chase( m.ram.ram );
 		for (i = 0; i < 128; i++)
 			if (i != R_FLG && i != R_EDL && i != R_ESA)
 				dsp_m.regs [i] = (uint8_t) rnd(256);
