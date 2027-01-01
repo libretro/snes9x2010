@@ -20,7 +20,10 @@
  *
  *   cc -O2 -Isrc -Ilibretro -Ilibretro/libretro-common/include \
  *      -D__LIBRETRO__ -DINLINE=inline -o spc_wait_test tools/spc_wait_test.c
- *   ./spc_wait_test [programs]
+ *   ./spc_wait_test [programs [seed]]
+ *
+ * Some faults are in one of 50000 programs: run some 100000 after a change, with a
+ * few seeds.
  *
  * It includes apu.c, and needs nothing else of the core. */
 
@@ -237,6 +240,8 @@ int main (int argc, char **argv)
 	int n, way, i, k, t, line;
 
 	Settings.HardDisableAudio = FALSE;
+	if (argc > 2)
+		rng ^= (uint32_t) atoi( argv [2] ) * 0x9E3779B1u;
 	S9xInitAPU();
 
 	for (n = 0; n < programs; n++)

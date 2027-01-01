@@ -2818,14 +2818,18 @@ static S9X_NOINLINE_HOT void dsp_catch_up_for( void )
 	if ( !DSP_LATE_CODE( pc ) ) \
 		dsp_catch_up_for()
 	
+/* It can have been left behind for a register that is later in a sample than this
+ * one.  Then there is one more that it has to do than are due for this. */
 #define RUN_DSP( time, offset ) \
 	int count; \
 	if ( dsp_late.in_time | dsp_late.take_echo ) \
 		dsp_catch_up(); \
 	count = (time) - (offset) - m.dsp_time; \
-	if ( count >= 0 ) \
+	count = count >= 0 ? count / CLOCKS_PER_SAMPLE + 1 : 0; \
+	if ( count < dsp_late.count ) \
+		count = dsp_late.count; \
+	if ( count ) \
 	{ \
-		count = count / CLOCKS_PER_SAMPLE + 1; \
 		m.dsp_time += count * CLOCKS_PER_SAMPLE; \
 		dsp_run( count ); \
 		if ( dsp_late.count ) \
@@ -4616,6 +4620,8 @@ static void spc_wait_park( int first )
 {
 	int i;
 
+	/* What the SNES writes to a port is in RAM as well. */
+	spc_wait.pages [0] |= 1;
 	if ( !(dsp_m.regs [R_FLG] & 0x20) &&
 			(spc_echo_hits( dsp_m.t_esa ) || spc_echo_hits( dsp_m.regs [R_ESA] )) )
 	{
