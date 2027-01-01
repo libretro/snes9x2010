@@ -289,6 +289,7 @@ struct InternalPPU
 	uint16_t	ScreenColors[256];
 	uint16_t	VRAMReadBuffer;             /* what $2139 and $213A give */
 	uint8_t	OBJChanged;
+	uint8_t	OBJFirstByLine;
 	uint8_t	Interlace;
 	uint8_t	InterlaceOBJ;
 	uint8_t	PseudoHires;

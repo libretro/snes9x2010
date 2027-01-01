@@ -3175,6 +3175,20 @@ static void S9xSetScreenHeight (int height)
 	PPU.ScreenHeight = height;
 }
 
+/* Whether the sprites of each line have to be worked out again.  Writes to OAM
+ * tell; and the first sprite goes with the line while an access is halfway
+ * through a word, which any access and a write of the address can begin or
+ * end. */
+static uint8_t S9xObjectsChanged (void)
+{
+	uint8_t	by_line = PPU.OAMPriorityRotation && (PPU.OAMFlip & PPU.OAMAddr & 1);
+	uint8_t	changed = IPPU.OBJChanged || IPPU.InterlaceOBJ || IPPU.OBJFirstByLine != by_line;
+
+	IPPU.OBJFirstByLine = by_line;
+	IPPU.OBJChanged     = FALSE;
+	return changed;
+}
+
 /* What is left of a span in a frame that is not drawn: the sprite limits a
  * game can read, and whether the frame has become one of two fields. */
 static void S9xPassSpan (void)
@@ -3182,13 +3196,12 @@ static void S9xPassSpan (void)
 	S9xNextSpan();
 	S9xRenderDrain();
 
-	if (IPPU.OBJChanged || IPPU.InterlaceOBJ)
+	if (S9xObjectsChanged())
 	{
 		S9xSnapshotRenderRegs(&S9xRenderRegs);
 		S9xSnapshotRenderGeometry(&S9xRenderRegs);
 		S9xApplyRenderUpdates(S9xRenderRegs.UpdateAt);
 		SetupOBJ();
-		IPPU.OBJChanged = FALSE;
 	}
 	S9xCountSprites(GFX.StartY, GFX.EndY);
 
@@ -3214,8 +3227,7 @@ static void S9xRecordSpan (void)
 
 	/* This used to happen here and now happens when the span is drawn, so
 	   what it depends on is latched instead. */
-	S9xRenderRegs.SetupOBJ = (IPPU.OBJChanged || IPPU.InterlaceOBJ);
-	IPPU.OBJChanged        = FALSE;
+	S9xRenderRegs.SetupOBJ = S9xObjectsChanged();
 
 	S9xNextSpan();
 
@@ -3876,7 +3888,7 @@ static INLINE void REGISTER_2104 (uint8_t Byte)
 		{
 			++PPU.OAMAddr;
 			PPU.OAMAddr &= 0x1ff;
-			if (PPU.OAMPriorityRotation && PPU.FirstSprite != (PPU.OAMAddr >> 1))
+			if (PPU.OAMPriorityRotation && PPU.FirstSprite != ((PPU.OAMAddr & 0xfe) >> 1))
 			{
 				PPU.FirstSprite = (PPU.OAMAddr & 0xfe) >> 1;
 				IPPU.OBJChanged = TRUE;
@@ -3937,7 +3949,7 @@ static INLINE void REGISTER_2104 (uint8_t Byte)
 
 		PPU.OAMFlip &= ~1;
 		++PPU.OAMAddr;
-		if (PPU.OAMPriorityRotation && PPU.FirstSprite != (PPU.OAMAddr >> 1))
+		if (PPU.OAMPriorityRotation && PPU.FirstSprite != ((PPU.OAMAddr & 0xfe) >> 1))
 		{
 			PPU.FirstSprite = (PPU.OAMAddr & 0xfe) >> 1;
 			IPPU.OBJChanged = TRUE;
@@ -4120,7 +4132,7 @@ void S9xSetPPU (uint8_t Byte, uint16_t Address)
 				PPU.OAMFlip = 2;
 				PPU.OAMReadFlip = 0;
 				PPU.SavedOAMAddr = PPU.OAMAddr;
-				if (PPU.OAMPriorityRotation && PPU.FirstSprite != (PPU.OAMAddr >> 1))
+				if (PPU.OAMPriorityRotation && PPU.FirstSprite != ((PPU.OAMAddr & 0xfe) >> 1))
 				{
 					PPU.FirstSprite = (PPU.OAMAddr & 0xfe) >> 1;
 					IPPU.OBJChanged = TRUE;
@@ -4135,7 +4147,7 @@ void S9xSetPPU (uint8_t Byte, uint16_t Address)
 				PPU.OAMPriorityRotation = (Byte & 0x80) ? 1 : 0;
 				if (PPU.OAMPriorityRotation)
 				{
-					if (PPU.FirstSprite != (PPU.OAMAddr >> 1))
+					if (PPU.FirstSprite != ((PPU.OAMAddr & 0xfe) >> 1))
 					{
 						PPU.FirstSprite = (PPU.OAMAddr & 0xfe) >> 1;
 						IPPU.OBJChanged = TRUE;
@@ -4739,7 +4751,7 @@ uint8_t S9xGetPPU (uint16_t Address)
 					{
 						byte = PPU.OAMData[((PPU.OAMAddr & 0x10f) << 1) + 1];
 						PPU.OAMAddr = (PPU.OAMAddr + 1) & 0x1ff;
-						if (PPU.OAMPriorityRotation && PPU.FirstSprite != (PPU.OAMAddr >> 1))
+						if (PPU.OAMPriorityRotation && PPU.FirstSprite != ((PPU.OAMAddr & 0xfe) >> 1))
 						{
 							PPU.FirstSprite = (PPU.OAMAddr & 0xfe) >> 1;
 							IPPU.OBJChanged = TRUE;
@@ -4754,7 +4766,7 @@ uint8_t S9xGetPPU (uint16_t Address)
 					{
 						byte = PPU.OAMData[(PPU.OAMAddr << 1) + 1];
 						++PPU.OAMAddr;
-						if (PPU.OAMPriorityRotation && PPU.FirstSprite != (PPU.OAMAddr >> 1))
+						if (PPU.OAMPriorityRotation && PPU.FirstSprite != ((PPU.OAMAddr & 0xfe) >> 1))
 						{
 							PPU.FirstSprite = (PPU.OAMAddr & 0xfe) >> 1;
 							IPPU.OBJChanged = TRUE;
@@ -4993,6 +5005,8 @@ static void S9xDoDMA (void)
 		CPU.InDMA = TRUE;
 		CPU.InDMAorHDMA = TRUE;
 		CPU.CurrentDMAorHDMAChannel = Channel;
+		/* The count is the address of indirect HDMA as well. */
+		HDMAMemPointers[Channel] = NULL;
 
 		/* Check invalid DMA first */
 		if ((d->ABank == 0x7E || d->ABank == 0x7F) && d->BAddress == 0x80 && !d->ReverseTransfer)
@@ -5758,7 +5772,7 @@ static void S9xDoDMA (void)
 
 		/* HDMA on the channel of a DMA ends it where it is. */
 next_channel:
-		;
+		HDMAMemPointers[Channel] = NULL;
 	}
 }
 
@@ -5800,6 +5814,7 @@ void S9xSetCPU (uint8_t Byte, uint16_t Address)
 				DMA[d].AAddressDecrement      = (Byte & 0x10) ? TRUE : FALSE;
 				DMA[d].AAddressFixed          = (Byte & 0x08) ? TRUE : FALSE;
 				DMA[d].TransferMode           = (Byte & 7);
+				HDMAMemPointers[d] = NULL;	/* it can be the other address now */
 				return;
 
 			case 0x1: /* 0x43x1: BBADx*/

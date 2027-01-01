@@ -1809,7 +1809,8 @@ uint8_t S9xUnfreezeGame (void)
 	snap_block_t	b[B_COUNT];
 	snap_t	s;
 	struct STimings	own_timings;
-	uint32_t	old_flags, sa1_old_flags;
+	int32_t	speed;
+	uint32_t	sa1_old_flags;
 	int	version, i;
 
 	S9xRenderDrain();
@@ -1822,7 +1823,6 @@ uint8_t S9xUnfreezeGame (void)
 	if (UnfreezeScan(&s, b, &version) != SUCCESS)
 		return (FALSE);
 
-	old_flags     = CPU.Flags;
 	sa1_old_flags = SA1.Flags;
 	own_timings   = Timings;
 
@@ -1889,14 +1889,21 @@ uint8_t S9xUnfreezeGame (void)
 	UnfreezeBlock(RTCData.reg, 20, &b[B_CLK]);
 	UNFREEZE(B_BSX, &BSX, SnapBSX);
 
-	CPU.Flags |= old_flags & (DEBUG_MODE_FLAG | TRACE_FLAG | SINGLE_STEP_FLAG);
 	ICPU.ShiftedPB = Registers.PB << 16;
 	ICPU.ShiftedDB = Registers.DB << 16;
+	speed = CPU.MemSpeed;
 	S9xPPUPostLoadState();
 	S9xTimingPostLoadState(&own_timings);
 	S9xUpdateMemorySpeeds();
 	S9xIdleLoopReset();
 	S9xSetPCBase(Registers.PBPC);
+	/* That is of the last jump, and can have changed since: with FastROM, or a
+	   program that went on into other memory. */
+	if (speed == ONE_CYCLE || speed == SLOW_ONE_CYCLE || speed == TWO_CYCLES)
+	{
+		CPU.MemSpeed   = speed;
+		CPU.MemSpeedx2 = speed * 2;
+	}
 	S9xUnpackStatus();
 	S9xFixCycles();
 

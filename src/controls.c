@@ -1530,6 +1530,9 @@ void S9xControlPreSaveState (struct SControlSnapshot *s)
 	memset(s, 0, sizeof(*s));
 	s->ver = 3;
 
+	/* Reading the pads by itself takes it back, with no write to $4016. */
+	s->dummy1[0] = 0x80 | (FLAG_LATCH ? 1 : 0);
+
 	s->port1_read_idx[0] = read_idx[0][0];
 	s->port2_read_idx[0] = read_idx[1][0];
 
@@ -1613,7 +1616,10 @@ void S9xControlPostLoadState (struct SControlSnapshot *s)
 	else
 		justifier.buttons &= ~JUSTIFIER_SELECT;
 
-	FLAG_LATCH = (Memory.FillRAM[0x4016] & 1) == 1;
+	if (s->dummy1[0] & 0x80)
+		FLAG_LATCH = s->dummy1[0] & 1;
+	else	/* from before this was in states */
+		FLAG_LATCH = (Memory.FillRAM[0x4016] & 1) == 1;
 
 	if (s->ver > 1)
 	{

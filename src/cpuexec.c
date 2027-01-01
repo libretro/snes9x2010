@@ -1378,7 +1378,13 @@ void S9xMainLoop (void)
 
 				CPU.PCBase = S9xGetBasePointer(ICPU.ShiftedPB + ((uint16_t) (pc + 4)));
 				if (oldPCBase != CPU.PCBase || (pc & ~MEMMAP_MASK) == (0xffff & ~MEMMAP_MASK))
+				{
+					/* Those take what is on the bus from there.  Not from
+					   Op, which costs the loop a register. */
 					Opcodes = S9xOpcodesSlow;
+					if (oldPCBase)
+						OpenBus = oldPCBase[pc];
+				}
 			}
 
 			pc = (uint16_t) (pc + 1);
@@ -1693,9 +1699,9 @@ static S9X_ALWAYS_INLINE void RenderLine (uint8_t C)
 	IPPU.CurrentLine = C + 1;
 }
 
-/* Takes up the picture of a state that was saved in the middle of a frame,
- * which happens when the last instruction of a run was a DMA that went on
- * into it.  What the lines before had for registers is not in the state; the
+/* Takes up the picture of a state that was saved in the middle of a frame, or
+ * between its two fields, which happens when the last instruction of a run was
+ * a DMA that went on into it.  What the lines before had for registers is not in the state; the
  * ones it does have are as close as it gets, and are the same unless HDMA
  * changed them. */
 void S9xResumeScreenRefresh (void)
@@ -1704,14 +1710,17 @@ void S9xResumeScreenRefresh (void)
 	uint8_t	interlace    = GFX.DoInterlace;
 	uint8_t	field        = GFX.InterlaceFrame;
 	uint8_t	setini       = Memory.FillRAM[0x2133];
+	uint8_t	between;
 	int	lines = CPU.V_Counter - FIRST_VISIBLE_LINE;
 	int	i;
 
-	if (lines < 0 || lines >= PPU.ScreenHeight || FrameEnded)
+	between = interlace && !field && (FrameEnded || lines < 0);
+	if (between)
+		lines = PPU.ScreenHeight;	/* all of the first */
+	else if (lines < 0 || lines >= PPU.ScreenHeight || FrameEnded)
 		return;
-
 	/* The current line as well if its time to be drawn has passed. */
-	if (CPU.NextEvent > Timings.RenderPos)
+	else if (CPU.NextEvent > Timings.RenderPos)
 		lines++;
 
 	/* Two fields only if it was that by then. */
@@ -1728,6 +1737,20 @@ void S9xResumeScreenRefresh (void)
 
 	for (i = 0; i < lines; i++)
 		RenderLine((uint8_t) i);
+
+	if (between)
+	{
+		uint8_t	flags = PPU.RangeTimeOver;	/* the state has them */
+
+		FLUSH_REDRAW();
+		S9xRenderDrain();
+		PPU.RangeTimeOver = flags;
+#if defined(HAVE_THREADS)
+		S9xRenderFrameEnd();
+#endif
+	}
+	if (between || (interlace && field))
+		FirstFieldRows = PPU.ScreenHeight;
 }
 
 /* The next event, unless the H timer comes before it.  A write to a register of
@@ -2074,7 +2097,11 @@ static uint8_t S9xDoHDMA (uint8_t byte)
 
 
 				if (p->ReverseTransfer)
+				{
 					IdleLoop.Armed = FALSE;
+					/* the address goes on without it */
+					HDMAMemPointers[d] = NULL;
+				}
 
 				if (!p->ReverseTransfer)
 				{
