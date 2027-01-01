@@ -52,6 +52,7 @@ static uint32_t rnd (uint32_t n)
 }
 
 static uint8_t *at;
+static int still; /* the echo has no length, and writes zeros over zeros */
 
 static void put (int n, int a, int b, int c)
 {
@@ -67,6 +68,8 @@ static int where (void)
 {
 	const int kind = rnd(40);
 
+	if (still && kind < 4)
+		return rnd(6); /* where that can be */
 	if (kind < 12)
 		return 0xF4 + rnd(4);
 	if (kind < 20)
@@ -166,7 +169,9 @@ static void part (int calls)
 		case 17: put( 3, rnd(2) ? 0xF5 : 0xF6, rnd(8) ? 0x20 : rnd(256), rnd(8) ? 0 : rnd(256) ); break;
 		case 18: put( 2, branch [rnd(8)], rnd(3), 0 ); break;
 		case 20: /* a byte of anything: once in a while, as time goes by */
-			k = rnd(3) ? far [rnd(4)] + rnd(0x40) : rnd(0x10000);
+			k = rnd(3) ? far [rnd(4)] + (rnd(2) ? rnd(0x40) : rnd(0x200) - 0x80) : rnd(0x10000);
+			if (still && !rnd(3))
+				k = far [1] + rnd(6);
 			if (busy) /* a header, or where one loops */
 				k = rnd(3) ? far [2 + rnd(2)] + rnd(40) * BRR_BLOCK_SIZE : far [0] + rnd(32);
 			put( 2, 0xAB, 0x34, 0 );                       /* inc $34 */
@@ -200,11 +205,13 @@ static void program (uint8_t *ram)
 		put( 3, 0x8F, rnd(4) ? 1 + rnd(24) : rnd(256), 0xFA + i );   /* mov target,#n */
 	put( 3, 0x8F, rnd(4) ? 7 : rnd(8), 0xF1 );                      /* mov control,#n */
 	put( 3, 0x8F, 0x6C, 0xF2 );
-	put( 3, 0x8F, rnd(3) ? 0x00 : 0x20, 0xF3 );                    /* the echo */
+	put( 3, 0x8F, rnd(3) || still ? 0x00 : 0x20, 0xF3 );           /* the echo */
 	put( 3, 0x8F, 0x7D, 0xF2 );
-	put( 3, 0x8F, rnd(3), 0xF3 );
+	put( 3, 0x8F, still ? 0 : rnd(3), 0xF3 );
 	put( 3, 0x8F, 0x6D, 0xF2 );
 	i = rnd(3) ? 0x40 + rnd(0x90) : rnd(2) ? 0xF8 : rnd(6);
+	if (still && rnd(2))
+		i = 0;
 	put( 3, 0x8F, i, 0xF3 );
 	far [1] = i << 8;
 	home    = ((i + rnd(60) - 30) & 0xFF) << 8;
@@ -264,6 +271,7 @@ int main (int argc, char **argv)
 		}
 		for (i = 0; i < 16; i++)
 			SET_LE16( &m.ram.ram [far [0] + i * 2], rnd(8) ? far [2 + rnd(2)] : rnd(0x10000) );
+		still = !rnd(4);
 		program( m.ram.ram );
 		for (i = 0; i < 128; i++)
 			if (i != R_FLG && i != R_EDL && i != R_ESA)
@@ -272,6 +280,14 @@ int main (int argc, char **argv)
 		if (rnd(3))
 			dsp_m.regs [R_PMON] = 0;
 		dsp_m.regs [R_KOFF] = 0;
+		if (still)
+		{
+			dsp_m.regs [R_EON] = rnd(8) ? 0 : 1 << rnd(8);
+			if (rnd(2))
+				dsp_m.regs [R_EFB] = 0;
+			if (rnd(8))
+				memset( &m.ram.ram [far [1]], 0, 4 );
+		}
 		for (i = 0; i < 128; i += 16)
 		{
 			if (rnd(4))

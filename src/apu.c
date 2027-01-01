@@ -2766,17 +2766,21 @@ void spc_enable_rom( int enable )
  * accesses a register of the DSP, there are enough of them, or the frame is over.
  *
  * What it reads until then has to be what was there at the end of the line, and
- * what the echo writes has to be there after it.  So the pages of RAM that the DSP
- * can get to in that time are marked, and an access of the SPC700 to one of those
- * has it catch up first: a write to any, and a read only where the echo writes.
+ * what the echo writes has to be there after it.  So the RAM that the DSP can get to
+ * in that time is marked, and an access of the SPC700 to that has it catch up first:
+ * a write to any, and a read only where the echo writes.  It is marked 64 bytes at a
+ * time, as some games put new samples next to those that are playing.
  *
  * The direct page and the stack are written to all the time, and are not marked.
  * Voices that no program ever set up go round in there.  Those are silent, so that
  * nothing depends on them, and they alone do their samples in time.  An echo of no
  * length that does not write reads the same four bytes all the time, often there as
- * well: what it reads is kept, and if that changes the DSP catches up. */
+ * well: what it reads is kept, and if that changes the DSP catches up.  The same is
+ * done for one that writes, if that is nothing but zeros where there are zeros. */
 #define DSP_LATE_MAX	64	/* so many samples at the most */
-#define DSP_LATE_PAUSE	8	/* lines before it is tried again */
+#define DSP_LATE_PAUSE	2	/* lines before it is tried again */
+
+#define DSP_LATE_BITS	6	/* of an address, for what is marked as one */
 
 #define DSP_READS	1
 #define DSP_WRITES	2
@@ -2787,13 +2791,15 @@ static struct
 	int pause;
 	int code_first;       /* pages that code can be run from */
 	int code_last;
-	int writes;           /* does the echo? */
+	int writes;           /* pieces of RAM that the echo writes to, up to 2 */
+	int write_at [2];
+	int write_bytes [2];
 	int in_time;          /* the voices that are */
 	int take_echo;
 	int marked;
 	uint8_t echo [4];     /* what an echo of no length reads */
-	uint8_t mark [96];    /* the pages that are */
-	uint8_t page [0x100];
+	uint8_t what [0x10000 >> DSP_LATE_BITS];
+	uint16_t mark [256];  /* those of them that are not 0 */
 } dsp_late;
 
 static void dsp_late_done( void )
@@ -2801,7 +2807,7 @@ static void dsp_late_done( void )
 	int i;
 
 	for ( i = 0; i < dsp_late.marked; i++ )
-		dsp_late.page [dsp_late.mark [i]] = 0;
+		dsp_late.what [dsp_late.mark [i]] = 0;
 	dsp_late.marked       = 0;
 	dsp_late.count        = 0;
 	dsp_late.code_first   = 0;
@@ -2816,21 +2822,24 @@ static void dsp_late_done( void )
  * the page after them. */
 static int dsp_late_mark( int at, int bytes, int how )
 {
-	int page       = at >> 8;
-	const int last = (at + bytes - 1) >> 8;
+	int i          = at >> DSP_LATE_BITS;
+	const int last = (at + bytes - 1) >> DSP_LATE_BITS;
 
-	for ( ; page <= last; page++ )
+	/* The direct page and the stack, which is also where it goes on from the end */
+	if ( at < ((how & DSP_WRITES) ? 0x300 : 0x200) || at + bytes > 0x10000
+			|| dsp_late.marked + last - i >= (int) (sizeof dsp_late.mark / sizeof dsp_late.mark [0]) )
+		return 0;
+
+	for ( ; i <= last; i++ )
 	{
-		const int i = page & 0xFF;
+		const int what = dsp_late.what [i];
 
-		if ( i < ((how & DSP_WRITES) ? 3 : 2) || dsp_late.marked == (int) sizeof dsp_late.mark )
-			return 0;
 		/* What a voice reads says where it goes on, and may not be written. */
-		if ( dsp_late.page [i] && (how & DSP_WRITES) )
+		if ( what && (how & DSP_WRITES) )
 			return 0;
-		if ( !dsp_late.page [i] )
-			dsp_late.mark [dsp_late.marked++] = (uint8_t) i;
-		dsp_late.page [i] |= how;
+		if ( !what )
+			dsp_late.mark [dsp_late.marked++] = (uint16_t) i;
+		dsp_late.what [i] = (uint8_t) (what | how);
 	}
 	return 1;
 }
@@ -2848,7 +2857,8 @@ static int dsp_late_echo( int at, int bytes, int how )
 	{
 		const int first = (at >> 8) - DSP_LATE_BRANCHES, last = ((at + bytes - 1) >> 8) + DSP_LATE_BRANCHES;
 
-		dsp_late.writes = 1;
+		dsp_late.write_at [dsp_late.writes]      = at;
+		dsp_late.write_bytes [dsp_late.writes++] = bytes;
 		if ( (m.cpu_regs.pc >> 8) < first )
 		{
 			if ( dsp_late.code_last >= first )
@@ -2881,6 +2891,16 @@ static int dsp_late_voice( const dsp_voice_t *v, int blocks )
 		at = GET_LE16( &dsp_m.ram [(entry + 2) & 0xFFFF] );
 	}
 	return 1;
+}
+
+/* Does an echo of no length write zeros over zeros?  Then it has to read nothing else,
+ * now and from before. */
+static int dsp_late_echo_still( int at )
+{
+	static const uint8_t zeros [sizeof dsp_m.echo_hist];
+
+	return !(dsp_m.regs [R_EON] | dsp_m.t_eon) && !memcmp( &dsp_m.ram [at], zeros, 4 )
+		&& (!dsp_m.regs [R_EFB] || !memcmp( dsp_m.echo_hist, zeros, sizeof zeros ));
 }
 
 /* Can code be run from here? */
@@ -2926,7 +2946,7 @@ static S9X_NOINLINE_HOT int dsp_late_begin( void )
 	/* The echo goes on from where it is, and then from its beginning. */
 	bytes  = SAMPLES * 4;
 	length = (dsp_m.regs [R_EDL] & 0x0F) * 0x800;
-	if ( !length && !dsp_m.echo_offset && !(how & DSP_WRITES) )
+	if ( !length && !dsp_m.echo_offset && (!(how & DSP_WRITES) || dsp_late_echo_still( echo )) )
 	{
 		dsp_late.take_echo = 1;
 		return 1;
@@ -2945,10 +2965,19 @@ static S9X_NOINLINE_HOT int dsp_late_begin( void )
 	return DSP_LATE_CODE( m.cpu_regs.pc );
 }
 
-/* Does the echo write to these, which are less than a page? */
+/* Does the echo write to any of these? */
 static INLINE int dsp_late_echo_in( int at, int bytes )
 {
-	return (dsp_late.page [at >> 8 & 0xFF] | dsp_late.page [(at + bytes - 1) >> 8 & 0xFF]) & DSP_WRITES;
+	int i;
+
+	/* It does not go there, and most voices that are asked for are. */
+	if ( at + bytes <= 0x300 )
+		return 0;
+	for ( i = 0; i < dsp_late.writes; i++ )
+		if ( ((at - dsp_late.write_at [i]) & 0xFFFF) < dsp_late.write_bytes [i]
+				|| ((dsp_late.write_at [i] - at) & 0xFFFF) < bytes )
+			return 1;
+	return 0;
 }
 
 /* What is to be done in time for this many more samples.  0 if a voice could get to
@@ -2987,6 +3016,9 @@ static int dsp_late_add( int count )
 					const int entry = dir.page + v->regs [V_SRCN] * 4;
 					const int bytes = ((count >> 2) + 2) * BRR_BLOCK_SIZE;
 
+					/* It reads nothing if it does not get to the next group. */
+					if ( i && v->interp_pos + (count - 1) * DSP_VOICE_PITCH( v ) < 0x4000 )
+						continue;
 					if ( dsp_late_echo_in( v->brr_addr, bytes ) || dsp_late_echo_in( entry, 4 )
 							|| dsp_late_echo_in( GET_LE16( &dsp_m.ram [(entry + 2) & 0xFFFF] ), bytes ) )
 						return 0;
@@ -3131,10 +3163,10 @@ static S9X_NOINLINE_HOT void dsp_catch_up_for( void )
 }
 
 #define DSP_BEFORE_WRITE( addr ) \
-	if ( dsp_late.page [(addr) >> 8] ) \
+	if ( dsp_late.what [(addr) >> DSP_LATE_BITS] ) \
 		dsp_catch_up_for()
 #define DSP_BEFORE_READ( addr ) \
-	if ( dsp_late.page [(addr) >> 8] & DSP_WRITES ) \
+	if ( dsp_late.what [(addr) >> DSP_LATE_BITS] & DSP_WRITES ) \
 		dsp_catch_up_for()
 #define DSP_BEFORE_JUMP( pc ) \
 	if ( !DSP_LATE_CODE( pc ) ) \
