@@ -96,8 +96,9 @@ the frames and samples must come out exactly as if it had not.
   wrong, and a state that is loaded does not clear them.
 - The ROM `tools/gen_framehash_rom.c` writes waits all three ways the
   core collapses. Its digests are one test. The other is the random
-  loops of `tools/gen_event_rom.c`, with `waits` and with `loops`: some
-  hundred seeds, against a build that never sets `IDLE_PROBE_FLAG`.
+  loops of `tools/gen_event_rom.c`, with `waits` and with `loops`, against
+  a build that never sets `IDLE_PROBE_FLAG`. Faults here have been as rare
+  as one program in 50,000: run that many, with `tools/event_fuzz.c`.
 
 ## The render thread
 
@@ -251,6 +252,14 @@ check bounds before the access rather than after it.
   loading (`HDMAMemPointers`), and the rest is saved: a flag or two fit in
   `FillRAM` in the place of a register that can only be read, which keeps
   states good in both directions (`IPPU.VRAMReadBuffer`).
+- What is dropped and worked out again has to come out as it does in a run
+  that goes on, so whatever changes what it was worked out from drops it as
+  well. `CPU.MemSpeed` looks like such a value and is not: it is that of the
+  last jump, so it is taken from the state.
+- `S9xReset` is power-on: a game after another has to start as in a fresh
+  core, or two sides of a netplay session do not. What a new field is before
+  the first game it also has to be set to there. `PPU` holds a few options
+  as well, so it is not cleared as a whole.
 - The makefile does not track headers: `make clean` after changing one.
 
 ## Tests
@@ -296,6 +305,11 @@ check bounds before the access rather than after it.
   whose frames end where the most is under way.
   Options can follow, as `snes9x_2010_superfx_timing=hardware` on a SuperFX
   game: some of what a state holds is only used with one.
+- `tools/event_fuzz.c` - the programs of `tools/gen_event_rom.c` by the
+  thousand, in two builds side by side. With `load` or `fast` the second one
+  loads the state of the first every few frames and has to go on the same.
+  Run that, 10,000 programs of each kind, after a change to what a state
+  holds or to what is worked out from it.
 - `tools/frame_test.c` - every `retro_run` shows one frame, writes all of it,
   and nothing past the end of the buffer the frontend lent.
   Takes core options too: run it over the Mode 7 hires ones and the pseudo
