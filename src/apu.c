@@ -2877,6 +2877,10 @@ static int dsp_late_voice( const dsp_voice_t *v, int blocks )
 	const int entry = dsp_m.regs [R_DIR] * 0x100 + v->regs [V_SRCN] * 4;
 	int at = v->brr_addr, round, n;
 
+	/* Voice 0 reads that for each sample. */
+	if ( v == dsp_m.voices && !dsp_late_mark( entry, 4, DSP_READS ) )
+		return 0;
+
 	for ( round = 0; round < 2; round++ )
 	{
 		for ( n = 1; n < blocks && !(dsp_m.ram [(at + (n - 1) * BRR_BLOCK_SIZE) & 0xFFFF] & 1); n++ )
