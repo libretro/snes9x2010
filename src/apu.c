@@ -1613,7 +1613,7 @@ static S9X_ALWAYS_INLINE short *dsp_echo_run( int main_l, int main_r, int echo_l
  * That is the hardware's order only if the echo writes nothing that a voice reads.
  * Where it could, all is put back and done sample by sample. */
 #define DSP_BLOCK	64	/* the most samples at once */
-#define DSP_BLOCK_MIN	12	/* and the least */
+#define DSP_BLOCK_MIN	5	/* and the least */
 
 typedef struct
 {
@@ -2092,22 +2092,27 @@ static void dsp_run_each( int samples )
 }
 
 /* Runs the DSP for a number of samples. */
+static int dsp_settled; /* samples since a register was written, up to DSP_SETTLED */
+#define DSP_SETTLED	4
+
 static void dsp_run( int samples )
 {
+	int alone = DSP_SETTLED - dsp_settled;
+
 	if ( Settings.HardDisableAudio )
 		return;
 
-	if ( samples >= DSP_BLOCK_MIN + 5 )
-	{
-		/* What the registers were set to is everywhere after four, and a KON has
-		 * begun. */
-		int alone = 4;
+	dsp_settled = samples < alone ? dsp_settled + samples : DSP_SETTLED;
 
+	/* What the registers were set to is everywhere after four, and a KON has begun. */
+	if ( samples > DSP_BLOCK_MIN + alone )
+	{
 		do
 		{
 			int i, count, busy = 0;
 
-			dsp_run_each( alone );
+			if ( alone )
+				dsp_run_each( alone );
 			samples -= alone;
 			alone    = 1;
 			for ( i = 0; i < VOICE_COUNT; i++ )
@@ -2146,6 +2151,7 @@ static void dsp_set_output( short * out, int size )
 
 static void dsp_soft_reset_common (void)
 {
+	dsp_settled           = 0;
 	dsp_m.noise              = 0x4000;
 	dsp_m.echo_hist_pos      = dsp_m.echo_hist;
 	dsp_m.every_other_sample = 1;
@@ -2258,6 +2264,7 @@ static void NO_OPTIMIZE dsp_copy_state( unsigned char** io, dsp_copy_func_t copy
 	
 	/* DSP registers */
 	spc_copier_copy(&copier, dsp_m.regs, REGISTER_COUNT );
+	dsp_settled = 0;
 	for ( i = 0; i < ECHO_HIST_SIZE; i++ )
 		DSP_SET_FIR( i );
 	
@@ -2479,7 +2486,7 @@ void spc_enable_rom( int enable )
  * length that does not write reads the same four bytes all the time, often there as
  * well: what it reads is kept, and if that changes the DSP catches up. */
 #define DSP_LATE_MAX	64	/* so many samples at the most */
-#define DSP_LATE_PAUSE	16	/* lines before it is tried again */
+#define DSP_LATE_PAUSE	8	/* lines before it is tried again */
 
 #define DSP_READS	1
 #define DSP_WRITES	2
@@ -2490,7 +2497,7 @@ static struct
 	int pause;
 	int code_first;       /* pages that code can be run from */
 	int code_last;
-	int writes_first;     /* the lowest page that the echo writes to */
+	int writes;           /* does the echo? */
 	int in_time;          /* the voices that are */
 	int take_echo;
 	int marked;
@@ -2509,7 +2516,7 @@ static void dsp_late_done( void )
 	dsp_late.count        = 0;
 	dsp_late.code_first   = 0;
 	dsp_late.code_last    = 0x7FFF;
-	dsp_late.writes_first = 0x7FFF;
+	dsp_late.writes       = 0;
 	dsp_late.in_time      = 0;
 	dsp_late.take_echo    = 0;
 }
@@ -2551,8 +2558,7 @@ static int dsp_late_echo( int at, int bytes, int how )
 	{
 		const int first = (at >> 8) - DSP_LATE_BRANCHES, last = ((at + bytes - 1) >> 8) + DSP_LATE_BRANCHES;
 
-		if ( dsp_late.writes_first > at >> 8 )
-			dsp_late.writes_first = at >> 8;
+		dsp_late.writes = 1;
 		if ( (m.cpu_regs.pc >> 8) < first )
 		{
 			if ( dsp_late.code_last >= first )
@@ -2649,6 +2655,12 @@ static S9X_NOINLINE_HOT int dsp_late_begin( void )
 	return DSP_LATE_CODE( m.cpu_regs.pc );
 }
 
+/* Does the echo write to these, which are less than a page? */
+static INLINE int dsp_late_echo_in( int at, int bytes )
+{
+	return (dsp_late.page [at >> 8 & 0xFF] | dsp_late.page [(at + bytes - 1) >> 8 & 0xFF]) & DSP_WRITES;
+}
+
 /* What is to be done in time for this many more samples.  0 if a voice could get to
  * what the echo writes, or if the echo reads something else now. */
 static int dsp_late_add( int count )
@@ -2677,15 +2689,16 @@ static int dsp_late_add( int count )
 		dir.second = dir.page + dsp_m.regs [0x20 + V_SRCN] * 4;
 
 		/* It is no more than a group for each sample. */
-		if ( dsp_late.writes_first <= 0xFF )
+		if ( dsp_late.writes )
 			for ( i = 0; i < VOICE_COUNT; i++ )
 				if ( dsp_late.in_time >> i & 1 )
 				{
 					const dsp_voice_t *const v = &dsp_m.voices [i];
 					const int entry = dir.page + v->regs [V_SRCN] * 4;
-					const int limit = (dsp_late.writes_first << 8) - ((count >> 2) + 2) * BRR_BLOCK_SIZE;
+					const int bytes = ((count >> 2) + 2) * BRR_BLOCK_SIZE;
 
-					if ( v->brr_addr >= limit || entry >= limit || GET_LE16( &dsp_m.ram [entry + 2] ) >= limit )
+					if ( dsp_late_echo_in( v->brr_addr, bytes ) || dsp_late_echo_in( entry, 4 )
+							|| dsp_late_echo_in( GET_LE16( &dsp_m.ram [(entry + 2) & 0xFFFF] ), bytes ) )
 						return 0;
 				}
 
@@ -2751,7 +2764,7 @@ static S9X_NOINLINE_HOT void dsp_catch_up( void )
 	const int looped    = dsp_m.t_looped;
 	uint8_t *const from = &dsp_m.ram [dsp_m.t_esa * 0x100];
 	const int echo      = dsp_late.take_echo;
-	uint8_t now [4];
+	uint8_t now [4] = { 0, 0, 0, 0 };
 	int pos [VOICE_COUNT], i;
 
 	if ( !count )
@@ -2863,6 +2876,7 @@ static INLINE void spc_dsp_write( const uint8_t data )
 
 	/* Writes DSP registers. */
 	addr = m.smp_regs[0][R_DSPADDR];
+	dsp_settled       = 0;
 	dsp_m.regs [addr] = data;
 	switch ( addr & 0x0F )
 	{
