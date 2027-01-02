@@ -121,7 +121,7 @@ static int buffer_make (VkBuffer *buffer, VkDeviceMemory *at, VkBufferUsageFlags
 	info.sType                 = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
 	info.pNext                 = NULL;
 	info.flags                 = 0;
-	info.size                  = RHI_FRAME_WORDS * sizeof(uint32_t);
+	info.size                  = S9xRhiFrameWords * sizeof(uint32_t);
 	info.usage                 = usage;
 	info.sharingMode           = VK_SHARING_MODE_EXCLUSIVE;
 	info.queueFamilyIndexCount = 0;

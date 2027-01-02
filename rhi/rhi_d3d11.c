@@ -134,14 +134,14 @@ static int all_make (void)
 	v.Format              = DXGI_FORMAT_R32_UINT;
 	v.ViewDimension       = D3D11_SRV_DIMENSION_BUFFER;
 	v.Buffer.FirstElement = 0;
-	v.Buffer.NumElements  = RHI_FRAME_WORDS;
+	v.Buffer.NumElements  = S9xRhiFrameWords;
 	return SUCCEEDED(device->lpVtbl->CreateVertexShader(device, dxbc_ppu_vert, sizeof(dxbc_ppu_vert), NULL, &vertex))
 		&& SUCCEEDED(device->lpVtbl->CreatePixelShader(device, dxbc_ppu_frag, sizeof(dxbc_ppu_frag), NULL, &pixel))
 		&& SUCCEEDED(device->lpVtbl->CreateRasterizerState(device, &r, &raster))
 		&& buffer_make(&constants, 4 * sizeof(uint32_t), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0)
 		/* it is never bound, but a dynamic one has to say that it can be */
-		&& buffer_make(&upload, RHI_FRAME_WORDS * sizeof(uint32_t), D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE)
-		&& buffer_make(&data, RHI_FRAME_WORDS * sizeof(uint32_t), D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0)
+		&& buffer_make(&upload, S9xRhiFrameWords * sizeof(uint32_t), D3D11_USAGE_DYNAMIC, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_WRITE)
+		&& buffer_make(&data, S9xRhiFrameWords * sizeof(uint32_t), D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0)
 		&& SUCCEEDED(device->lpVtbl->CreateShaderResourceView(device, (ID3D11Resource *) data, &v, &data_view));
 }
 

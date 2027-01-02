@@ -97,7 +97,7 @@ static int buffer_make (ID3D12Resource **out, D3D12_HEAP_TYPE where, D3D12_RESOU
 
 	desc.Dimension          = D3D12_RESOURCE_DIMENSION_BUFFER;
 	desc.Alignment          = 0;
-	desc.Width              = RHI_FRAME_WORDS * sizeof(uint32_t);
+	desc.Width              = S9xRhiFrameWords * sizeof(uint32_t);
 	desc.Height             = 1;
 	desc.DepthOrArraySize   = 1;
 	desc.MipLevels          = 1;

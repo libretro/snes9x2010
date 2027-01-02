@@ -134,6 +134,11 @@ the frames and samples must come out exactly as if it had not.
 - **The GPU draws all that the PPU can show**: every mode, hires, both fields.
   The software renderer only has a span, and its lines go along as pixels, if
   VRAM has changed for 1 MB in the frame.
+- **GPU Resolution is the one resolution.** The SuperFX's finer tiles
+  (`S9xFxHiresTile`) go along with a frame and the shader draws from them;
+  `RHI_SUPERFX=1` of `tools/rhi_test.c` compares that with the software
+  renderer's at 2x and 4x. An option that only one of them has is hidden with
+  the other, see `update_option_visibility`.
 - **None of the shortcuts for single games** (`PPU.RenderSub`, `FullClipping`,
   `SFXSpeedupHack`, `Settings.SupportHiRes`) is the GPU's. Turn them off to
   compare such a game with it.

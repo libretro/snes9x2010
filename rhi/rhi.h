@@ -22,6 +22,10 @@
 #define RHI_VRAM_PAGES	64	/* of 1 KB */
 #define RHI_VRAM_MOST	(RHI_VRAM_PAGES * 16)
 #define RHI_PICTURE_WORDS	(1024 * 480 / 2)
+/* and for the SuperFX's finer tiles: a screen of them in two buffers, and where they
+ * are, for as many states of VRAM as can matter */
+#define RHI_FINER_TABLE	2048
+#define RHI_FINER_MOST	(RHI_FINER_TABLE * 16 + 2048 * 256)
 #define RHI_FRAME_WORDS	(RHI_VRAM_MOST * 0x100 + RHI_PICTURE_WORDS + 0x24000)
 
 #define RHI_SCALE_MOST	8
@@ -40,7 +44,7 @@ struct rhi_device
 	/* Asks the frontend for a context.  FALSE if it has none of this kind. */
 	int	(*init) (retro_environment_t environ_cb);
 	void	(*deinit) (void);
-	/* Memory for RHI_FRAME_WORDS, to write to only.  NULL if there is no
+	/* Memory for S9xRhiFrameWords, to write to only.  NULL if there is no
 	   context, or if the GPU has not done with any of the frames before. */
 	uint32_t	*(*frame_begin) (void);
 	/* Draws it.  TRUE if there is a picture to show. */
@@ -55,6 +59,9 @@ extern const struct rhi_device	rhi_d3d11;
 extern uint8_t	S9xRhiOn;
 /* Pixels of the picture for one of the screen, each way */
 extern unsigned	S9xRhiScale;
+/* How much a frame can take of this game, for when there is a context: it is
+ * RHI_FRAME_WORDS, and with the SuperFX's finer tiles RHI_FINER_MOST more. */
+extern uint32_t	S9xRhiFrameWords;
 /* The option for blending pseudo-hires */
 extern uint8_t	S9xRhiBlend;
 

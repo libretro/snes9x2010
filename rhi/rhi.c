@@ -15,7 +15,7 @@
 #include "hdpack.h"
 #include "rhi.h"
 
-#define SPAN_WORDS	26
+#define SPAN_WORDS	27
 
 extern struct SLineData	LineData[240];
 extern struct SLineMatrixData	LineMatrixData[240];
@@ -23,6 +23,7 @@ extern struct SLineMatrixData	LineMatrixData[240];
 uint8_t		S9xRhiOn;
 unsigned	S9xRhiScale = 1;
 uint8_t		S9xRhiBlend;
+uint32_t	S9xRhiFrameWords = RHI_FRAME_WORDS;
 
 static const struct rhi_device	*device;
 static uint32_t	*frame;		/* NULL if this one is left out */
@@ -31,6 +32,14 @@ static uint32_t	vram_at, palette_at;	/* where the last ones are, 0 for none */
 static uint32_t	vram_page[RHI_VRAM_PAGES];
 static unsigned	vram_pages;		/* that go along */
 static uint16_t	palette_was[256];
+/* The finer tiles: where the table of them is and what it was made of, how many words
+ * there are, and for each of fxhires.c's where it is if it is in this frame. */
+static uint32_t	finer_at, finer_of[6], finer_words;
+static uint32_t	frame_number;
+static struct
+{
+	uint32_t	frame, born, at;
+}	finer_tile[S9X_FX_HIRES_TILES];
 static uint8_t	drawn[RHI_LINES * 2];	/* whether the GPU draws a line, of each field */
 
 /* A build with -DS9X_RHI_STATS says in the end how many lines were the GPU's. */
@@ -92,6 +101,9 @@ void S9xRhiFrameBegin (void)
 	vram_at    = 0;
 	palette_at = 0;
 	vram_pages = 0;
+	finer_at    = 0;
+	finer_words = 0;
+	frame_number++;
 	memset(drawn, 0, sizeof(drawn));
 	if (frame)
 		memset(frame, 0, used * sizeof(uint32_t));
@@ -142,6 +154,83 @@ static uint32_t rhi_palette (const uint16_t *colours)
 	return palette_at;
 }
 
+/* Takes note of a layer's tiles that there are finer ones of, for all in its map: what
+ * of it is on the screen can be another thing in each line. */
+static void rhi_finer_layer (uint32_t *table, const struct SRenderRegs *r, int bg, uint32_t bytes, uint32_t scale)
+{
+	const uint32_t	screens = (r->BG[bg].SCSize == 3) ? 4 : (r->BG[bg].SCSize ? 2 : 1);
+	const uint32_t	words   = scale * scale * 64 / 4, name = (uint32_t) r->BG[bg].NameBase << 1;
+	uint8_t	seen[1024 / 8];
+	uint32_t	i, k;
+
+	memset(seen, 0, sizeof(seen));
+	for (i = 0; i < screens * 1024; i++)
+	{
+		const uint32_t	at = ((r->BG[bg].SCBase + i) & 0x7fff) << 1;
+		const uint32_t	first = (Memory.VRAM[at] | ((uint32_t) Memory.VRAM[at + 1] << 8)) & 0x3ff;
+
+		/* one, or that and the three beside and below it */
+		for (k = 0; k < (r->BG[bg].BGSize ? 4u : 1u); k++)
+		{
+			const uint32_t	tile = (first + (k & 1) + (k >> 1) * 16) & 0x3ff;
+			const uint32_t	addr = (name + tile * bytes) & 0xffff;
+			const uint8_t	*from;
+			uint32_t	which, born;
+
+			if (seen[tile >> 3] & (1 << (tile & 7)))
+				continue;
+			seen[tile >> 3] |= (uint8_t) (1 << (tile & 7));
+			from = S9xFxHiresTile(addr, bytes, &which, &born);
+			if (!from)
+				continue;
+			if (finer_tile[which].frame != frame_number || finer_tile[which].born != born)
+			{
+				if (finer_words + words > RHI_FINER_MOST)
+					continue;
+				finer_tile[which].frame = frame_number;
+				finer_tile[which].born  = born;
+				finer_tile[which].at    = used;
+				memcpy(frame + used, from, words * sizeof(uint32_t));
+				used        += words;
+				finer_words += words;
+			}
+			table[addr >> 5] = (finer_tile[which].at << 1) | (bytes == 64);
+		}
+	}
+}
+
+/* Where the table is that says where the finer tiles are, or 0 if there are none. */
+static uint32_t rhi_finer (const struct SRenderRegs *r)
+{
+	static uint32_t	table[RHI_FINER_TABLE];
+	const uint32_t	scale = (uint32_t) S9xFxHiresScale();
+	uint32_t	of[6];
+
+	if (!S9xFxHiresOn || r->BGMode < 1 || r->BGMode > 4)
+		return 0;
+	of[0] = vram_at;
+	of[1] = r->BGMode | ((uint32_t) (S9xRenderFillRAM(0x212c) & 3) << 8);
+	of[2] = rhi_two(r->BG[0].SCBase, r->BG[1].SCBase);
+	of[3] = rhi_two(r->BG[0].NameBase, r->BG[1].NameBase);
+	of[4] = rhi_two(r->BG[0].SCSize, r->BG[1].SCSize);
+	of[5] = rhi_two(r->BG[0].BGSize, r->BG[1].BGSize);
+	if (finer_words && !memcmp(of, finer_of, sizeof(of)))
+		return finer_at;
+	if (finer_words + RHI_FINER_TABLE > RHI_FINER_MOST)
+		return 0;
+	memcpy(finer_of, of, sizeof(of));
+	memset(table, 0, sizeof(table));
+	finer_words += RHI_FINER_TABLE;
+	if (of[1] & 0x100)
+		rhi_finer_layer(table, r, 0, (r->BGMode >= 3) ? 64 : 32, scale);
+	if ((of[1] & 0x200) && r->BGMode != 4)
+		rhi_finer_layer(table, r, 1, 32, scale);
+	finer_at = used;
+	memcpy(frame + used, table, sizeof(table));
+	used += RHI_FINER_TABLE;
+	return finer_at;
+}
+
 /* The sprites of a line that have something in it, with how much of each is left
  * once the line is full, as DrawOBJS has it. */
 static uint32_t rhi_sprites (const struct SRenderRegs *r, uint32_t y)
@@ -179,7 +268,7 @@ int S9xRhiSpan (void)
 	const uint8_t	*levels = mul_brightness[r->Brightness];
 	const uint32_t	second = (r->DoInterlace && r->InterlaceFrame) ? RHI_LINES : 0;
 	const int	hires = r->DoubleWidthPixels && (r->BGMode == 5 || r->BGMode == 6 || r->PseudoHires);
-	uint32_t	*s, span = 0, vram, colours, y, i;
+	uint32_t	*s, span = 0, vram, colours, finer, y, i;
 
 	if (!frame)
 		return TRUE;	/* and nobody sees it */
@@ -205,12 +294,14 @@ int S9xRhiSpan (void)
 		if (!vram)
 			return FALSE;
 		colours = rhi_palette(r->ScreenColors);
+		finer   = rhi_finer(r);
 		span    = used;
 		used   += SPAN_WORDS;
 		s       = frame + span;
 		*s++ = r->BGMode | (r->BG3Priority ? 8 : 0) | (r->Mode7HFlip ? 16 : 0) | (r->Mode7VFlip ? 32 : 0)
 			| ((uint32_t) (r->Mode7Repeat & 3) << 6) | ((S9xRenderFillRAM(0x2133) & 0x40) ? 256 : 0)
-			| (hires ? 512 : 0) | (S9xTwoFields() ? 1024 : 0) | (second ? 2048 : 0);
+			| (hires ? 512 : 0) | (S9xTwoFields() ? 1024 : 0) | (second ? 2048 : 0)
+			| ((uint32_t) S9xFxHiresScale() << 12);
 		*s++ = S9xRenderFillRAM(0x212c) | ((uint32_t) S9xRenderFillRAM(0x212d) << 8)
 			| ((uint32_t) S9xRenderFillRAM(0x212e) << 16) | ((uint32_t) S9xRenderFillRAM(0x212f) << 24);
 		*s++ = S9xRenderFillRAM(0x2130) | ((uint32_t) S9xRenderFillRAM(0x2131) << 8)
@@ -238,6 +329,7 @@ int S9xRhiSpan (void)
 		*s++ = vram;
 		for (i = 0; i < 32; i += 4)
 			*s++ = levels[i] | ((uint32_t) levels[i + 1] << 8) | ((uint32_t) levels[i + 2] << 16) | ((uint32_t) levels[i + 3] << 24);
+		*s = finer;
 	}
 	for (y = r->StartY; y <= r->EndY && y < RHI_LINES - 1; y++)
 	{

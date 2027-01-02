@@ -892,6 +892,44 @@ void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) { audio_batch_c
 void retro_set_input_poll(retro_input_poll_t cb) { poll_cb = cb; }
 void retro_set_input_state(retro_input_state_t cb) { input_cb = cb; }
 
+#if defined(HAVE_RHI)
+/* The options that are only the software renderer's are not shown with another one,
+ * nor is that renderer's with this one. */
+static int options_shown;	/* as the frontend has them: 0 or 1 by the GPU, or -1 for all */
+
+static bool update_option_visibility(void)
+{
+	static const char *const software[] = {
+		"snes9x_2010_superfx_resolution",
+		"snes9x_2010_mode7_hires",
+		"snes9x_2010_mode7_hires_bilinear",
+		"snes9x_2010_blargg",
+		"snes9x_2010_threaded_ppu"
+	};
+	struct retro_variable var;
+	struct retro_core_option_display display;
+	int by_gpu;
+	size_t i;
+
+	var.key   = "snes9x_2010_renderer";
+	var.value = NULL;
+	by_gpu    = environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value && strcmp(var.value, "software");
+	if (by_gpu == options_shown)
+		return false;
+	options_shown   = by_gpu;
+	display.visible = !by_gpu;
+	for (i = 0; i < sizeof(software) / sizeof(software[0]); i++)
+	{
+		display.key = software[i];
+		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &display);
+	}
+	display.key     = "snes9x_2010_gpu_resolution";
+	display.visible = by_gpu;
+	environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY, &display);
+	return true;
+}
+#endif
+
 void retro_set_environment(retro_environment_t cb)
 {
         bool local_bool_val = false;
@@ -922,6 +960,15 @@ void retro_set_environment(retro_environment_t cb)
 	libretro_supports_option_categories = false;
 
 	libretro_set_core_options(environ_cb, &local_bool_val);
+#if defined(HAVE_RHI)
+	{
+		struct retro_core_options_update_display_callback update_display;
+
+		options_shown           = -1;
+		update_display.callback = update_option_visibility;
+		environ_cb(RETRO_ENVIRONMENT_SET_CORE_OPTIONS_UPDATE_DISPLAY_CALLBACK, &update_display);
+	}
+#endif
 
         libretro_supports_option_categories = local_bool_val;
 
@@ -1375,12 +1422,19 @@ static float get_aspect_ratio(unsigned width, unsigned height)
 static bool update_superfx_resolution(void)
 {
 	const int before = S9xFxHiresScale();
-	const int wanted = (snes_ntsc_filter || S9xHdPackRecording() || HAS_RHI) ? 1 : superfx_resolution_pref;
+	int wanted = (snes_ntsc_filter || S9xHdPackRecording()) ? 1 : superfx_resolution_pref;
+
+#if defined(HAVE_RHI)
+	/* there it is as fine as all else, and that is as fine as they get */
+	if (S9xRhiOn)
+		wanted = (S9xRhiScale > 4) ? 4 : (int) S9xRhiScale;
+#endif
 
 	/* The renderer has none of it in hand between frames. */
 	S9xRenderDrain();
 	S9xFxHiresSetScale(wanted);
-	return S9xFxHiresScale() != before;
+	/* a renderer on the GPU has room for any picture already */
+	return S9xFxHiresScale() != before && !HAS_RHI;
 }
 
 static void update_geometry(void)
@@ -1407,7 +1461,7 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
 		info->geometry.max_width   *= hd_scale;
 		info->geometry.max_height  *= hd_scale;
 	}
-	else if (S9xFxHiresScale() > 1)
+	else if (S9xFxHiresScale() > 1 && !HAS_RHI)
 	{
 		const unsigned scale = (unsigned) S9xFxHiresScale();
 		info->geometry.base_width  *= scale;
@@ -2283,6 +2337,9 @@ bool retro_load_game(const struct retro_game_info *game)
 #endif
 
 	S9xFxHiresDetect();
+#if defined(HAVE_RHI)
+	S9xRhiFrameWords = RHI_FRAME_WORDS + (S9xFxHiresSupported() ? RHI_FINER_MOST : 0);
+#endif
 	update_superfx_resolution();
 
 	msu1_latch_playback_rate();

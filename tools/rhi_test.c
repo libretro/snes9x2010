@@ -14,8 +14,10 @@
  *      -Ilibretro/libretro-common/include
  *
  * From frame from on they are compared.  With a scale there is nothing to compare,
- * and the last picture is written to out.ppm.  RHI_VALIDATE=1 has the validation
+ * and the last picture is written to out.ppm; but with RHI_SUPERFX=1 the software
+ * renderer has the SuperFX's polygons at that scale, which have to be the same.  RHI_VALIDATE=1 has the validation
  * layers look on, RHI_BLEND=1 is the option for blending pseudo-hires,
+ * RHI_SWITCH=30 has another scale every 30 frames, with a scale given,
  * RHI_INTERFACE_1=1 a frontend with only version 1 of the Direct3D interfaces,
  * and RHI_D3D11=1 has Direct3D 11, with RHI_LEVEL_10=1 at feature level 10.0.
  * The state has to be the same in the end, too.  Prints the first differences and
@@ -76,6 +78,7 @@ static struct core *now;
 static unsigned     frame_at;
 static const char  *scale_option = "1x";
 static int          complaints;
+static unsigned     switch_each;
 
 static void fail(const char *why)
 {
@@ -577,6 +580,8 @@ static bool environment(unsigned cmd, void *data)
             v->value = now->gpu ? RENDERER : "software";
          else if (!strcmp(v->key, "snes9x_2010_gpu_resolution"))
             v->value = scale_option;
+         else if (!strcmp(v->key, "snes9x_2010_superfx_resolution") && getenv("RHI_SUPERFX"))
+            v->value = scale_option;
          else if (!strcmp(v->key, "snes9x_2010_pseudo_hires_blend"))
             v->value = getenv("RHI_BLEND") ? "enabled" : "disabled";
          return v->value != NULL;
@@ -605,6 +610,9 @@ static bool environment(unsigned cmd, void *data)
             lent.interface_version = ((const struct retro_hw_render_context_negotiation_interface_d3d12 *) data)->max_render_interface_version;
          return true;
 #endif
+      case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
+         *(bool *) data = switch_each && frame_at && frame_at % switch_each == 0;
+         return true;
       default:
          return false;
    }
@@ -695,7 +703,7 @@ int main(int argc, char **argv)
    unsigned frames = (argc > 3) ? (unsigned) atoi(argv[3]) : 600, from = (argc > 4) ? (unsigned) atoi(argv[4]) : 0;
    unsigned different = 0, compared = 0, i;
    char     copy[4096];
-   const int scaled = argc > 5 && strcmp(argv[5], "1x");
+   const int scaled = argc > 5 && strcmp(argv[5], "1x") && !getenv("RHI_SUPERFX");
    FILE    *f;
    void    *rom;
    long     size;
@@ -743,8 +751,14 @@ int main(int argc, char **argv)
    unlink(copy);
 #endif
 
+   if (scaled && getenv("RHI_SWITCH"))
+      switch_each = (unsigned) atoi(getenv("RHI_SWITCH"));
    for (frame_at = 0; frame_at < frames; frame_at++)
    {
+      static const char *const scales[] = { "4x", "1x", "8x", "2x" };
+
+      if (switch_each)
+         scale_option = scales[(frame_at / switch_each) & 3];
       const struct core *a = &cores[0], *b = &cores[1];
       unsigned x, y, bad = 0, bx = 0, by = 0;
 

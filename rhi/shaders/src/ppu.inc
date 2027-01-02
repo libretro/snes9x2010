@@ -17,7 +17,8 @@
 
 /* a span's */
 #define S_MODE     0u   /* mode | BG3 priority << 3 | flip H << 4, V << 5 | repeat << 6 |
-                         * BG2 of Mode 7 << 8 | hires << 9 | interlace << 10 | field << 11 */
+                         * BG2 of Mode 7 << 8 | hires << 9 | interlace << 10 | field << 11 |
+                         * how fine the SuperFX's tiles are << 12 */
 #define S_LAYERS   1u   /* $212C | $212D << 8 | $212E << 16 | $212F << 24 */
 #define S_MATH     2u   /* $2130 | $2131 << 8 | brightest << 16 | mosaic << 24 */
 #define S_WINDOWS  3u   /* left and right of the first and of the second */
@@ -28,12 +29,22 @@
 #define S_PALETTE  16u
 #define S_VRAM     17u  /* where each of its 64 KB is */
 #define S_LEVELS   18u  /* eight words: the five bits of a colour, by brightness */
+#define S_FINER    26u  /* where finer tiles are for each 32 bytes of VRAM, or 0 */
 
 /* the top bits of each colour, one further up, and that of green */
 #define HI_BITS_X2 0x10820u
 #define GREEN_TOP  32u
 
 uint g_line, g_span, g_vram;
+
+/* how far the pixel of the picture is into that of the screen, of g_scale */
+uvec2 g_part;
+uint g_scale;
+
+/* layers of the main screen to leave out, whether half of what is behind the one in
+ * front is to be seen, and which that is */
+uint g_without, g_front;
+bool g_through, g_half;
 
 /* what a layer has for the pixel: its colour, whether there is one, how far in
  * front it is, and the top bit for a sprite that takes part in colour math */
@@ -63,6 +74,12 @@ uint level(uint v)
 uint pack565(uint r, uint g, uint b)
 {
     return (r << 11) | (g << 6) | ((g & 16u) << 1) | b;
+}
+
+/* COLOR_ADD1_2 */
+uint colour_add_half(uint a, uint b)
+{
+    return (((a & 0xf7deu) + (b & 0xf7deu)) >> 1) + (a & b & 0x0821u);
 }
 
 /* DirectColourMaps */
@@ -111,10 +128,35 @@ uint tile_plus(uint t, uint n)
     return (t & 0xfc00u) | ((t + n) & 0x3ffu);
 }
 
+/* A pixel of the SuperFX's finer tile, src/fxhires.c, for that which begins at a: two
+ * numbers of four bits that are both there in a chequered pattern, or one of eight.
+ * 256 if there is none, and the tile is as it is. */
+uint finer_pixel(uint a, bool deep, uint hx, uint vy, uint t)
+{
+    uint table = word(g_span + S_FINER), sc = (word(g_span + S_MODE) >> 12) & 7u;
+
+    if (table == 0u)
+        return 256u;
+
+    uint tile = word(table + (a >> 5));
+
+    if (tile == 0u || ((tile & 1u) != 0u) != deep)
+        return 256u;
+
+    uint x = (hx & 7u) * sc + g_part.x * sc / g_scale, y = (vy & 7u) * sc + g_part.y * sc / g_scale;
+
+    if ((t & 0x4000u) != 0u)
+        x = sc * 8u - 1u - x;
+    if ((t & 0x8000u) != 0u)
+        y = sc * 8u - 1u - y;
+    x += y * sc * 8u;
+    return (word((tile >> 1) + (x >> 2)) >> ((x & 3u) << 3)) & 255u;
+}
+
 /* DrawBackground, DrawBackgroundMosaic and the two with offsets for each tile.  The
  * offsets for V are vrow lines below those for H, or with them if that is 0.  In
  * hires a tile is two next to each other, and half is which of every two pixels. */
-void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x, uint y, uint front, uint back, uint half)
+void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x, uint y, uint front, uint back, uint sub)
 {
     uint info   = word(g_span + S_BG + bg * 2u + 1u);
     uint mosaic = word(g_span + S_MATH) >> 24;
@@ -122,12 +164,13 @@ void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x,
     uint mode   = word(g_span + S_MODE);
     bool pairs  = (mode & 7u) == 5u || (mode & 7u) == 6u, big = tall && !pairs;
     bool lace   = (mode & 1024u) != 0u;
-    uint line   = g_line, field = (mode >> 11) & 1u;
+    uint line   = g_line, field = (mode >> 11) & 1u, half = 1u - sub;
+    bool blocks = (info & 8u) != 0u && mosaic > 1u;
 
     if ((info & 8u) != 0u)
         half = field = 0u;
 
-    if ((info & 8u) != 0u && mosaic > 1u)
+    if (blocks)
     {
         uint above = (y - (word(g_span + S_FIXED) >> 16)) % mosaic;
 
@@ -204,16 +247,37 @@ void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x,
 
     uint a   = ((word(g_span + S_BG + bg * 2u) >> 16) << 1) + (t & 0x3ffu) * (bits * 8u);
     uint row = ((t & 0x8000u) != 0u) ? 7u - (vy & 7u) : (vy & 7u);
-    uint p   = tile_pixel(a & 0xffffu, row, col, bits);
+    uint p   = 256u, q = 0u;
 
+    /* only the main screen has it finer, and only the two in front */
+    if (sub == 0u && !blocks && bg < 2u && bits >= 4u && !pairs)
+        p = finer_pixel(a & 0xffffu, bits == 8u, hx, vy, t);
+    if (p == 256u)
+        p = tile_pixel(a & 0xffffu, row, col, bits);
+    else if (bits == 4u)
+    {
+        q = p >> 4;
+        p = p & 15u;
+        if (p == q)
+            q = 0u;
+        else if (p == 0u || q == 0u)
+        {
+            /* a colour in turns with none */
+            p = p | q;
+            q = 256u;
+        }
+    }
     if (p == 0u)
         return;
     g_depth   = z;
     g_mathobj = false;
+    g_through = q == 256u;
     if (bits == 8u)
         g_colour = ((word(g_span + S_MATH) & 1u) != 0u) ? direct_colour((t >> 10) & 7u, p) : palette(p);
     else
         g_colour = palette(first + ((t >> 10) & 7u) * (1u << bits) + p);
+    if (q != 0u && q != 256u)
+        g_colour = colour_add_half(g_colour, palette(((t >> 10) & 7u) * 16u + q));
 }
 
 /* DrawOBJS.  The first in the list that has a pixel there is the one. */
@@ -405,6 +469,9 @@ uint screen(uint sub, uint x, uint y, uvec2 part, uint scale)
     g_depth   = 0u;
     g_colour  = 0u;
     g_mathobj = false;
+    g_through = false;
+    if (sub == 0u)
+        on &= ~g_without;
     if ((on & masked & 1u)  != 0u && window(0u, x)) on &= ~1u;
     if ((on & masked & 2u)  != 0u && window(1u, x)) on &= ~2u;
     if ((on & masked & 4u)  != 0u && window(2u, x)) on &= ~4u;
@@ -440,7 +507,7 @@ uint screen(uint sub, uint x, uint y, uvec2 part, uint scale)
             if (kind == 1u && i == 2u && (mode & 8u) != 0u)
                 front = 17u;
             background(i, bits, (kind == 0u) ? i * 32u : 0u, kind == 2u || kind == 4u || kind == 6u,
-                (kind == 4u) ? 0u : 8u, x, y, front, back, 1u - sub);
+                (kind == 4u) ? 0u : 8u, x, y, front, back, sub);
         }
         if (g_depth != was)
         {
@@ -455,12 +522,6 @@ uint colour_add(uint a, uint b, uint most)
 {
     return pack565(min((a >> 11) + (b >> 11), most), min(((a >> 6) & 31u) + ((b >> 6) & 31u), most),
         min((a & 31u) + (b & 31u), most));
-}
-
-/* COLOR_ADD1_2 */
-uint colour_add_half(uint a, uint b)
-{
-    return (((a & 0xf7deu) + (b & 0xf7deu)) >> 1) + (a & b & 0x0821u);
 }
 
 uint colour_sub(uint a, uint b)
@@ -525,7 +586,10 @@ uint ppu_one(uvec2 at, uint scale, uint fine, uint fields)
     uint shown = 0u, main_one = 0u, other = 0u;
     bool there = false, clipped = false, blend = true;
 
-    part -= part % (scale / fine);
+    part   -= part % (scale / fine);
+    g_part  = part;
+    g_scale = scale;
+    g_half  = false;
     /* the main screen, the other one for a first half, and the other one for math */
     for (k = 0u; k < 3u; k++)
     {
@@ -542,6 +606,8 @@ uint ppu_one(uvec2 at, uint scale, uint fine, uint fields)
              * S9xComputeClipWindows */
             bool inside = window(5u, at_x);
 
+            g_half   = g_through;
+            g_front  = is;
             main_one = (is == 5u) ? palette(0u) : g_colour;
             switch ((math >> 6) & 3u)
             {
@@ -576,15 +642,28 @@ uint ppu_one(uvec2 at, uint scale, uint fine, uint fields)
     return blend ? colour_math(shown, other, there, clipped) : shown;
 }
 
-/* That, or with blend for pseudo-hires each half pixel with the one before it */
+/* That, with half of what is behind it if it lets that through, or with blend for
+ * pseudo-hires each half pixel with the one before it */
 uint ppu_pixel(uvec2 at, uint scale, uint fine, uint fields, bool blend)
 {
     uint colour = 0u, before = 0u, n = (blend && at.x >= scale / 2u) ? 2u : 1u, i;
 
     for (i = 0u; i < n; i++)
     {
-        before = colour;
-        colour = ppu_one(uvec2(at.x - i * (scale / 2u), at.y), scale, fine, fields);
+        uint k, first = 0u;
+
+        before    = colour;
+        g_without = 0u;
+        for (k = 0u; k < 2u; k++)
+        {
+            colour = ppu_one(uvec2(at.x - i * (scale / 2u), at.y), scale, fine, fields);
+            if (k != 0u)
+                colour = colour_add_half(first, colour);
+            else if (!g_half)
+                break;
+            first     = colour;
+            g_without = 1u << g_front;
+        }
     }
     return (n == 2u) ? colour_add_half(colour, before) : colour;
 }

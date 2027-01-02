@@ -67,6 +67,13 @@ uint16_t *S9xFxHiresUnder (void);
 uint8_t  *S9xFxHiresUnderDepth (void);
 void S9xFxHiresCompose (void);
 
+/* For a renderer on the GPU, which has none of that: the finer tile, eight times the
+ * scale each way with a byte for each pixel, of the one of so many bytes at that place
+ * in VRAM, or NULL.  which is a number for it, less than S9X_FX_HIRES_TILES, and born
+ * is another one if that number has gone to another tile. */
+#define S9X_FX_HIRES_TILES	12289
+const uint8_t *S9xFxHiresTile (uint32_t addr, uint32_t bytes, uint32_t *which, uint32_t *born);
+
 /* The finished frame, or NULL if it was not one that can be scaled. */
 const uint16_t *S9xFxHiresPresent (int width, int height,
 		int *out_width, int *out_height, int *out_pitch);

@@ -14,11 +14,17 @@
 #include "fxemu.h"
 #include "fxinst.h"
 #include "fxhires.h"
+#if defined(HAVE_RHI)
+#include "../rhi/rhi.h"
+#define FH_BY_GPU	S9xRhiOn
+#else
+#define FH_BY_GPU	FALSE
+#endif
 
 #define FH_RAM_TILES   4096   /* 128K, in 32-byte tiles */
 #define FH_VRAM_TILES  2048
 /* Every table entry may hold a tile of its own, and a saved state's too. */
-#define FH_POOL        ((FH_RAM_TILES + FH_VRAM_TILES) * 2 + 1)
+#define FH_POOL        S9X_FX_HIRES_TILES   /* (FH_RAM_TILES + FH_VRAM_TILES) * 2 + 1 */
 #define FH_LINES       240
 #define FH_RECORDS     2048   /* a screen of tiles, each cut in two by a window */
 #define FH_LOOP_AT     10     /* of the LOOP in the pattern below */
@@ -2892,8 +2898,22 @@ static void fh_clip_math (uint32_t Tile, uint32_t Offset, uint32_t StartPixel, u
 	fh_note(Tile, Offset, StartPixel, Width, StartLine, LineCount, TRUE);
 }
 
+const uint8_t *S9xFxHiresTile (uint32_t addr, uint32_t bytes, uint32_t *which, uint32_t *born)
+{
+	const uint32_t	id = fh.vram[addr >> 5];
+
+	if (!id || !fh.fine[id] || addr + bytes > 0x10000 || !fh_is(id, Memory.VRAM + addr, bytes))
+		return NULL;
+	*which = id;
+	*born  = fh.born[id];
+	return fh_pixels(id);
+}
+
 void S9xFxHiresWrapRenderers (int normal1x1, int math)
 {
+	/* a span that the GPU could not take */
+	if (FH_BY_GPU)
+		return;
 	if (fh.paused || !normal1x1 || S9xCurRenderRegs->DoInterlace)
 		return;
 	fh.math        = math;
@@ -3498,9 +3518,12 @@ int S9xFxHiresSetScale (int scale)
 	fh.refs        = (uint16_t *) malloc(FH_POOL * sizeof(uint16_t));
 	fh.unused      = (uint16_t *) malloc(FH_POOL * sizeof(uint16_t));
 	fh.born        = (uint32_t *) malloc(FH_POOL * sizeof(uint32_t));
-	fh.under       = (uint16_t *) malloc(screen * sizeof(uint16_t));
-	fh.under_depth = (uint8_t *) malloc(screen);
-	fh.frame       = (uint16_t *) malloc((size_t) 256 * FH_LINES * scale * scale * sizeof(uint16_t));
+	if (!FH_BY_GPU)
+	{
+		fh.under       = (uint16_t *) malloc(screen * sizeof(uint16_t));
+		fh.under_depth = (uint8_t *) malloc(screen);
+		fh.frame       = (uint16_t *) malloc((size_t) 256 * FH_LINES * scale * scale * sizeof(uint16_t));
+	}
 	if (fh.marks == 1)
 	{
 		fh.edges       = (struct fh_edges *) calloc(1, sizeof(*fh.edges));
@@ -3514,7 +3537,7 @@ int S9xFxHiresSetScale (int scale)
 	if (fh.strips)
 		fh.walls = (struct fh_walls *) malloc(sizeof(*fh.walls));
 	if (!fh.pixels || !fh.key || !fh.key_bytes || !fh.fine || !fh.refs || !fh.unused || !fh.born
-			|| !fh.under || !fh.under_depth || !fh.frame
+			|| (!FH_BY_GPU && (!fh.under || !fh.under_depth || !fh.frame))
 			|| (fh.marks == 1 && (!fh.edges || !fh.saved_edges))
 			|| (fh.marks == 2 && (!fh.sides || !fh.saved_sides)) || (fh.strips && !fh.walls))
 	{

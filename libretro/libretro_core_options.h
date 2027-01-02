@@ -125,7 +125,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "snes9x_2010_renderer",
       "Renderer",
       NULL,
-      "What draws the picture. All but 'Software' draw it on the GPU, and the frontend's video driver has to be set to the same one. The NTSC filter and the finer SuperFX and Mode 7 of the software renderer are not there with it. Changing this takes effect on the next content load.",
+      "What draws the picture. All but 'Software' draw it on the GPU, and the frontend's video driver has to be set to the same one. GPU Resolution then takes the place of the resolutions for the SuperFX and Mode 7, and the NTSC filter, the Mode 7 filter and the threaded PPU are the software renderer's only. Changing this takes effect on the next content load.",
       NULL,
       NULL,
       {
@@ -147,7 +147,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "snes9x_2010_gpu_resolution",
       "GPU Resolution",
       NULL,
-      "With a renderer on the GPU: how many times as fine the picture is, each way. It is Mode 7 that gains from it.",
+      "How many times the console's resolution the picture is drawn at, each way. Mode 7 gains from it, and so do the polygons, lines and walls of the SuperFX games that have them: Star Fox, Star Fox 2, Stunt Race FX, Vortex, Winter Gold, Dirt Racer and Doom. Those are up to four times as fine.",
       NULL,
       NULL,
       {
