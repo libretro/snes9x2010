@@ -191,5 +191,6 @@ void S9xSelectTileConverter_Depth2 (void);
 /* A flag for each KB of VRAM that is written, for this to look at. */
 extern uint8_t	S9xMode7Stale[64];
 void S9xMode7DeinterleaveVRAM (void);
+void S9xAverageRows (uint16_t *, const uint16_t *, const uint16_t *, uint32_t);
 
 #endif

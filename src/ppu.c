@@ -3406,34 +3406,10 @@ void S9xMode7VertResample (void)
 		if (y >= m7_start && y + 1 < (int32_t)PPU.ScreenHeight)
 		{
 			/* M7 plane: bilinear-Y. dst_even = src; dst_odd =
-			 * (src + src_below) / 2 per channel. RGB565 is unpacked
-			 * with a fast trick: average packed values by taking the
-			 * low bits separately to avoid cross-channel carry. */
-			uint16_t *src_below = GFX.Screen + (uint32_t)(y + 1) * ppl;
-			uint32_t x;
-			for (x = 0; x < width; x++)
-			{
-				uint16_t a = src[x];
-				uint16_t b = src_below[x];
-				/* Blend each channel of RGB565 independently
-				 * with the same overflow-safe, floor-exact
-				 * halving-add identity used by the tile
-				 * compositor (src/tile.c tile_color_add_half)
-				 * and the pseudo-hires post-pass in libretro.c:
-				 *   ((a & 0xF7DE) >> 1) + ((b & 0xF7DE) >> 1)
-				 *   + (a & b & 0x0821)
-				 * The final term restores the per-channel low
-				 * bit that both operands share, making the
-				 * result bit-exact to per-channel
-				 * floor((ca + cb) / 2). Without it the red and
-				 * blue LSBs (bits 11 and 0; green's field LSB is
-				 * always 0 here) are dropped whenever both source
-				 * pixels are odd, biasing interpolated Mode 7
-				 * scanlines one level dark. */
-				uint16_t blend = ((a & 0xF7DE) >> 1) + ((b & 0xF7DE) >> 1)
-				               + (a & b & 0x0821);
-				dst_odd[x]  = blend;
-			}
+			 * (src + src_below) / 2, rounded down in each channel.
+			 * For y = 0 dst_odd is src_below, which is fine, as each
+			 * pixel is read before it is written. */
+			S9xAverageRows(dst_odd, src, GFX.Screen + (uint32_t)(y + 1) * ppl, width);
 			memmove(dst_even, src, width * sizeof(uint16_t));
 		}
 		else

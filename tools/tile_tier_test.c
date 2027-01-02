@@ -5,8 +5,8 @@
  * must not hide the other; then a wide mosaic block at the end of a line; then a
  * whole tile against its two halves; then tiles in the wider layouts against a pixel
  * at a time; then all of the
- * Mode 7 renderers against a pixel at a time; then the run-time selected tile
- * renderers.
+ * Mode 7 renderers against a pixel at a time; then the average of two rows; then the
+ * run-time selected tile renderers.
  *
  * On x86 the core carries tile renderers for SSSE3, SSE4.1, AVX2 and
  * AVX-512 and picks one set when it starts (S9xInstallTileRenderers in
@@ -862,6 +862,45 @@ static int test_mode7_quotient(void)
    return 0;
 }
 
+/* The rows that a picture with twice the lines has between the others, against a
+ * channel at a time; also to where the lower of the two is. */
+static int test_average(void)
+{
+   static uint16_t row[2][1100], out[1100 + 8];
+   uint32_t round, k;
+
+   for (round = 0; round < 20000; round++)
+   {
+      const uint32_t n = rnd() % 1025, at = rnd() & 7;
+      const int over = rnd() & 1;
+      uint16_t *to = over ? &row[1][at] : &out[at];
+      uint16_t want[1100];
+
+      for (k = 0; k < 1100; k++)
+      {
+         row[0][k] = (uint16_t) rnd();
+         row[1][k] = (uint16_t) rnd();
+      }
+      for (k = 0; k < n; k++)
+      {
+         const unsigned a = row[0][at + k], b = row[1][at + k];
+
+         want[k] = (uint16_t) (((((a >> 11) + (b >> 11)) >> 1) << 11)
+            | (((((a >> 5) & 63) + ((b >> 5) & 63)) >> 1) << 5)
+            | (((a & 31) + (b & 31)) >> 1));
+      }
+      want[n] = to[n];
+      S9xAverageRows(to, &row[0][at], &row[1][at], n);
+      if (memcmp(to, want, (n + 1) * sizeof(uint16_t)))
+      {
+         printf("average: differs, %u pixels\n", (unsigned) n);
+         return 1;
+      }
+   }
+   printf("average ok, %u rows\n", (unsigned) round);
+   return 0;
+}
+
 /* The matrix is anything, or like a floor's or a turned picture's, so that lines
  * are in the map, pass through a corner of it, or miss it on either side.  VRAM
  * is written to in between, as the game would. */
@@ -1079,6 +1118,8 @@ int main(void)
       failed = test_mode7(palette);
    if (!failed)
       failed = test_mode7_quotient();
+   if (!failed)
+      failed = test_average();
 #if defined(TILE_HAVE_X86_TIERS)
    if (!failed)
       failed = test_tiers(palette);
