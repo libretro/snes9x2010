@@ -292,6 +292,7 @@ void S9xSetStreamBuffer(uint8_t *buffer, uint64_t size);
 #define IRQ_FLAG			2048	/* CPU */
 #define HALTED_FLAG			4096	/* APU */
 #define IDLE_PROBE_FLAG			8192	/* CPU, never set between frames */
+#define AFTER_OP_FLAG			16384	/* CPU, never set between frames */
 
 extern bool overclock_cycles;
 extern int one_c, slow_one_c, two_c;

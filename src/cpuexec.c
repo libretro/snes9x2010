@@ -199,8 +199,9 @@ extern struct SLineMatrixData	LineMatrixData[240];
 extern uint8_t	*HDMAMemPointers[8];
 static uint32_t idle_loop_target_pc;
 
-/* What the main loop has to do after an instruction besides the next one,
- * in one byte because it looks after each. */
+/* What the main loop has to do after an instruction besides the next one.  It only
+ * looks at CPU.Flags after each: whatever sets one of these in a run sets
+ * AFTER_OP_FLAG there too. */
 #define AFTER_FRAME	1	/* the frame is finished */
 #define AFTER_SA1	2	/* run the SA-1 */
 #define AFTER_SPEEDHACK	4	/* skip the wait at idle_loop_target_pc */
@@ -1278,6 +1279,52 @@ static void S9xSkipSpeedhackWait (void)
 		CPU.Cycles = CPU.NextEvent;
 }
 
+/* An instruction at the end of a block, or where there is none to read from */
+static S9X_NOINLINE_HOT void S9xMainLoopFarOp (void)
+{
+	struct SOpcodes	*Opcodes = S9xOpcodesSlow;
+	uint32_t	pc = Registers.PCw;
+	uint8_t	Op;
+
+	if (CPU.PCBase)
+	{
+		Op          = CPU.PCBase[pc];
+		CPU.Cycles += CPU.MemSpeed;
+		Opcodes     = ICPU.S9xOpcodes;
+	}
+	else
+	{
+		Op      = S9xGetByte(Registers.PBPC);
+		OpenBus = Op;
+	}
+
+	if (OP_NEAR_BLOCK_END(pc)
+			&& (pc & MEMMAP_MASK) + ICPU.S9xOpLengths[Op] >= MEMMAP_BLOCK_SIZE)
+	{
+		uint8_t	*oldPCBase = CPU.PCBase;
+
+		CPU.PCBase = S9xGetBasePointer(ICPU.ShiftedPB + ((uint16_t) (pc + 4)));
+		if (oldPCBase != CPU.PCBase || (pc & ~MEMMAP_MASK) == (0xffff & ~MEMMAP_MASK))
+		{
+			/* Those take what is on the bus from there. */
+			Opcodes = S9xOpcodesSlow;
+			if (oldPCBase)
+				OpenBus = oldPCBase[pc];
+		}
+	}
+
+	pc = (uint16_t) (pc + 1);
+	Registers.PCw = pc;
+	(*Opcodes[Op].S9xOpcode)(pc, CPU.Cycles);
+}
+
+/* An interrupt that waits for the program to allow it, and nothing else.  The
+ * countdown has to go on, and a WAI ends. */
+static INLINE int S9xOnlyMaskedIRQ (void)
+{
+	return CPU.Flags == IRQ_FLAG && CheckFlag(IRQ) && !CPU.IRQPending && !CPU.WaitingForInterrupt;
+}
+
 void S9xMainLoop (void)
 {
 	if (AcquireLate)
@@ -1294,131 +1341,106 @@ void S9xMainLoop (void)
 		AfterOp &= ~AFTER_SA1;
 	S9xSkipSpeedhackWait();
 
-	do
+	/* as it is between runs */
+	CPU.Flags &= ~AFTER_OP_FLAG;
+	if (AfterOp)
+		CPU.Flags |= AFTER_OP_FLAG;
+
+	for (;;)
 	{
-		do
+		if (CPU.Flags & ~AFTER_OP_FLAG)
 		{
-			register uint8_t	Op;
-			register struct	SOpcodes *Opcodes;
-			uint32_t	pc;
-			int32_t	now;
-
-			if (CPU.Flags)
+			if (CPU.Flags & NMI_FLAG)
 			{
-				if (CPU.Flags & NMI_FLAG)
+				if (Timings.NMITriggerPos <= CPU.Cycles)
 				{
-					if (Timings.NMITriggerPos <= CPU.Cycles)
+					CPU.Flags &= ~NMI_FLAG;
+					Timings.NMITriggerPos = 0xffff;
+					if (CPU.WaitingForInterrupt)
 					{
-						CPU.Flags &= ~NMI_FLAG;
-						Timings.NMITriggerPos = 0xffff;
-						if (CPU.WaitingForInterrupt)
-						{
-							CPU.WaitingForInterrupt = FALSE;
-							Registers.PCw++;
-						}
-
-						S9xOpcode_NMI();
+						CPU.WaitingForInterrupt = FALSE;
+						Registers.PCw++;
 					}
+
+					S9xOpcode_NMI();
 				}
+			}
 
-
-				if (CPU.Flags & IRQ_FLAG)
+			if (CPU.Flags & IRQ_FLAG)
+			{
+				if (CPU.IRQPending)
+					CPU.IRQPending--;	/* FIXME: In case of IRQ during WRAM refresh */
+				else
 				{
-					if (CPU.IRQPending)
-						CPU.IRQPending--;	/* FIXME: In case of IRQ during WRAM refresh */
+					if (CPU.WaitingForInterrupt)
+					{
+						CPU.WaitingForInterrupt = FALSE;
+						Registers.PCw++;
+					}
+
+					if (CPU.IRQActive)
+					{
+						/* in IRQ handler $4211 is supposed to be read, so IRQ_FLAG should be cleared. */
+						if (!CheckFlag(IRQ))
+							S9xOpcode_IRQ();
+					}
 					else
-					{
-						if (CPU.WaitingForInterrupt)
-						{
-							CPU.WaitingForInterrupt = FALSE;
-							Registers.PCw++;
-						}
-
-						if (CPU.IRQActive)
-						{
-							/* in IRQ handler $4211 is supposed to be read, so IRQ_FLAG should be cleared. */
-							if (!CheckFlag(IRQ))
-								S9xOpcode_IRQ();
-						}
-						else
-							CPU.Flags &= ~IRQ_FLAG;
-					}
-				}
-
-				if (CPU.Flags & IDLE_PROBE_FLAG)
-					S9xIdleLoopProbe();
-
-				if (CPU.Flags & SCAN_KEYS_FLAG)
-					break;
-
-			}
-
-			Opcodes = S9xOpcodesSlow;
-
-			now = CPU.PrevCycles = CPU.Cycles;
-			pc  = Registers.PCw;
-
-			if (CPU.PCBase)
-			{
-				Op = CPU.PCBase[pc];
-				CPU.Cycles = now += CPU.MemSpeed;
-				Opcodes = ICPU.S9xOpcodes;
-			}
-			else
-			{
-				Op = S9xGetByte(Registers.PBPC);
-				OpenBus = Op;
-				now = CPU.Cycles;
-			}
-
-			if (OP_NEAR_BLOCK_END(pc)
-					&& (pc & MEMMAP_MASK) + ICPU.S9xOpLengths[Op] >= MEMMAP_BLOCK_SIZE)
-			{
-				uint8_t	*oldPCBase = CPU.PCBase;
-
-				CPU.PCBase = S9xGetBasePointer(ICPU.ShiftedPB + ((uint16_t) (pc + 4)));
-				if (oldPCBase != CPU.PCBase || (pc & ~MEMMAP_MASK) == (0xffff & ~MEMMAP_MASK))
-				{
-					/* Those take what is on the bus from there.  Not from
-					   Op, which costs the loop a register. */
-					Opcodes = S9xOpcodesSlow;
-					if (oldPCBase)
-						OpenBus = oldPCBase[pc];
+						CPU.Flags &= ~IRQ_FLAG;
 				}
 			}
 
-			pc = (uint16_t) (pc + 1);
-			Registers.PCw = pc;
-			(*Opcodes[Op].S9xOpcode)(pc, now);
-
-			if (AfterOp)
-			{
-				if (AfterOp & AFTER_SA1)
-					S9xSA1MainLoop();
-				if (AfterOp & AFTER_FRAME)
-					break;
-				S9xSkipSpeedhackWait();
-			}
-
-		} while (1);
-
-		if (!(AfterOp & AFTER_FRAME))
-		{
-			S9xPackStatus();
+			if (CPU.Flags & IDLE_PROBE_FLAG)
+				S9xIdleLoopProbe();
 
 			if (CPU.Flags & SCAN_KEYS_FLAG)
 			{
+				/* the interrupt itself went on into the next frame */
+				if (AfterOp & AFTER_FRAME)
+					break;
+				S9xPackStatus();
 				CPU.Flags &= ~SCAN_KEYS_FLAG;
+				continue;
 			}
 		}
-		else
+
+		do
 		{
-			AfterOp        &= ~AFTER_FRAME;
-			CPU.Flags      &= ~IDLE_PROBE_FLAG;
-			IdleLoop.Armed  = FALSE;
-			break;
+			const uint8_t	*base = CPU.PCBase;
+			uint32_t	pc  = Registers.PCw;
+			int32_t	now = CPU.Cycles;
+
+			CPU.PrevCycles = now;
+			/* the same as OP_NEAR_BLOCK_END, without an operand of 16 bits,
+			   which some CPUs are slow to decode */
+			if (!base || (pc << (32 - MEMMAP_SHIFT)) >= 0u - (4u << (32 - MEMMAP_SHIFT)))
+				S9xMainLoopFarOp();
+			else
+			{
+				const uint32_t	Op = base[pc];
+
+				/* it is not in the last four, and does not go round */
+				pc++;
+				CPU.Cycles = now += CPU.MemSpeed;
+				Registers.PCw = pc;
+				(*ICPU.S9xOpcodes[Op].S9xOpcode)(pc, now);
+			}
+		} while (!CPU.Flags || S9xOnlyMaskedIRQ());
+
+		if (CPU.Flags & AFTER_OP_FLAG)
+		{
+			if (AfterOp & AFTER_SA1)
+				S9xSA1MainLoop();
+			if (AfterOp & AFTER_FRAME)
+				break;
+			S9xSkipSpeedhackWait();
+			if (!AfterOp)
+				CPU.Flags &= ~AFTER_OP_FLAG;
 		}
-	} while (!(AfterOp & AFTER_FRAME));
+	}
+
+	AfterOp        &= ~AFTER_FRAME;
+	CPU.Flags      &= ~(IDLE_PROBE_FLAG | AFTER_OP_FLAG);
+	IdleLoop.Armed  = FALSE;
 
 	S9xAPUEndFrame();
 	S9xScheduleForState();
@@ -1489,7 +1511,8 @@ static INLINE void speedhacks_manager (void)
          break;
       case SPEEDHACK_SUPER_MARIO_WORLD:
          idle_loop_target_pc = 0x00806B;
-         AfterOp |= AFTER_SPEEDHACK;
+         AfterOp   |= AFTER_SPEEDHACK;
+         CPU.Flags |= AFTER_OP_FLAG;
          break;
       default:
          break;
@@ -1554,7 +1577,8 @@ static void S9xEndScreenRefresh (void)
 		   can end two in one instruction. */
 		if (!(AfterOp & AFTER_FRAME))
 			S9xDeinitUpdate(IPPU.RenderedScreenWidth, IPPU.RenderedScreenHeight);
-		AfterOp |= AFTER_FRAME;
+		AfterOp   |= AFTER_FRAME;
+		CPU.Flags |= AFTER_OP_FLAG;
 	}
 	PPU.GunVLatch = 1000; /* i.e., never latch */
 	PPU.GunHLatch = 0;
