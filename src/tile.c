@@ -8579,9 +8579,252 @@ TILE_SSSE3 static int tile_mode7_turned2_ssse3 (uint16_t *top, uint16_t *bot, ui
 
 /* The filters as they are for SSE2, with results that do not have to go where one of
  * the operands is, which leaves far fewer registers to copy. */
-M7_BLEND(tile_mode7_blend_stable_avx2,       TILE_AVX2, FALSE, FALSE)
-M7_BLEND(tile_mode7_blend_smooth_avx2,       TILE_AVX2, TRUE,  FALSE)
-M7_BLEND(tile_mode7_blend_smooth_again_avx2, TILE_AVX2, TRUE,  TRUE)
+M7_BLEND(tile_mode7_blend_stable_avx,       TILE_AVX2, FALSE, FALSE)
+M7_BLEND(tile_mode7_blend_smooth_avx,       TILE_AVX2, TRUE,  FALSE)
+M7_BLEND(tile_mode7_blend_smooth_again_avx, TILE_AVX2, TRUE,  TRUE)
+
+/* Sixteen at a time takes more registers than there are, and GCC may not align those
+ * on the stack for Win64: see above. */
+#if !(defined(_WIN64) && defined(__GNUC__) && !defined(__clang__))
+#define TILE_HAVE_BLEND16 1
+
+/* The colours of sixteen pixels */
+TILE_AVX2 static INLINE __m256i tile_gather_avx2 (const uint16_t *pal, __m256i i)
+{
+	return _mm256_inserti128_si256(_mm256_castsi128_si256(tile_gather_sse2(pal, _mm256_castsi256_si128(i))), tile_gather_sse2(pal, _mm256_extracti128_si256(i, 1)), 1);
+}
+
+TILE_AVX2 static INLINE __m256i tile_pick_avx2 (__m256i mask, __m256i a, __m256i b)
+{
+	return _mm256_blendv_epi8(b, a, mask);
+}
+
+TILE_AVX2 static INLINE void tile_mode7_gather2_avx2 (const uint16_t *pal, __m256i pairs, __m256i *left, __m256i *right)
+{
+	__m128i	l0, r0, l1, r1;
+
+	tile_mode7_gather2_sse2(pal, _mm256_castsi256_si128(pairs), &l0, &r0);
+	tile_mode7_gather2_sse2(pal, _mm256_extracti128_si256(pairs, 1), &l1, &r1);
+	*left  = _mm256_inserti128_si256(_mm256_castsi128_si256(l0), l1, 1);
+	*right = _mm256_inserti128_si256(_mm256_castsi128_si256(r0), r1, 1);
+}
+
+/* l * (256 - f) + r * f in each channel, which stays below 1 << 13 */
+TILE_AVX2 static INLINE void tile_mode7_mix_avx2 (__m256i out[3], const __m256i l[3], const __m256i r[3], __m256i f)
+{
+	out[0] = _mm256_add_epi16(_mm256_slli_epi16(l[0], 8), _mm256_mullo_epi16(_mm256_sub_epi16(r[0], l[0]), f));
+	out[1] = _mm256_add_epi16(_mm256_slli_epi16(l[1], 8), _mm256_mullo_epi16(_mm256_sub_epi16(r[1], l[1]), f));
+	out[2] = _mm256_add_epi16(_mm256_slli_epi16(l[2], 8), _mm256_mullo_epi16(_mm256_sub_epi16(r[2], l[2]), f));
+}
+
+TILE_AVX2 static INLINE void tile_mode7_split_avx2 (__m256i out[3], __m256i c)
+{
+	const __m256i	k1f = _mm256_set1_epi16(0x1f);
+
+	out[0] = _mm256_srli_epi16(c, 11);
+	out[1] = _mm256_and_si256(_mm256_srli_epi16(c, 6), k1f);
+	out[2] = _mm256_and_si256(c, k1f);
+}
+
+TILE_AVX2 static INLINE __m256i tile_mode7_join_avx2 (__m256i r, __m256i g, __m256i b)
+{
+	return _mm256_or_si256(_mm256_slli_epi16(r, 11), _mm256_or_si256(_mm256_slli_epi16(g, 6), b));
+}
+
+TILE_AVX2 static INLINE __m256i tile_mode7_far_avx2 (__m256i a, __m256i b)
+{
+	return _mm256_sub_epi16(_mm256_max_epi16(a, b), _mm256_min_epi16(a, b));
+}
+
+/* The same over sum, where some of the weight is of nothing, by one over it.  That
+ * and the product are rounded, by less than 1 / 262144 for a quotient of at most 31.
+ * One that is not whole is at least 1 / 65536 below the next that is, so that half
+ * of that sets it right whichever way it is off. */
+TILE_AVX2 static INLINE __m256i tile_mode7_part_avx2 (__m256i top, __m256i bot, __m256i f0, __m256i f, __m256 over_lo, __m256 over_hi)
+{
+	const __m256	up = _mm256_set1_ps(1.0f / 131072.0f);
+
+	return _mm256_packs_epi32(
+		_mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_unpacklo_epi16(top, bot), _mm256_unpacklo_epi16(f0, f))), over_lo), up)),
+		_mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(_mm256_unpackhi_epi16(top, bot), _mm256_unpackhi_epi16(f0, f))), over_hi), up)));
+}
+
+/* (top * (256 - f) + bot * f) >> 16 */
+TILE_AVX2 static INLINE __m256i tile_mode7_rows_avx2 (__m256i top, __m256i bot, __m256i f0, __m256i f)
+{
+	return _mm256_packs_epi32(
+		_mm256_srli_epi32(_mm256_madd_epi16(_mm256_unpacklo_epi16(top, bot), _mm256_unpacklo_epi16(f0, f)), 16),
+		_mm256_srli_epi32(_mm256_madd_epi16(_mm256_unpackhi_epi16(top, bot), _mm256_unpackhi_epi16(f0, f)), 16));
+}
+
+/* tile_mode7_blend for sixteen at a time.  An eight that is left, or where the one
+ * next to it has nothing to blend, is done by eight. */
+TILE_AVX2 static S9X_ALWAYS_INLINE void tile_mode7_blend16 (const struct tile_mode7_corners *q, uint16_t *col, uint8_t *dep, uint8_t *todo, uint32_t Left, uint32_t Right, int D, int bg2, const int smooth, const int again, tile_mode7_blend_fn eight)
+{
+	const uint16_t	*pal = GFX.ScreenColors;
+	const uint8_t	mask = bg2 ? 0x7f : 0xff;
+	const uint8_t	z    = (uint8_t) (D + (bg2 ? 3 : 7));
+	uint32_t	x;
+	const __m256i	none  = _mm256_setzero_si256();
+	const __m256i	kmask = _mm256_set1_epi8((char) mask), klow = _mm256_set1_epi16(0xff);
+	const __m256i	kz    = _mm256_set1_epi16(z), kprio = _mm256_set1_epi16(bg2 ? 0x80 : 0);
+	const __m256i	k256  = _mm256_set1_epi16(256), kfar = _mm256_set1_epi16(M7HR_VROW_THRESHOLD);
+
+	for (x = Left & ~7u; x + 8 < Right; x += 16)
+	{
+		int	which = again ? todo[x >> 3] + 2 * todo[(x >> 3) + 1] : 0;
+
+		if (again && which != 3)
+		{
+			if (which)
+				eight(q, col, dep, todo, x, x + 16, D, bg2);
+			continue;
+		}
+		const __m256i	raw = _mm256_loadu_si256((const __m256i *) &q->top[x]);
+		const __m256i	t   = _mm256_and_si256(raw, kmask);
+		const __m256i	b   = _mm256_and_si256(_mm256_loadu_si256((const __m256i *) &q->bot[x]), kmask);
+		const __m256i	tl  = _mm256_and_si256(t, klow), tr = _mm256_srli_epi16(t, 8);
+		/* a depth of 3 or 7, and 8 more by the top bit of the pixel */
+		__m256i	d = _mm256_add_epi16(kz, _mm256_srli_epi16(_mm256_and_si256(raw, kprio), 4));
+		const __m256i	level = _mm256_cmpeq_epi16(tl, tr);
+		const __m256i	same  = _mm256_cmpeq_epi8(t, b);
+		__m256i	out, tl0, tr0, xf, flat;
+		int	upper = TRUE;
+
+		if (!again)
+		{
+			const unsigned	plain = (unsigned) _mm256_movemask_epi8(_mm256_and_si256(level, same));
+
+			todo[x >> 3]       = (plain & 0xffff) != 0xffff;
+			todo[(x >> 3) + 1] = (plain >> 16) != 0xffff;
+			which = todo[x >> 3] + 2 * todo[(x >> 3) + 1];
+		}
+		if (!which)
+		{
+			/* nothing to blend, and often a single colour */
+			const __m256i	first = _mm256_broadcastw_epi16(_mm256_castsi256_si128(tl));
+
+			d = _mm256_andnot_si256(_mm256_cmpeq_epi16(tl, none), d);
+			_mm_storeu_si128((__m128i *) &dep[x], _mm_packus_epi16(_mm256_castsi256_si128(d), _mm256_extracti128_si256(d, 1)));
+			if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(tl, first)) == -1)
+				_mm256_storeu_si256((__m256i *) &col[x], _mm256_set1_epi16((short) pal[_mm_cvtsi128_si32(_mm256_castsi256_si128(tl)) & 0xff]));
+			else
+				_mm256_storeu_si256((__m256i *) &col[x], tile_gather_avx2(pal, tl));
+			continue;
+		}
+		if (which != 3)
+		{
+			/* only one of the eights has anything to blend */
+			eight(q, col, dep, todo, x, x + 16, D, bg2);
+			continue;
+		}
+		tl0 = _mm256_cmpeq_epi16(tl, none);
+		tr0 = _mm256_cmpeq_epi16(tr, none);
+		xf  = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) &q->xf[x]));
+		if (smooth)
+		{
+			const __m256i	yf  = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) &q->yf[x]));
+			const __m256i	bl0 = _mm256_cmpeq_epi16(_mm256_and_si256(b, klow), none), br0 = _mm256_cmpeq_epi16(_mm256_srli_epi16(b, 8), none);
+			const __m256i	mixed = _mm256_or_si256(_mm256_or_si256(tl0, tr0), _mm256_or_si256(bl0, br0));
+			const int	some  = _mm256_movemask_epi8(mixed);
+
+			/* the same twice in both of the rows */
+			flat = _mm256_and_si256(level, _mm256_cmpeq_epi16(same, _mm256_set1_epi16(-1)));
+			/* Right on the upper row that is all there is, as in the
+			   stable filter.  Only for one that is the same twice there
+			   and not below does it matter how far apart they are. */
+			upper = _mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpgt_epi16(yf, none), _mm256_andnot_si256(_mm256_or_si256(flat, mixed), level))) == 0;
+			if (!upper)
+			{
+				const __m256i	yf0 = _mm256_sub_epi16(k256, yf);
+				__m256i	ctl, ctr, cbl, cbr, vtl[3], vtr[3], vbl[3], vbr[3], top[3], bot[3];
+
+				/* what is transparent is black here */
+				tile_mode7_gather2_avx2(pal, t, &ctl, &ctr);
+				tile_mode7_gather2_avx2(pal, b, &cbl, &cbr);
+				tile_mode7_split_avx2(vtl, _mm256_andnot_si256(tl0, ctl));
+				tile_mode7_split_avx2(vtr, _mm256_andnot_si256(tr0, ctr));
+				tile_mode7_split_avx2(vbl, _mm256_andnot_si256(bl0, cbl));
+				tile_mode7_split_avx2(vbr, _mm256_andnot_si256(br0, cbr));
+				tile_mode7_mix_avx2(top, vtl, vtr, xf);
+				tile_mode7_mix_avx2(bot, vbl, vbr, xf);
+				out = none;
+				if (some != -1)
+				{
+					__m256i	far = _mm256_add_epi16(
+						_mm256_add_epi16(_mm256_add_epi16(tile_mode7_far_avx2(vtl[0], vbl[0]), tile_mode7_far_avx2(vtl[1], vbl[1])), tile_mode7_far_avx2(vtl[2], vbl[2])),
+						_mm256_add_epi16(_mm256_add_epi16(tile_mode7_far_avx2(vtr[0], vbr[0]), tile_mode7_far_avx2(vtr[1], vbr[1])), tile_mode7_far_avx2(vtr[2], vbr[2])));
+
+					far = _mm256_cmpgt_epi16(far, kfar);
+					out = tile_pick_avx2(far,
+						tile_mode7_join_avx2(_mm256_srli_epi16(top[0], 8), _mm256_srli_epi16(top[1], 8), _mm256_srli_epi16(top[2], 8)),
+						tile_mode7_join_avx2(tile_mode7_rows_avx2(top[0], bot[0], yf0, yf), tile_mode7_rows_avx2(top[1], bot[1], yf0, yf),
+							tile_mode7_rows_avx2(top[2], bot[2], yf0, yf)));
+					out = tile_pick_avx2(_mm256_or_si256(flat, _mm256_and_si256(level, far)), ctl, out);
+				}
+				if (some)
+				{
+					/* by the weight of those that are there */
+					const __m256i	xf0 = _mm256_sub_epi16(k256, xf);
+					const __m256i	wt  = _mm256_add_epi16(_mm256_andnot_si256(tl0, xf0), _mm256_andnot_si256(tr0, xf));
+					const __m256i	wb  = _mm256_add_epi16(_mm256_andnot_si256(bl0, xf0), _mm256_andnot_si256(br0, xf));
+					const __m256i	wlo = _mm256_madd_epi16(_mm256_unpacklo_epi16(wt, wb), _mm256_unpacklo_epi16(yf0, yf));
+					const __m256i	whi = _mm256_madd_epi16(_mm256_unpackhi_epi16(wt, wb), _mm256_unpackhi_epi16(yf0, yf));
+					/* with 1 for none, as it is not drawn then */
+					const __m256i	zlo = _mm256_cmpeq_epi32(wlo, none), zhi = _mm256_cmpeq_epi32(whi, none);
+					const __m256	one = _mm256_set1_ps(1.0f);
+					const __m256	lo  = _mm256_div_ps(one, _mm256_cvtepi32_ps(_mm256_sub_epi32(wlo, zlo))), hi = _mm256_div_ps(one, _mm256_cvtepi32_ps(_mm256_sub_epi32(whi, zhi)));
+
+					out = tile_pick_avx2(mixed, tile_mode7_join_avx2(tile_mode7_part_avx2(top[0], bot[0], yf0, yf, lo, hi),
+						tile_mode7_part_avx2(top[1], bot[1], yf0, yf, lo, hi), tile_mode7_part_avx2(top[2], bot[2], yf0, yf, lo, hi)), out);
+					d   = _mm256_andnot_si256(_mm256_packs_epi32(zlo, zhi), d);
+				}
+			}
+		}
+		else
+			flat = _mm256_and_si256(level, _mm256_cmpeq_epi16(_mm256_cmpeq_epi8(b, none), none));
+		if (upper)
+		{
+			/* one that is transparent has the colour of the other, as only
+			   that counts, and there has to be some of it */
+			const __m256i	il = _mm256_or_si256(tl, _mm256_and_si256(tl0, tr));
+			const __m256i	ir = _mm256_or_si256(tr, _mm256_and_si256(tr0, tl));
+			__m256i	cl, cr;
+
+			if (_mm256_movemask_epi8(_mm256_cmpeq_epi16(il, ir)) == -1)
+			{
+				cl  = tile_gather_avx2(pal, il);
+				out = _mm256_and_si256(cl, _mm256_set1_epi16((short) ~0x20));
+			}
+			else
+			{
+				__m256i	l[3], r[3];
+
+				tile_mode7_gather2_avx2(pal, _mm256_or_si256(il, _mm256_slli_epi16(ir, 8)), &cl, &cr);
+				tile_mode7_split_avx2(l, cl);
+				tile_mode7_split_avx2(r, cr);
+				tile_mode7_mix_avx2(l, l, r, xf);
+				out = tile_mode7_join_avx2(_mm256_srli_epi16(l[0], 8), _mm256_srli_epi16(l[1], 8), _mm256_srli_epi16(l[2], 8));
+			}
+			out = tile_pick_avx2(flat, cl, out);
+			d   = _mm256_andnot_si256(_mm256_and_si256(tl0, _mm256_or_si256(tr0, _mm256_cmpeq_epi16(xf, none))), d);
+		}
+		_mm_storeu_si128((__m128i *) &dep[x], _mm_packus_epi16(_mm256_castsi256_si128(d), _mm256_extracti128_si256(d, 1)));
+		_mm256_storeu_si256((__m256i *) &col[x], out);
+	}
+	if (x < Right)
+		eight(q, col, dep, todo, x, Right, D, bg2);
+}
+
+#define M7_BLEND16(NAME, SMOOTH, AGAIN, EIGHT) \
+TILE_AVX2 static S9X_NOINLINE_HOT void NAME (const struct tile_mode7_corners *q, uint16_t *col, uint8_t *dep, uint8_t *todo, uint32_t Left, uint32_t Right, int D, int bg2) \
+{ \
+	tile_mode7_blend16(q, col, dep, todo, Left, Right, D, bg2, SMOOTH, AGAIN, EIGHT); \
+}
+M7_BLEND16(tile_mode7_blend_stable_avx2,       FALSE, FALSE, tile_mode7_blend_stable_avx)
+M7_BLEND16(tile_mode7_blend_smooth_avx2,       TRUE,  FALSE, tile_mode7_blend_smooth_avx)
+M7_BLEND16(tile_mode7_blend_smooth_again_avx2, TRUE,  TRUE, tile_mode7_blend_smooth_again_avx)
+#endif
 
 static void S9xInstallTileRenderersX86 (void)
 {
@@ -8596,9 +8839,15 @@ static void S9xInstallTileRenderersX86 (void)
 	}
 	if (TILE_SIMD_MAX >= 3 && (cpu & RETRO_SIMD_AVX2))
 	{
+#if defined(TILE_HAVE_BLEND16)
 		tile_mode7_blend_by[0] = tile_mode7_blend_stable_avx2;
 		tile_mode7_blend_by[1] = tile_mode7_blend_smooth_avx2;
 		tile_mode7_blend_by[2] = tile_mode7_blend_smooth_again_avx2;
+#else
+		tile_mode7_blend_by[0] = tile_mode7_blend_stable_avx;
+		tile_mode7_blend_by[1] = tile_mode7_blend_smooth_avx;
+		tile_mode7_blend_by[2] = tile_mode7_blend_smooth_again_avx;
+#endif
 	}
 
 	if (TILE_SIMD_MAX >= 4 && (cpu & RETRO_SIMD_AVX512))
