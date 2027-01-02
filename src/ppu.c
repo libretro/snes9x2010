@@ -206,6 +206,9 @@
 #include "tile.h"
 #include "cpuexec.h"
 #include "fxhires.h"
+#if defined(HAVE_RHI)
+#include "../rhi/rhi.h"
+#endif
 
 extern uint8_t	*HDMAMemPointers[8];
 
@@ -2882,6 +2885,11 @@ static void S9xRenderSpan (void)
 	/* XXX: Check ForceBlank? Or anything else? */
 	S9xCountSprites(S9xCurRenderRegs->StartY, S9xCurRenderRegs->EndY);
 
+#if defined(HAVE_RHI)
+	if (S9xRhiOn && S9xRhiSpan())
+		return;
+#endif
+
 	if (!S9xCurRenderRegs->ForcedBlanking)
 	{
 		/* If force blank, may as well completely skip all this. 
@@ -2889,7 +2897,12 @@ static void S9xRenderSpan (void)
 		   We only did the OBJ because (AFAWK) the RTO flags are 
 		   updated even during force-blank. */
 
+#if defined(HAVE_RHI)
+		/* the spans before can have been the GPU's, which has no need of these */
+		if (S9xCurRenderRegs->RecomputeClipWindows || S9xRhiOn)
+#else
 		if (S9xCurRenderRegs->RecomputeClipWindows)
+#endif
 			S9xComputeClipWindows();
 
 		/* If hires (Mode 5/6 or pseudo-hires) or math is to be done
@@ -3734,7 +3747,7 @@ static INLINE void REGISTER_2118 (uint8_t Byte)
 	IPPU.TileCached[TILE_2BIT][address >> 4] = FALSE;
 	IPPU.TileCached[TILE_4BIT][address >> 5] = FALSE;
 	IPPU.TileCached[TILE_8BIT][address >> 6] = FALSE;
-	S9xMode7Stale[address >> 10] = TRUE;
+	S9xMode7Stale[address >> 10] = S9X_STALE;
 	IPPU.TileCached[TILE_2BIT_EVEN][address >> 4] = FALSE;
 	IPPU.TileCached[TILE_2BIT_EVEN][((address >> 4) - 1) & (MAX_2BIT_TILES - 1)] = FALSE;
 	IPPU.TileCached[TILE_2BIT_ODD] [address >> 4] = FALSE;
@@ -3770,7 +3783,7 @@ static INLINE void REGISTER_2119 (uint8_t Byte)
 	IPPU.TileCached[TILE_2BIT][address >> 4] = FALSE;
 	IPPU.TileCached[TILE_4BIT][address >> 5] = FALSE;
 	IPPU.TileCached[TILE_8BIT][address >> 6] = FALSE;
-	S9xMode7Stale[address >> 10] = TRUE;
+	S9xMode7Stale[address >> 10] = S9X_STALE;
 	IPPU.TileCached[TILE_2BIT_EVEN][address >> 4] = FALSE;
 	IPPU.TileCached[TILE_2BIT_EVEN][((address >> 4) - 1) & (MAX_2BIT_TILES - 1)] = FALSE;
 	IPPU.TileCached[TILE_2BIT_ODD] [address >> 4] = FALSE;
@@ -3810,7 +3823,7 @@ static void S9xWriteVRAM (const uint8_t *from, uint32_t bytes)
 			for (i = at >> 6; i <= last >> 6; i++)
 				IPPU.TileCached[TILE_8BIT][i] = FALSE;
 			for (i = at >> 10; i <= last >> 10; i++)
-				S9xMode7Stale[i] = TRUE;
+				S9xMode7Stale[i] = S9X_STALE;
 			/* a hires tile has the one after it for its other half */
 			i = ((at >> 4) - 1) & (MAX_2BIT_TILES - 1);
 			IPPU.TileCached[TILE_2BIT_EVEN][i] = IPPU.TileCached[TILE_2BIT_ODD][i] = FALSE;
@@ -6249,7 +6262,7 @@ void S9xForgetTiles (void)
 	memset(IPPU.TileCached[TILE_2BIT_ODD], 0,  MAX_2BIT_TILES);
 	memset(IPPU.TileCached[TILE_4BIT_EVEN], 0, MAX_4BIT_TILES);
 	memset(IPPU.TileCached[TILE_4BIT_ODD], 0,  MAX_4BIT_TILES);
-	memset(S9xMode7Stale, TRUE, sizeof(S9xMode7Stale));
+	memset(S9xMode7Stale, S9X_STALE, sizeof(S9xMode7Stale));
 }
 
 /* Replaces VRAM, and forgets only the tiles that this changes.  An even or
@@ -6270,7 +6283,7 @@ void S9xUpdateVRAM (const uint8_t *vram)
 				continue;
 
 			memcpy(Memory.VRAM + at, vram + at, 64);
-			S9xMode7Stale[at >> 10] = TRUE;
+			S9xMode7Stale[at >> 10] = S9X_STALE;
 
 			IPPU.TileCached[TILE_8BIT][at >> 6] = FALSE;
 			for (i = 0; i < 2; i++)

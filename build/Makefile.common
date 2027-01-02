@@ -41,6 +41,23 @@ SOURCES_C := $(CORE_DIR)/src/apu.c \
 	$(CORE_DIR)/filter/snes_ntsc.c \
 	$(CORE_DIR)/libretro/libretro.c
 
+# The renderers on the GPU, each with what it needs in the tree: nothing is linked
+# and nothing has to be installed.  HAVE_VULKAN=0 leaves that one out.  The
+# platforms that link the core into the frontend have no Vulkan.
+ifneq (,$(findstring msvc200,$(platform))$(findstring emscripten,$(platform)))
+HAVE_VULKAN ?= 0
+endif
+ifeq ($(STATIC_LINKING),1)
+HAVE_VULKAN ?= 0
+endif
+HAVE_VULKAN ?= 1
+ifneq ($(HAVE_VULKAN),0)
+COREDEFINES += -DHAVE_RHI -DHAVE_VULKAN
+INCFLAGS    += -I$(CORE_DIR)/rhi/include
+SOURCES_C   += $(CORE_DIR)/rhi/rhi.c \
+	$(CORE_DIR)/rhi/rhi_vulkan.c
+endif
+
 # memory_stream is consumed directly by the core's savestate / ROM-load
 # code (snapshot.c, memmap.c, libretro.c via the STREAM macros in
 # snes9x.h) and must be linked into the core itself even on statically-

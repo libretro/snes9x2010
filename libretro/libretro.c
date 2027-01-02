@@ -212,6 +212,10 @@ void linearFree(void* mem);
 #include "../src/msu1.h"
 #include "../src/srtc.h"
 #include "../filter/snes_ntsc.h"
+#if defined(HAVE_RHI)
+#include <compat/strl.h>
+#include "../rhi/rhi.h"
+#endif
 
 #define LR_MAP_BUTTON(id, name)		S9xMapButton((id), S9xGetCommandT((name)))
 #define MAKE_BUTTON(pad, btn)			(((pad) << 4) | (btn))
@@ -288,7 +292,16 @@ static bool audio_hard_disabled;
    load" description true instead of aspirational. The active rate is only
    raised when MSU1 is actually present. */
 #define MSU1_ENHANCED_RATE 44100
+#if defined(HAVE_RHI)
+#define HAS_RHI	S9xRhiOn
+#else
+#define HAS_RHI	FALSE
+#endif
 static bool threaded_ppu_pref = false;
+#if defined(HAVE_RHI)
+/* the option as it was when the content was loaded */
+static char renderer_pref[16] = "software";
+#endif
 static int superfx_resolution_pref = 1;
 static bool msu1_enhanced_pref    = true;
 static bool msu1_enhanced_latched = false;
@@ -510,6 +523,27 @@ static void check_variables(bool first_run)
 	}
 	else
 		dsp_interp_mode = DSP_INTERP_GAUSSIAN;
+
+#if defined(HAVE_RHI)
+	var.key = "snes9x_2010_renderer";
+	var.value = NULL;
+	if (first_run && environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+		strlcpy(renderer_pref, var.value, sizeof(renderer_pref));
+
+	var.key = "snes9x_2010_gpu_resolution";
+	var.value = NULL;
+	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
+	{
+		const unsigned	scale = (unsigned) atoi(var.value);
+
+		if (scale >= 1 && scale <= RHI_SCALE_MOST && scale != S9xRhiScale)
+		{
+			S9xRhiScale = scale;
+			if (S9xRhiOn)
+				update_geometry();
+		}
+	}
+#endif
 
 	var.key = "snes9x_2010_threaded_ppu";
 	var.value = NULL;
@@ -752,6 +786,16 @@ static void check_variables(bool first_run)
 		else
 			Settings.Mode7HiresBilinear = 0;
 	}
+
+#if defined(HAVE_RHI)
+	/* how fine the GPU has Mode 7 is another option's */
+	if (S9xRhiOn)
+	{
+		Settings.Mode7Hires         = 0;
+		Settings.Mode7HiresVertical = 0;
+		Settings.Mode7HiresBilinear = 0;
+	}
+#endif
 
 	var.key = "snes9x_2010_pseudo_hires_blend";
 	var.value = NULL;
@@ -1328,7 +1372,7 @@ static float get_aspect_ratio(unsigned width, unsigned height)
 static bool update_superfx_resolution(void)
 {
 	const int before = S9xFxHiresScale();
-	const int wanted = (snes_ntsc_filter || S9xHdPackRecording()) ? 1 : superfx_resolution_pref;
+	const int wanted = (snes_ntsc_filter || S9xHdPackRecording() || HAS_RHI) ? 1 : superfx_resolution_pref;
 
 	/* The renderer has none of it in hand between frames. */
 	S9xRenderDrain();
@@ -1367,6 +1411,13 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
 		info->geometry.base_height *= scale;
 		info->geometry.max_height  *= scale;
 	}
+#if defined(HAVE_RHI)
+	if (S9xRhiOn)
+	{
+		info->geometry.max_width  = SNES_WIDTH * RHI_SCALE_MOST;
+		info->geometry.max_height = MAX_SNES_HEIGHT / 2 * RHI_SCALE_MOST;
+	}
+#endif
 	info->geometry.aspect_ratio = get_aspect_ratio(width, height);
 
 	/* The SPC's effective output rate is its native 32040 Hz for ordinary
@@ -2213,6 +2264,19 @@ bool retro_load_game(const struct retro_game_info *game)
 		libretro_supports_sw_fb = false;
 	}
 
+#if defined(HAVE_RHI)
+	/* A pack is put together from the software renderer's tiles. */
+	if (strcmp(renderer_pref, "software") && !S9xHdPackActive() && S9xRhiInit(renderer_pref, environ_cb))
+	{
+		libretro_sw_fb_checked  = true;
+		libretro_supports_sw_fb = false;
+		/* this is how fine the GPU has it */
+		Settings.Mode7Hires         = 0;
+		Settings.Mode7HiresVertical = 0;
+		Settings.Mode7HiresBilinear = 0;
+	}
+#endif
+
 	S9xFxHiresDetect();
 	update_superfx_resolution();
 
@@ -2223,7 +2287,7 @@ bool retro_load_game(const struct retro_game_info *game)
 	   runs before the frontend has answered for any of them.  An HD
 	   pack's hooks read GFX as each tile is drawn, so with one loaded
 	   the drawing stays on this thread. */
-	if (threaded_ppu_pref && !S9xHdPackRecording())
+	if (threaded_ppu_pref && !S9xHdPackRecording() && !HAS_RHI)
 		S9xRenderThreadStart();
 #endif
 
@@ -2385,6 +2449,9 @@ void retro_unload_game (void)
 	   as it reads then rather than as it read for the last one. */
 	S9xRenderThreadStop();
 #endif
+#if defined(HAVE_RHI)
+	S9xRhiDeinit();
+#endif
 	S9xHdPackDeinit();
 	S9xFxHiresDeinit();
 	/* See retro_deinit: with pause-on-menu disabled the frontend may
@@ -2511,6 +2578,17 @@ void S9xDeinitUpdate(int width, int height)
 {
 	if (!IPPU.RenderThisFrame)
 		video_cb(NULL, width, height, GFX.Pitch);
+#if defined(HAVE_RHI)
+	else if (S9xRhiOn)
+	{
+		unsigned	w = (unsigned) width, h = (unsigned) height;
+
+		if (S9xRhiFrameEnd(&w, &h))
+			video_cb(RETRO_HW_FRAME_BUFFER_VALID, w, h, 0);
+		else
+			video_cb(NULL, w, h, 0);
+	}
+#endif
 	else if (snes_ntsc_filter)
 	{
 		/* Both blitters (lores and hires) produce the same number of

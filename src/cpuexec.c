@@ -193,6 +193,9 @@
 #include "cheats.h"
 #include "ppu.h"
 #include "snapshot.h"
+#if defined(HAVE_RHI)
+#include "../rhi/rhi.h"
+#endif
 
 extern struct SLineData		LineData[240];
 extern struct SLineMatrixData	LineMatrixData[240];
@@ -1664,6 +1667,11 @@ static void S9xStartScreenRefresh (void)
 		   next, if it starts a DMA long enough.  The
 		   buffer for the next is the next run's to ask
 		   for, and S9xMainLoop does. */
+#if defined(HAVE_RHI)
+		if (S9xRhiOn && IPPU.RenderThisFrame)
+			S9xRhiFrameBegin();
+		else
+#endif
 		if (AfterOp & AFTER_FRAME)
 			AcquireLate = TRUE;
 		else

@@ -5600,9 +5600,9 @@ void S9xMode7DeinterleaveVRAM (void)
 		uint8_t	*map = Mode7TileMap + block * M7_BLOCK;
 		uint8_t	*gfx = Mode7Gfx + block * M7_BLOCK;
 
-		if (!S9xMode7Stale[block])
+		if (!(S9xMode7Stale[block] & S9X_STALE_MODE7))
 			continue;
-		S9xMode7Stale[block] = FALSE;
+		S9xMode7Stale[block] &= ~S9X_STALE_MODE7;
 		changed = TRUE;
 		i = 0;
 #if defined(TILE_HAVE_SSE2)

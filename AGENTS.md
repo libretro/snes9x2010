@@ -125,6 +125,28 @@ the frames and samples must come out exactly as if it had not.
 - **Time it with `framehash --bench` by the wall figure.** The CPU figure
   adds both threads together.
 
+## The GPU renderer
+
+- **One front end, and a device for each API.** `rhi/rhi.c` packs a frame,
+  `rhi/shaders/src/ppu.inc` makes a pixel of it, and a device (`rhi.h`) only
+  has the API's part. What another device needs of the PPU is in the first
+  two already.
+- **The GPU takes a span or the software renderer does** (`rhi_can`), all
+  layers of it, and the lines of the latter go along as pixels. More is done
+  by adding to the shader and taking a condition out, until there is none.
+- **At 1x the picture is the software renderer's, to the bit.** Run
+  `tools/rhi_test.c` on games and on the ROMs of `tools/gen_event_rom.c`, with
+  the validation layers too. Where the two differ, find out what the hardware
+  does: it can be the software renderer that is wrong.
+- **Nothing reads back.** What a game can read, the sprite flags and the
+  state, is the CPU's work in either case.
+- **Shaders ship as bytecode**, made by `tools/shaders_regen.sh` with rslc.
+  No shader compiler is linked or run, and GLSL and header go in together.
+- **A frame is written once, where the GPU reads it**, and never read there.
+  No frame waits for the GPU: with no slot free it is left out.
+- **Whatever writes VRAM sets `S9xMode7Stale` to `S9X_STALE`**, for a new copy
+  to go along with the next span.
+
 ## SuperFX and the bus
 
 - **RON and RAN stop an access, not the SuperFX.** While the SNES has the ROM

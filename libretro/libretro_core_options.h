@@ -120,6 +120,38 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       },
       "disabled"
    },
+#if defined(HAVE_RHI)
+   {
+      "snes9x_2010_renderer",
+      "Renderer",
+      NULL,
+      "What draws the picture. 'Vulkan' draws it on the GPU, which the frontend's video driver has to be set to as well; lines that it cannot draw yet, such as those in hires, are drawn by the software renderer. The NTSC filter and the finer SuperFX and Mode 7 of the software renderer are not there with it. Changing this takes effect on the next content load.",
+      NULL,
+      NULL,
+      {
+         { "software", "Software" },
+         { "vulkan",   "Vulkan" },
+         { NULL, NULL },
+      },
+      "software"
+   },
+   {
+      "snes9x_2010_gpu_resolution",
+      "GPU Resolution",
+      NULL,
+      "With a renderer on the GPU: how many times as fine the picture is, each way. It is Mode 7 that gains from it.",
+      NULL,
+      NULL,
+      {
+         { "1x", NULL },
+         { "2x", NULL },
+         { "4x", NULL },
+         { "8x", NULL },
+         { NULL, NULL },
+      },
+      "1x"
+   },
+#endif
    {
       "snes9x_2010_aspect",
       "Preferred Aspect Ratio",

@@ -1,0 +1,25 @@
+/* The PPU by a compute shader: a pixel of the picture for each of it. */
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Data { uint d[]; };
+layout(set = 0, binding = 1, rgba8) writeonly uniform image2D picture;
+
+/* the picture's width and height, how many of its pixels one of the screen is, and
+ * how many of those Mode 7 has: less where the picture is this fine for hires */
+layout(push_constant) uniform PC { uvec4 size; } pc;
+
+#include "ppu.inc"
+
+void main()
+{
+    if (gl_GlobalInvocationID.x >= pc.size.x || gl_GlobalInvocationID.y >= pc.size.y)
+        return;
+
+    uint c = ppu_pixel(gl_GlobalInvocationID.xy, pc.size.z, pc.size.w);
+    uint r = c >> 11, g = (c >> 5) & 63u, b = c & 31u;
+
+    imageStore(picture, ivec2(gl_GlobalInvocationID.xy),
+        vec4(float((r << 3) | (r >> 2)), float((g << 2) | (g >> 4)), float((b << 3) | (b >> 2)), 255.0) / 255.0);
+}
