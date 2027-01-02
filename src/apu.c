@@ -3746,9 +3746,9 @@ static INLINE int spc_cpu_read_fn( uint16_t addr, int32_t time )
 
 /* Timers are by far the most common thing read from dp */
 
-#define CPU_READ_TIMER( time, offset, addr_, out ) \
+#define CPU_READ_TIMER( now, offset, addr_, out ) \
 { \
-	int adj_time = time + offset; \
+	int adj_time = now + offset; \
 	int dp_addr = addr_; \
 	int ti = dp_addr - (R_T0OUT + 0xF0); \
 	if ( (unsigned) ti < TIMER_COUNT ) \
@@ -3782,20 +3782,27 @@ static INLINE int spc_cpu_read_fn( uint16_t addr, int32_t time )
 	} \
 }
 
-#define READ_TIMER( time, addr, out )	CPU_READ_TIMER( rel_time, time, (addr), out )
-#define SPC_CPU_READ( time, addr )		spc_cpu_read((addr), rel_time + time )
-#define SPC_CPU_WRITE( time, addr, data )	spc_cpu_write((data), (addr), rel_time + time )
+/* spc_run_ counts up to 0, which costs less than to compare with the end each time. */
+#define SPC_NOW	(rel_time + end_time)
 
-#define spc_CPU_mem_bit(pc, rel_time, result) \
+/* The few instructions that need the opcode again read it again.  If the compiler knew
+ * that it is the same it would keep it in a register, for all of them. */
+#define OPCODE()	(((const volatile uint8_t *) pc) [-1])
+
+#define READ_TIMER( offset, addr, out )	CPU_READ_TIMER( SPC_NOW, offset, (addr), out )
+#define SPC_CPU_READ( offset, addr )		spc_cpu_read((addr), SPC_NOW + (offset) )
+#define SPC_CPU_WRITE( offset, addr, data )	spc_cpu_write((data), (addr), SPC_NOW + (offset) )
+
+#define spc_CPU_mem_bit(pc, when, result) \
    addr = GET_LE16( pc ); \
-   t = spc_cpu_read((addr & 0x1FFF), (rel_time)) >> (addr >> 13); \
+   t = spc_cpu_read((addr & 0x1FFF), (when)) >> (addr >> 13); \
    result = ((t << 8) & 0x100)
 
 #define DP_ADDR( addr )                     (dp + (addr))
 
-#define READ_DP_TIMER(  time, addr, out )   CPU_READ_TIMER( rel_time, time, DP_ADDR( addr ), out )
-#define READ_DP(  time, addr )              SPC_CPU_READ( time, DP_ADDR( addr ) )
-#define WRITE_DP( time, addr, data )        SPC_CPU_WRITE( time, DP_ADDR( addr ), data )
+#define READ_DP_TIMER( offset, addr, out )   CPU_READ_TIMER( SPC_NOW, offset, DP_ADDR( addr ), out )
+#define READ_DP( offset, addr )             SPC_CPU_READ( offset, DP_ADDR( addr ) )
+#define WRITE_DP( offset, addr, data )      SPC_CPU_WRITE( offset, DP_ADDR( addr ), data )
 
 #define READ_PROG16( addr )                 GET_LE16( ram + (addr) )
 
@@ -3832,6 +3839,27 @@ static INLINE int spc_cpu_read_fn( uint16_t addr, int32_t time )
 	nz  = (in << 4 & 0x800) | (~in & Z02);\
 }
 
+/* The flags as the instructions leave them.  The SPC700 is run up to the end of a line
+ * and up to each access of a port, and mostly nobody looks at them in between: so they
+ * stay like that, and are only made into m.cpu_regs.psw where that is needed. */
+static struct
+{
+	int apart;      /* m.cpu_regs.psw is from before, and it is these */
+	int psw, c, dp, nz;
+} spc_flags;
+
+static void spc_flags_together( void )
+{
+	int temp;
+	const int psw = spc_flags.psw, c = spc_flags.c, dp = spc_flags.dp, nz = spc_flags.nz;
+
+	if ( !spc_flags.apart )
+		return;
+	GET_PSW( temp );
+	m.cpu_regs.psw  = (uint8_t) temp;
+	spc_flags.apart = 0;
+}
+
 /* Most sound programs wait for a timer this way:
  *
  *	mov a,timer; beq back to it
@@ -3839,11 +3867,10 @@ static INLINE int spc_cpu_read_fn( uint16_t addr, int32_t time )
  * It has read a zero now, and will until the timer has gone round.  Returns the
  * time of the last of the reads that are sure to, of those there is time for:
  * nothing is different then.  next is behind the MOV, which is length long. */
-static S9X_NOINLINE_HOT int spc_wait_timer( const uint8_t *next, int length, int timer, int time )
+static S9X_NOINLINE_HOT int spc_wait_timer( const uint8_t *next, int length, int timer, int time, int end )
 {
 	const Timer *t  = &m.timers [timer];
 	const int round = m.cycle_table [next [-length]] + m.cycle_table [0xF0];
-	int end = 0;
 
 	if ( next [0] != 0xF0 || next [1] != (uint8_t) (-length - 2) || allow_time_overflow )
 		return time;
@@ -3862,7 +3889,7 @@ static S9X_NOINLINE_HOT int spc_wait_timer( const uint8_t *next, int length, int
 { \
 	const unsigned timer_ = (addr) - (R_T0OUT + 0xF0); \
 	if ( !(uint8_t) (value) && timer_ < TIMER_COUNT ) \
-		rel_time = spc_wait_timer( pc, length, timer_, rel_time ); \
+		rel_time = spc_wait_timer( pc, length, timer_, SPC_NOW, end_time ) - end_time; \
 }
 
 /* spc_run_ is the SPC700 instruction dispatcher. Its address-mode
@@ -3884,12 +3911,7 @@ static S9X_NOINLINE_HOT uint8_t* spc_run_( int end_time )
    unsigned tmp_spc_cpu_mem_bit;
 	int dp, nz, c, psw, a, x, y;
 	uint8_t *ram, *pc, *sp;
-	int rel_time = m.spc_time - end_time;
-	m.spc_time = end_time;
-	m.dsp_time += rel_time;
-	m.timers [0].next_time += rel_time;
-	m.timers [1].next_time += rel_time;
-	m.timers [2].next_time += rel_time;
+	int rel_time = m.spc_time - end_time; /* until it is over */
 	ram = m.ram.ram;
 	a = m.cpu_regs.a;
 	x = m.cpu_regs.x;
@@ -3897,7 +3919,15 @@ static S9X_NOINLINE_HOT uint8_t* spc_run_( int end_time )
 
 	SET_PC( m.cpu_regs.pc );
 	SET_SP( m.cpu_regs.sp );
-	SET_PSW( m.cpu_regs.psw );
+	if ( spc_flags.apart )
+	{
+		psw = spc_flags.psw;
+		c   = spc_flags.c;
+		dp  = spc_flags.dp;
+		nz  = spc_flags.nz;
+	}
+	else
+		SET_PSW( m.cpu_regs.psw );
 
 	goto loop;
 
@@ -3910,13 +3940,16 @@ inc_pc_loop:
 	pc++;
 loop:
 	{
-		unsigned data;
-		unsigned opcode = *pc;
+		/* As wide as an address, so that they need not be made that for the
+		 * tables and the RAM. */
+		size_t data;
+		unsigned nth; /* bit */
+		const size_t opcode = *pc;
 
 		/* An instruction that would end after the time there is waits for the
 		 * next run.  With allow_time_overflow it only has to begin before. */
 		if ( (rel_time += m.cycle_table [opcode]) > 0
-				&& (!allow_time_overflow || rel_time >= m.cycle_table [opcode]) )
+				&& (!allow_time_overflow || rel_time >= m.cycle_table [*pc]) )
 			goto out_of_time;
 
 		/* TODO: if PC is at end of memory, this will get wrong operand (very obscure) */
@@ -3986,10 +4019,10 @@ loop:
 						  {
 							  if ( i == R_DSPDATA ) /* 99% */
 							  {
-								  DSP_WRITE( rel_time, data )
+								  DSP_WRITE( SPC_NOW, data )
 							  }
 							  else
-								  spc_cpu_write_smp_reg_( data, rel_time, i);
+								  spc_cpu_write_smp_reg_( data, SPC_NOW, i);
 						  }
 					  }
 					  goto loop;
@@ -4008,10 +4041,10 @@ loop:
 
 						  if ( sel == 1 ) /* 51% $F3 */
 						  {
-							  DSP_WRITE( rel_time, a )
+							  DSP_WRITE( SPC_NOW, a )
 						  }
 						  else if ( sel > 1 ) /* 1% not $F2 or $F3 */
-							  spc_cpu_write_smp_reg_( a, rel_time, i );
+							  spc_cpu_write_smp_reg_( a, SPC_NOW, i );
 					  }
 				  }
 				  goto loop;
@@ -4274,39 +4307,48 @@ cmp_y_addr:
 				  goto inc_pc_loop;
 
 				  {
+					  /* SBC adds the complement, and is the same from there. */
 					  int addr;
-					  case 0xB9: /* SBC (x),(y) */
 					  case 0x99: /* ADC (x),(y) */
-					  pc--; /* compensate for inc later */
 					  data = READ_DP( -2, y );
+					  goto adc_xy;
+					  case 0xB9: /* SBC (x),(y) */
+					  data = READ_DP( -2, y ) ^ 0xFF;
+adc_xy:
+					  pc--; /* compensate for inc later */
 					  addr = x + dp;
 					  goto adc_addr;
-					  case 0xA9: /* SBC dp,dp */
 					  case 0x89: /* ADC dp,dp */
 					  data = READ_DP( -3, data );
+					  goto adc_dp;
+					  case 0xA9: /* SBC dp,dp */
+					  data = READ_DP( -3, data );
 					  case 0xB8: /* SBC dp,imm */
+					  data ^= 0xFF;
 					  case 0x98: /* ADC dp,imm */
+adc_dp:
 					  addr = READ_PC( ++pc ) + dp;
 adc_addr:
 					  nz = SPC_CPU_READ( -1, addr );
 					  goto adc_data;
 
-					  /* catch ADC and SBC together, then decode later based on operand */
-#undef CASE
-#define CASE( n ) case n: case (n) + 0x20:
-					  ADDR_MODES( 0x88 ) /* ADC/SBC addr */
+					  ADDR_MODES( 0xA8 ) /* SBC addr */
 						  data = SPC_CPU_READ( 0, data );
 					  case 0xA8: /* SBC imm */
+					  data ^= 0xFF;
+					  goto adc_a;
+
+					  ADDR_MODES( 0x88 ) /* ADC addr */
+						  data = SPC_CPU_READ( 0, data );
 					  case 0x88: /* ADC imm */
+adc_a:
 					  addr = -1; /* A */
 					  nz = a;
 adc_data: {
 		  int flags;
-		  if ( opcode >= 0xA0 ) /* SBC */
-			  data ^= 0xFF;
 
-		  flags = data ^ nz;
-		  nz += data + (c >> 8 & 1);
+		  flags = (int) data ^ nz;
+		  nz += (int) data + (c >> 8 & 1);
 		  flags ^= nz;
 
 		  psw = (psw & ~(V40 | H08)) |
@@ -4345,13 +4387,14 @@ adc_data: {
 			case 0x8B: /* DEC dp */
 			case 0xAB: /* INC dp */
 				   data += dp;
+				   nz = (OPCODE() >> 4 & 2) - 1;
 				   goto inc_abs;
 			case 0x8C: /* DEC abs */
 			case 0xAC: /* INC abs */
 				   data = GET_LE16( pc );
+				   nz = (OPCODE() >> 4 & 2) - 1;
 				   pc++;
 inc_abs:
-				   nz = (opcode >> 4 & 2) - 1;
 				   nz += SPC_CPU_READ( -1, data );
 				   SPC_CPU_WRITE( 0, data, /*(uint8_t)*/ nz );
 				   goto inc_pc_loop;
@@ -4447,11 +4490,10 @@ ror_mem: {
 
 			case 0x3A: /* INCW dp */
 			case 0x1A:{/* DECW dp */
-					  int temp;
+					  int temp = (OPCODE() >> 4 & 2) - 1; /* +1 for INCW, -1 for DECW */
 					  /* low byte */
 					  data += dp;
-					  temp = SPC_CPU_READ( -3, data );
-					  temp += (opcode >> 4 & 2) - 1; /* +1 for INCW, -1 for DECW */
+					  temp += SPC_CPU_READ( -3, data );
 					  nz = ((temp >> 1) | temp) & 0x7F;
 					  SPC_CPU_WRITE( -2, data, /*(uint8_t)*/ temp );
 
@@ -4468,10 +4510,11 @@ ror_mem: {
 			case 0x9A:
 				  {/* SUBW YA,dp */
 					  int result, flags;
+					  const int subw = OPCODE() == 0x9A;
 					  int lo = READ_DP( -2, data );
 					  int hi = READ_DP( 0, (uint8_t) (data + 1) );
 
-					  if ( opcode == 0x9A ) /* SUBW */
+					  if ( subw )
 					  {
 						  lo = (lo ^ 0xFF) + 1;
 						  hi ^= 0xFF;
@@ -4617,7 +4660,8 @@ ror_mem: {
 			case 0xA3:
 			case 0xC3:
 			case 0xE3:
-					   CBRANCH( READ_DP( -4, data ) >> (opcode >> 5) & 1 )
+					   nth = OPCODE() >> 5;
+					   CBRANCH( READ_DP( -4, data ) >> nth & 1 )
 
 			case 0x13: /* BBC dp.bit,rel */
 			case 0x33:
@@ -4627,7 +4671,8 @@ ror_mem: {
 			case 0xB3:
 			case 0xD3:
 			case 0xF3:
-					CBRANCH( !(READ_DP( -4, data ) >> (opcode >> 5) & 1) )
+					   nth = OPCODE() >> 5;
+					   CBRANCH( !(READ_DP( -4, data ) >> nth & 1) )
 
 			case 0xDE: /* CBNE dp+X,rel */
 												   data = (uint8_t) (data + x);
@@ -4694,8 +4739,9 @@ ror_mem: {
 			case 0xE1:
 			case 0xF1: {
 					   int ret_addr = GET_PC();
+					   const int entry = 0xFFDE - (OPCODE() >> 3);
 					   DSP_BEFORE_READ( 0xFFDE );
-					   SET_PC( READ_PROG16( 0xFFDE - (opcode >> 3) ) );
+					   SET_PC( READ_PROG16( entry ) );
 					   PUSH16( ret_addr );
 					   goto loop;
 				   }
@@ -4766,9 +4812,9 @@ set_psw:
 			case 0xD2:
 			case 0xF2:
                {
-                  int bit = 1 << (opcode >> 5);
+                  int bit = 1 << (OPCODE() >> 5);
                   int mask = ~bit;
-                  if ( opcode & 0x10 )
+                  if ( OPCODE() & 0x10 )
                      bit = 0;
                   data += dp;
                   SPC_CPU_WRITE( 0, data, (SPC_CPU_READ( -1, data ) & mask) | bit );
@@ -4778,43 +4824,44 @@ set_psw:
 			case 0x0E: /* TSET1 abs */
 			case 0x4E: /* TCLR1 abs */
 				   data = GET_LE16( pc );
-				   pc += 2;
 				   {
+					   const int tset = OPCODE() == 0x0E;
 					   unsigned temp = SPC_CPU_READ( -2, data );
+					   pc += 2;
 					   nz = (uint8_t) (a - temp);
 					   temp &= ~a;
-					   if ( opcode == 0x0E )
+					   if ( tset )
 						   temp |= a;
 					   SPC_CPU_WRITE( 0, data, temp );
 				   }
 				   goto loop;
 
 			case 0x4A: /* AND1 C,mem.bit */
-               spc_CPU_mem_bit(pc, rel_time, tmp_spc_cpu_mem_bit);
+               spc_CPU_mem_bit(pc, SPC_NOW, tmp_spc_cpu_mem_bit);
 				   c &= tmp_spc_cpu_mem_bit;
 				   pc += 2;
 				   goto loop;
 
 			case 0x6A: /* AND1 C,/mem.bit */
-               spc_CPU_mem_bit(pc, rel_time, tmp_spc_cpu_mem_bit);
+               spc_CPU_mem_bit(pc, SPC_NOW, tmp_spc_cpu_mem_bit);
 				   c &= ~tmp_spc_cpu_mem_bit;
 				   pc += 2;
 				   goto loop;
 
 			case 0x0A: /* OR1 C,mem.bit */
-               spc_CPU_mem_bit(pc, rel_time - 1, tmp_spc_cpu_mem_bit);
+               spc_CPU_mem_bit(pc, SPC_NOW - 1, tmp_spc_cpu_mem_bit);
 				   c |= tmp_spc_cpu_mem_bit;
 				   pc += 2;
 				   goto loop;
 
 			case 0x2A: /* OR1 C,/mem.bit */
-               spc_CPU_mem_bit(pc, rel_time - 1, tmp_spc_cpu_mem_bit);
+               spc_CPU_mem_bit(pc, SPC_NOW - 1, tmp_spc_cpu_mem_bit);
 				   c |= ~tmp_spc_cpu_mem_bit;
 				   pc += 2;
 				   goto loop;
 
 			case 0x8A: /* EOR1 C,mem.bit */
-               spc_CPU_mem_bit(pc, rel_time - 1, tmp_spc_cpu_mem_bit);
+               spc_CPU_mem_bit(pc, SPC_NOW - 1, tmp_spc_cpu_mem_bit);
 				   c ^= tmp_spc_cpu_mem_bit;
 				   pc += 2;
 				   goto loop;
@@ -4842,7 +4889,7 @@ set_psw:
 				   goto loop;
 
 			case 0xAA: /* MOV1 C,mem.bit */
-               spc_CPU_mem_bit(pc, rel_time, tmp_spc_cpu_mem_bit);
+               spc_CPU_mem_bit(pc, SPC_NOW, tmp_spc_cpu_mem_bit);
 				   c = tmp_spc_cpu_mem_bit;
 				   pc += 2;
 				   goto loop;
@@ -4915,16 +4962,12 @@ stop:
 	m.cpu_regs.a  = ( uint8_t) a;
 	m.cpu_regs.x  = ( uint8_t) x;
 	m.cpu_regs.y  = ( uint8_t) y;
-	{
-		int temp;
-		GET_PSW( temp );
-		m.cpu_regs.psw = (uint8_t) temp;
-	}
-	m.spc_time += rel_time;
-	m.dsp_time -= rel_time;
-	m.timers [0].next_time -= rel_time;
-	m.timers [1].next_time -= rel_time;
-	m.timers [2].next_time -= rel_time;
+	spc_flags.apart = 1;
+	spc_flags.psw   = psw;
+	spc_flags.c     = c;
+	spc_flags.dp    = dp;
+	spc_flags.nz    = nz;
+	m.spc_time = end_time + rel_time;
 	return &m.smp_regs[0][R_CPUIO0];
 }
 
@@ -5044,7 +5087,7 @@ static int spc_timer_ready( const Timer *t )
 		return 0;
 	if ( !t->enabled )
 		return SPC_NEVER;
-	return t->next_time + TIMER_MUL( t, IF_0_THEN_256( t->period - t->divider ) - 1 );
+	return t->next_time - m.spc_time + TIMER_MUL( t, IF_0_THEN_256( t->period - t->divider ) - 1 );
 }
 
 /* What an instruction accesses, and how it goes on */
@@ -5167,12 +5210,17 @@ static int spc_wait_access( spc_access_t *s, int opcode, const uint8_t *next )
 /* Time goes by.  The timers have theirs from now on. */
 static void spc_pass( int time )
 {
-	int i;
-
 	m.spc_time += time;
-	m.dsp_time -= time;
-	for ( i = 0; i < TIMER_COUNT; i++ )
-		m.timers [i].next_time -= time;
+}
+
+/* The next line begins at this time, and that is 0 then.  All times are from there. */
+static void spc_pass_line( int end_time )
+{
+	m.spc_time           -= end_time;
+	m.dsp_time           -= end_time;
+	m.timers [0].next_time -= end_time;
+	m.timers [1].next_time -= end_time;
+	m.timers [2].next_time -= end_time;
 }
 
 #define SPC_IS_PORT( addr )	(((addr) & ~3) == 0xF0 + R_CPUIO0)
@@ -5242,6 +5290,8 @@ static int spc_wait_step( void )
 	const uint8_t *const next = &m.ram.ram [pc + 1];
 	int read [2], i, time, was = 0;
 	spc_access_t a;
+
+	spc_flags_together();
 
 	/* A round ends where it goes back to something. */
 	if ( spc_wait.count && pc <= spc_wait.step [spc_wait.count - 1].regs.pc )
@@ -5319,8 +5369,10 @@ static int spc_wait_step( void )
 
 			if ( s->timer != SPC_NO_TIMER )
 			{
-				if ( need + a.when >= m.timers [s->timer].next_time )
-					spc_run_timer_( &m.timers [s->timer], need + a.when );
+				const int when = m.spc_time + need + a.when;
+
+				if ( when >= m.timers [s->timer].next_time )
+					spc_run_timer_( &m.timers [s->timer], when );
 				temp = 0;
 			}
 			else if ( a.read >= 0xF0 && a.read < 0x100 )
@@ -5395,7 +5447,8 @@ static void spc_wait_go_on( int end_time )
 		s = &spc_wait.step [spc_wait.at];
 	}
 
-	m.cpu_regs = s->regs;
+	m.cpu_regs      = s->regs;
+	spc_flags.apart = 0;
 	spc_pass( time );
 }
 
@@ -5406,8 +5459,8 @@ static void spc_run_timers( void )
 
 	for ( i = 0; i < TIMER_COUNT; i++ )
 	{
-		if ( 0 >= m.timers[i].next_time )
-			spc_run_timer_( &m.timers [i], 0 );
+		if ( m.spc_time >= m.timers[i].next_time )
+			spc_run_timer_( &m.timers [i], m.spc_time );
 	}
 }
 
@@ -5415,9 +5468,9 @@ static void spc_run_timers( void )
 static void spc_end_line( void )
 {
 	spc_run_timers();
-	if ( m.dsp_time <= -MAX_REG_TIME )
+	if ( m.dsp_time <= m.spc_time - MAX_REG_TIME )
 	{
-		int due = (-MAX_REG_TIME - m.dsp_time) / CLOCKS_PER_SAMPLE + 1;
+		int due = (m.spc_time - MAX_REG_TIME - m.dsp_time) / CLOCKS_PER_SAMPLE + 1;
 
 		if ( due <= dsp_late.count )
 		{
@@ -5539,7 +5592,7 @@ static void spc_end_frame( int end_time )
 {
 	if ( spc_wait.mode == SPC_PARKED && end_time <= spc_wait.until )
 	{
-		m.spc_time      -= end_time;
+		spc_pass_line( end_time );
 		spc_wait.until  -= end_time;
 		spc_wait.asked   = 0;
 		spc_wait.behind  = 1;
@@ -5552,7 +5605,7 @@ static void spc_end_frame( int end_time )
 	if ( end_time > m.spc_time )
 		spc_run_until_( end_time );
 
-	m.spc_time     -= end_time;
+	spc_pass_line( end_time );
 	spc_wait.until -= end_time;
 	spc_wait.asked  = 0;
 
@@ -5596,6 +5649,7 @@ static void spc_reset_common( int timer_counter_init )
 	
 	/* Run IPL ROM */
 	memset( &m.cpu_regs, 0, sizeof(m.cpu_regs));
+	spc_flags.apart = 0;
 	m.cpu_regs.pc = ROM_ADDR;
 	
 	m.smp_regs[0][R_TEST   ] = 0x0A;
@@ -5684,7 +5738,8 @@ static void spc_soft_reset (void)
 
 void NO_OPTIMIZE spc_copy_state( unsigned char** io, dsp_copy_func_t copy )
 {
-	int i;
+	int i, when;
+	const int spc_time = m.spc_time;
 	spc_state_copy_t copier;
 	copier.func = copy;
 	copier.buf = io;
@@ -5713,6 +5768,7 @@ void NO_OPTIMIZE spc_copy_state( unsigned char** io, dsp_copy_func_t copy )
 	}
 	
 	/* CPU registers */
+	spc_flags_together();
 	SPC_COPY( uint16_t, m.cpu_regs.pc );
 	SPC_COPY(  uint8_t, m.cpu_regs.a );
 	SPC_COPY(  uint8_t, m.cpu_regs.x );
@@ -5722,7 +5778,10 @@ void NO_OPTIMIZE spc_copy_state( unsigned char** io, dsp_copy_func_t copy )
 	spc_copier_extra(&copier);
 	
 	SPC_COPY( int16_t, m.spc_time );
-	SPC_COPY( int16_t, m.dsp_time );
+	/* In a state the others are from there. */
+	when = m.dsp_time - spc_time;
+	SPC_COPY( int16_t, when );
+	m.dsp_time = m.spc_time + when;
 
 	/* DSP */
 	dsp_copy_state( io, copy );
@@ -5735,7 +5794,9 @@ void NO_OPTIMIZE spc_copy_state( unsigned char** io, dsp_copy_func_t copy )
 		t = &m.timers [i];
 		t->period  = IF_0_THEN_256( m.smp_regs[0][R_T0TARGET + i] );
 		t->enabled = m.smp_regs[0][R_CONTROL] >> i & 1;
-		SPC_COPY( int16_t, t->next_time );
+		when = t->next_time - spc_time;
+		SPC_COPY( int16_t, when );
+		t->next_time = m.spc_time + when;
 		SPC_COPY( uint8_t, t->divider );
 		SPC_COPY( uint8_t, t->counter );
 		spc_copier_extra(&copier);
