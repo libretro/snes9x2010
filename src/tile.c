@@ -5577,6 +5577,11 @@ static uint8_t Mode7Gfx[M7_PLANE];
 #define M7_AGAIN	16	/* changes of VRAM until it is tried again */
 #define M7_STEEP	640	/* so far down for a pixel, 8.8, that each is on another page */
 
+/* What each place saves, for as many as pixels, where they are taken together, and
+ * with the three pixels around it */
+#define M7_SAVES	2
+#define M7_SAVES4	6
+
 static uint64_t	Mode7Image[(M7_IMAGE + 1) * M7_IMAGE_ROW / 8];
 static uint8_t	Mode7ImageHas[M7_SQUARES];
 static int32_t	Mode7ImageCredit;	/* pixels that no square has been made for yet */
@@ -6131,15 +6136,16 @@ static void tile_mode7_square (uint32_t x, uint32_t y)
 }
 
 /* Whether all that a line passes is in the picture, with the pixel to the right of
- * each place and below it. */
-static int tile_mode7_image (int32_t n, int32_t a, int32_t c, int32_t da, int32_t dc)
+ * each place and below it.  each is how much that saves for one of the n, where 1
+ * is for a pixel that is taken by itself. */
+static int tile_mode7_image (int32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, int32_t each)
 {
 	const int32_t	wa = (da < 0) ? -da : da, wc = (dc < 0) ? -dc : dc;
 	/* so many pixels are not much further apart than a square */
 	const int32_t	step = 32768 / (((wa > wc) ? wa : wc) + 1) + 1;
 	int32_t	i;
 
-	Mode7ImageCredit += n;
+	Mode7ImageCredit += n * each;
 	if (Mode7ImageCredit > M7_SAVED)
 		Mode7ImageCredit = M7_SAVED;
 	for (i = 0; i < n; i += step)
@@ -6165,7 +6171,7 @@ static int tile_mode7_image (int32_t n, int32_t a, int32_t c, int32_t da, int32_
 				tile_mode7_square(x & 7, y & 7);
 			}
 	}
-	Mode7ImageTaken += (uint32_t) n;
+	Mode7ImageTaken += (uint32_t) (n * each);
 	return TRUE;
 }
 
@@ -6401,11 +6407,247 @@ static void tile_mode7_fetch_flat (uint8_t *pix, uint32_t n, int32_t a, int32_t 
 		}
 }
 
+#if defined(TILE_HAVE_SIMD)
+/* A line that is turned, from the picture.  Places that are close to each other are
+ * in the same four by four pixels of that, whichever way it goes, and those fit in a
+ * register that they can be picked from. */
+#define M7_FOUR	4
+
+/* How far each of eight places is from the first of them, and from the lowest column
+ * or row of them, the first of which is at *back.  Whether all of them are in so much
+ * of the map, with the one that the first is in. */
+static int tile_mode7_near (uint16_t off[8], int32_t *back, const int32_t way[16], uint32_t many, int32_t most)
+{
+	const int32_t	last = way[many - 1];
+	uint32_t	k;
+
+	if (last > most || last < -most)
+		return FALSE;
+	*back = (last < 0) ? last : 0;
+	for (k = 0; k < 8; k++)
+		off[k] = (uint16_t) (way[k] - *back);
+	return TRUE;
+}
+
+/* How many at once, 8, 4 or 0, where spare is how many pixels have to be left to the
+ * right and below. */
+static uint32_t tile_mode7_turn (uint16_t off_a[8], uint16_t off_c[8], int32_t *back_a, int32_t *back_c, int32_t da, int32_t dc, uint32_t by, int32_t spare)
+{
+	const int32_t	most = (M7_FOUR - 1 - spare) * 256;
+	int32_t	way_a[16], way_c[16];
+	uint32_t	many;
+
+	tile_mode7_ways(way_a, da, by);
+	tile_mode7_ways(way_c, dc, by);
+	for (many = 8; many >= 4 && many >= by; many -= 4)
+		if (tile_mode7_near(off_a, back_a, way_a, many, most) && tile_mode7_near(off_c, back_c, way_c, many, most))
+			return many;
+	return 0;
+}
+
+/* The same as whether there are any */
+static INLINE int tile_mode7_close (int32_t da, int32_t dc, int32_t by, int32_t spare)
+{
+	const int32_t	most = (M7_FOUR - 1 - spare) * 256;
+	const int32_t	last_a = 3 / by * da + 3 % by * (da / by), last_c = 3 / by * dc + 3 % by * (dc / by);
+
+	return last_a <= most && last_a >= -most && last_c <= most && last_c >= -most;
+}
+
+static INLINE const uint8_t *tile_mode7_place (int32_t a, int32_t c)
+{
+	return (const uint8_t *) Mode7Image + ((uint32_t) (c >> 8) & (M7_IMAGE - 1)) * M7_IMAGE_ROW + ((uint32_t) (a >> 8) & (M7_IMAGE - 1));
+}
+
+/* Whether four by four from there on are all in the picture, which has one more than
+ * the map. */
+static INLINE int tile_mode7_inner (int32_t a, int32_t c)
+{
+	return ((a >> 8) & (M7_IMAGE - 1)) <= M7_IMAGE + 1 - M7_FOUR && ((c >> 8) & (M7_IMAGE - 1)) <= M7_IMAGE + 1 - M7_FOUR;
+}
+
+/* These take n pixels of the screen, and by places for each. */
+static void tile_mode7_turned_each (uint8_t *pix, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
+{
+	uint32_t	k;
+
+	for (; n; n--, a += da, c += dc)
+		for (k = 0; k < by; k++)
+			*pix++ = *tile_mode7_place(a + (int32_t) k * (da / (int32_t) by), c + (int32_t) k * (dc / (int32_t) by));
+}
+
+static void tile_mode7_turned2_each (uint16_t *top, uint16_t *bot, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
+{
+	const uint8_t	*const image = (const uint8_t *) Mode7Image, *const below = image + M7_IMAGE_ROW;
+	int32_t	way_a[16], way_c[16];
+	uint32_t	k;
+
+	tile_mode7_ways(way_a, da, by);
+	tile_mode7_ways(way_c, dc, by);
+	if (n * by >= 4)
+	{
+		/* where four of them are in the picture */
+		const uint32_t	pass = 4 / by;
+#if defined(TILE_HAVE_SSE2)
+		const __m128i	next_a = _mm_set1_epi32((int32_t) pass * da), next_c = _mm_set1_epi32((int32_t) pass * dc);
+		const __m128i	in = _mm_set1_epi32(M7_IMAGE - 1), row = _mm_set1_epi32((M7_IMAGE_ROW << 16) | 1);
+		__m128i	va = _mm_add_epi32(_mm_set1_epi32(a), _mm_loadu_si128((const __m128i *) way_a));
+		__m128i	vc = _mm_add_epi32(_mm_set1_epi32(c), _mm_loadu_si128((const __m128i *) way_c));
+#else
+		const int32x4_t	next_a = vdupq_n_s32((int32_t) pass * da), next_c = vdupq_n_s32((int32_t) pass * dc);
+		const int32x4_t	in = vdupq_n_s32(M7_IMAGE - 1);
+		int32x4_t	va = vaddq_s32(vdupq_n_s32(a), vld1q_s32(way_a)), vc = vaddq_s32(vdupq_n_s32(c), vld1q_s32(way_c));
+#endif
+
+		for (; n >= pass; n -= pass, top += 4, bot += 4, a += (int32_t) pass * da, c += (int32_t) pass * dc)
+		{
+			uint32_t	to[4];
+
+#if defined(TILE_HAVE_SSE2)
+			const __m128i	x = _mm_and_si128(_mm_srli_epi32(va, 8), in), y = _mm_and_si128(_mm_srli_epi32(vc, 8), in);
+			const __m128i	at = _mm_madd_epi16(_mm_or_si128(x, _mm_slli_epi32(y, 16)), row);
+#if defined(__x86_64__) || defined(_M_X64)
+			const uint64_t	one = (uint64_t) _mm_cvtsi128_si64(at), two = (uint64_t) _mm_cvtsi128_si64(_mm_unpackhi_epi64(at, at));
+
+			to[0] = (uint32_t) one;
+			to[1] = (uint32_t) (one >> 32);
+			to[2] = (uint32_t) two;
+			to[3] = (uint32_t) (two >> 32);
+#else
+			_mm_storeu_si128((__m128i *) to, at);
+#endif
+			va = _mm_add_epi32(va, next_a);
+			vc = _mm_add_epi32(vc, next_c);
+#else
+			vst1q_u32(to, vreinterpretq_u32_s32(vmlaq_n_s32(vandq_s32(vshrq_n_s32(va, 8), in), vandq_s32(vshrq_n_s32(vc, 8), in), M7_IMAGE_ROW)));
+			va = vaddq_s32(va, next_a);
+			vc = vaddq_s32(vc, next_c);
+#endif
+			top[0] = tile_mode7_pair(image + to[0]);
+			bot[0] = tile_mode7_pair(below + to[0]);
+			top[1] = tile_mode7_pair(image + to[1]);
+			bot[1] = tile_mode7_pair(below + to[1]);
+			top[2] = tile_mode7_pair(image + to[2]);
+			bot[2] = tile_mode7_pair(below + to[2]);
+			top[3] = tile_mode7_pair(image + to[3]);
+			bot[3] = tile_mode7_pair(below + to[3]);
+		}
+	}
+	for (; n; n--, a += da, c += dc)
+		for (k = 0; k < by; k++)
+		{
+			const uint8_t	*p = tile_mode7_place(a + way_a[k], c + way_c[k]);
+
+			*top++ = tile_mode7_pair(p);
+			*bot++ = tile_mode7_pair(p + M7_IMAGE_ROW);
+		}
+}
+
+#if defined(TILE_HAVE_NEON)
+static INLINE uint8x8x2_t tile_mode7_four_neon (const uint8_t *p)
+{
+	uint8x8x2_t	t;
+
+	t.val[0] = vreinterpret_u8_u32(vzip_u32(vreinterpret_u32_u8(vld1_u8(p)), vreinterpret_u32_u8(vld1_u8(p + M7_IMAGE_ROW))).val[0]);
+	t.val[1] = vreinterpret_u8_u32(vzip_u32(vreinterpret_u32_u8(vld1_u8(p + 2 * M7_IMAGE_ROW)), vreinterpret_u32_u8(vld1_u8(p + 3 * M7_IMAGE_ROW))).val[0]);
+	return t;
+}
+
+/* Which of the four by four each of them is, by four for a row */
+static INLINE uint8x8_t tile_mode7_which_neon (uint16x8_t off_a, uint16x8_t off_c, int32_t a, int32_t c)
+{
+	const uint8x8_t	x = vshrn_n_u16(vaddq_u16(off_a, vdupq_n_u16((uint16_t) (a & 255))), 8);
+	const uint8x8_t	y = vshrn_n_u16(vaddq_u16(off_c, vdupq_n_u16((uint16_t) (c & 255))), 8);
+
+	return vadd_u8(x, vshl_n_u8(y, 2));
+}
+
+static int tile_mode7_turned_neon (uint8_t *pix, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
+{
+	uint16_t	off[2][8];
+	int32_t	back_a, back_c;
+	const uint32_t	many = tile_mode7_turn(off[0], off[1], &back_a, &back_c, da, dc, by, 0), pass = many / by;
+	uint16x8_t	off_a, off_c;
+
+	if (!many)
+		return FALSE;
+	off_a = vld1q_u16(off[0]);
+	off_c = vld1q_u16(off[1]);
+	for (; n >= pass; n -= pass, pix += many, a += (int32_t) pass * da, c += (int32_t) pass * dc)
+	{
+		const int32_t	la = a + back_a, lc = c + back_c;
+
+		if (tile_mode7_inner(la, lc))
+		{
+			const uint8x8_t	got = vtbl2_u8(tile_mode7_four_neon(tile_mode7_place(la, lc)), tile_mode7_which_neon(off_a, off_c, la, lc));
+			uint8_t	out[8];
+
+			if (many == 8)
+				vst1_u8(pix, got);
+			else
+			{
+				vst1_u8(out, got);
+				memcpy(pix, out, 4);
+			}
+		}
+		else
+			tile_mode7_turned_each(pix, pass, a, c, da, dc, by);
+	}
+	tile_mode7_turned_each(pix, n, a, c, da, dc, by);
+	return TRUE;
+}
+
+static int tile_mode7_turned2_neon (uint16_t *top, uint16_t *bot, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
+{
+	uint16_t	off[2][8];
+	int32_t	back_a, back_c;
+	const uint32_t	many = tile_mode7_turn(off[0], off[1], &back_a, &back_c, da, dc, by, 1), pass = many / by;
+	uint16x8_t	off_a, off_c;
+
+	if (!many)
+		return FALSE;
+	off_a = vld1q_u16(off[0]);
+	off_c = vld1q_u16(off[1]);
+	for (; n >= pass; n -= pass, top += many, bot += many, a += (int32_t) pass * da, c += (int32_t) pass * dc)
+	{
+		const int32_t	la = a + back_a, lc = c + back_c;
+
+		if (tile_mode7_inner(la, lc))
+		{
+			const uint8x8x2_t	t = tile_mode7_four_neon(tile_mode7_place(la, lc));
+			const uint8x8_t	tl = tile_mode7_which_neon(off_a, off_c, la, lc), tr = vadd_u8(tl, vdup_n_u8(1));
+			const uint8x8_t	bl = vadd_u8(tl, vdup_n_u8(M7_FOUR)), br = vadd_u8(tl, vdup_n_u8(M7_FOUR + 1));
+			const uint8x8x2_t	up = vzip_u8(vtbl2_u8(t, tl), vtbl2_u8(t, tr)), down = vzip_u8(vtbl2_u8(t, bl), vtbl2_u8(t, br));
+
+			vst1_u8((uint8_t *) top, up.val[0]);
+			vst1_u8((uint8_t *) bot, down.val[0]);
+			if (many == 8)
+			{
+				vst1_u8((uint8_t *) (top + 4), up.val[1]);
+				vst1_u8((uint8_t *) (bot + 4), down.val[1]);
+			}
+		}
+		else
+			tile_mode7_turned2_each(top, bot, pass, a, c, da, dc, by);
+	}
+	tile_mode7_turned2_each(top, bot, n, a, c, da, dc, by);
+	return TRUE;
+}
+
+static int (*tile_mode7_turned) (uint8_t *, uint32_t, int32_t, int32_t, int32_t, int32_t, uint32_t) = tile_mode7_turned_neon;
+static int (*tile_mode7_turned2) (uint16_t *, uint16_t *, uint32_t, int32_t, int32_t, int32_t, int32_t, uint32_t) = tile_mode7_turned2_neon;
+#else
+/* These need a shuffle. */
+static int (*tile_mode7_turned) (uint8_t *, uint32_t, int32_t, int32_t, int32_t, int32_t, uint32_t) = NULL;
+static int (*tile_mode7_turned2) (uint16_t *, uint16_t *, uint32_t, int32_t, int32_t, int32_t, int32_t, uint32_t) = NULL;
+#endif
+#endif
+
 static void tile_mode7_fetch (uint8_t *pix, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
 {
 #if defined(TILE_HAVE_SIMD)
 	/* Without, it is hardly faster, and more to read from memory. */
-	if (n >= 32 && dc < M7_STEEP && dc > -M7_STEEP && tile_mode7_image((int32_t) n, a, c, da, dc))
+	if (n >= 32 && dc < M7_STEEP && dc > -M7_STEEP && tile_mode7_image((int32_t) n, a, c, da, dc, 1))
 	{
 		switch (by)
 		{
@@ -7299,14 +7541,24 @@ static int tile_mode7_shared (const int32_t first[4], const int32_t end[4], int3
 static void tile_mode7_line (uint8_t *pix, int32_t *from, int32_t *to, int32_t a, int32_t c, int32_t da, int32_t dc, const int32_t by)
 {
 	int32_t	first[4], end[4], lo = 0, hi = 0, s, i;
-	int	flat;
+	int	whole;
 
 	tile_mode7_range(first, end, from, to, a, c, da, dc, by);
 	if (*from >= *to)
 		return;
-	flat = !dc && tile_mode7_shared(first, end, &lo, &hi, by);
-	if (flat)
+	whole = tile_mode7_shared(first, end, &lo, &hi, by);
+	if (whole && !dc)
 		tile_mode7_fetch_flat(pix + lo * by, (uint32_t) (hi - lo), a + lo * da, c, da, by);
+#if defined(TILE_HAVE_SIMD)
+	else if (whole)
+		whole = by > 1 && hi - lo >= 32 && dc < M7_STEEP && dc > -M7_STEEP
+			&& tile_mode7_turned && tile_mode7_close(da, dc, by, 0)
+			&& tile_mode7_image(hi - lo, a + lo * da, c + lo * dc, da, dc, by * M7_SAVES)
+			&& tile_mode7_turned(pix + lo * by, (uint32_t) (hi - lo), a + lo * da, c + lo * dc, da, dc, by);
+#else
+	else
+		whole = FALSE;
+#endif
 	for (s = 0; s < by; s++, pix++)
 	{
 		const int32_t	as = a + s * (da / by), cs = c + s * (dc / by);
@@ -7323,11 +7575,11 @@ static void tile_mode7_line (uint8_t *pix, int32_t *from, int32_t *to, int32_t a
 			for (i = end[s]; i < *to; i++)
 				pix[i * by] = 0;
 		}
-		if (flat)
+		if (whole)
 		{
 			/* what is left on either side */
-			tile_mode7_fetch(pix + first[s] * by, (uint32_t) (lo - first[s]), as + first[s] * da, cs, da, 0, by);
-			tile_mode7_fetch(pix + hi * by, (uint32_t) (end[s] - hi), as + hi * da, cs, da, 0, by);
+			tile_mode7_fetch(pix + first[s] * by, (uint32_t) (lo - first[s]), as + first[s] * da, cs + first[s] * dc, da, dc, by);
+			tile_mode7_fetch(pix + hi * by, (uint32_t) (end[s] - hi), as + hi * da, cs + hi * dc, da, dc, by);
 		}
 		else
 			tile_mode7_fetch(pix + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, cs + first[s] * dc, da, dc, by);
@@ -7371,6 +7623,17 @@ struct tile_mode7_mixed
 	int32_t	from, to;	/* the pixels of the screen that are in it */
 };
 
+/* One of the by places of each pixel, from wherever the line can be taken from */
+static void tile_mode7_corners_by (struct tile_mode7_corners *q, const struct tile_mode7_rows *rows, int image, uint32_t at, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
+{
+	if (!dc)
+		tile_mode7_fetch4_flat(q, rows, at, n, a, da, by);
+	else if (image)
+		tile_mode7_fetch4_image(q, at, n, a, c, da, dc, by);
+	else
+		tile_mode7_fetch4(q, at, n, a, c, da, dc, by);
+}
+
 /* The four pixels around each of the places of a line.  FALSE if there are none. */
 static S9X_NOINLINE_HOT int tile_mode7_corners_of (struct tile_mode7_mixed *m, uint32_t Left, uint32_t Right, int32_t a, int32_t c, int32_t da, int32_t dc, const int how)
 {
@@ -7379,26 +7642,36 @@ static S9X_NOINLINE_HOT int tile_mode7_corners_of (struct tile_mode7_mixed *m, u
 	const int32_t	by = how & 7;
 	int32_t	first[4], end[4], from = 0, to = (int32_t) (Right - Left), lo = 0, hi = 0, s, i;
 	uint32_t	x, x1, x8;
-	int	image = FALSE, flat = FALSE;
+	int	image = FALSE, whole;
 
 	tile_mode7_range(first, end, &from, &to, a, c, da, dc, by);
 	m->from = from;
 	m->to   = to;
 	if (from >= to)
 		return FALSE;
+	whole = tile_mode7_shared(first, end, &lo, &hi, by);
 	if (!dc)
 	{
 		/* of all the places, and a pixel more on the right */
 		const int32_t	one = a + from * da, other = a + to * da;
 
 		tile_mode7_lay_out(&rows, ((one < other) ? one : other) >> 8, (((one < other) ? other : one) >> 8) + 1, c);
-		flat = tile_mode7_shared(first, end, &lo, &hi, by);
-		if (flat)
+		if (whole)
 			tile_mode7_scale2(q->top + (Left + lo) * by, q->bot + (Left + lo) * by, (const uint8_t *) rows.top, (const uint8_t *) rows.bot,
 				(uint32_t) (hi - lo), a + lo * da, da, by);
 	}
 	else
-		image = tile_mode7_image(to - from, a + from * da, c + from * dc, da, dc);
+	{
+		image = tile_mode7_image(to - from, a + from * da, c + from * dc, da, dc, by * M7_SAVES4);
+#if defined(TILE_HAVE_SIMD)
+		whole = whole && image;
+		if (whole && !(tile_mode7_turned2 && tile_mode7_close(da, dc, by, 1)
+				&& tile_mode7_turned2(q->top + (Left + lo) * by, q->bot + (Left + lo) * by, (uint32_t) (hi - lo), a + lo * da, c + lo * dc, da, dc, by)))
+			tile_mode7_turned2_each(q->top + (Left + lo) * by, q->bot + (Left + lo) * by, (uint32_t) (hi - lo), a + lo * da, c + lo * dc, da, dc, by);
+#else
+		whole = FALSE;
+#endif
+	}
 	for (s = 0; s < by; s++)
 	{
 		const int32_t	as = a + s * (da / by), cs = c + s * (dc / by);
@@ -7416,18 +7689,14 @@ static S9X_NOINLINE_HOT int tile_mode7_corners_of (struct tile_mode7_mixed *m, u
 			for (i = end[s]; i < to; i++)
 				tile_mode7_clear(q, at + i * by);
 		}
-		if (flat)
+		if (whole)
 		{
 			/* what is left on either side */
-			tile_mode7_fetch4_flat(q, &rows, at + first[s] * by, (uint32_t) (lo - first[s]), as + first[s] * da, da, by);
-			tile_mode7_fetch4_flat(q, &rows, at + hi * by, (uint32_t) (end[s] - hi), as + hi * da, da, by);
+			tile_mode7_corners_by(q, &rows, image, at + first[s] * by, (uint32_t) (lo - first[s]), as + first[s] * da, cs + first[s] * dc, da, dc, by);
+			tile_mode7_corners_by(q, &rows, image, at + hi * by, (uint32_t) (end[s] - hi), as + hi * da, cs + hi * dc, da, dc, by);
 		}
-		else if (!dc)
-			tile_mode7_fetch4_flat(q, &rows, at + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, da, by);
-		else if (image)
-			tile_mode7_fetch4_image(q, at + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, cs + first[s] * dc, da, dc, by);
 		else
-			tile_mode7_fetch4(q, at + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, cs + first[s] * dc, da, dc, by);
+			tile_mode7_corners_by(q, &rows, image, at + first[s] * by, (uint32_t) (end[s] - first[s]), as + first[s] * da, cs + first[s] * dc, da, dc, by);
 	}
 	x  = (Left + from) * by;
 	x1 = (Left + to) * by;
@@ -8209,6 +8478,105 @@ TILE_SSSE3 static void tile_mode7_scale2_ssse3 (uint16_t *top, uint16_t *bot, co
 	tile_mode7_scale2_each(top, bot, from, below, n, a, da, by);
 }
 
+TILE_SSSE3 static INLINE __m128i tile_mode7_four_ssse3 (const uint8_t *p)
+{
+	int32_t	r[4];
+
+	memcpy(&r[0], p, 4);
+	memcpy(&r[1], p + M7_IMAGE_ROW, 4);
+	memcpy(&r[2], p + 2 * M7_IMAGE_ROW, 4);
+	memcpy(&r[3], p + 3 * M7_IMAGE_ROW, 4);
+	return _mm_unpacklo_epi64(_mm_unpacklo_epi32(_mm_cvtsi32_si128(r[0]), _mm_cvtsi32_si128(r[1])),
+		_mm_unpacklo_epi32(_mm_cvtsi32_si128(r[2]), _mm_cvtsi32_si128(r[3])));
+}
+
+/* Which of the four by four each of them is, by four for a row */
+TILE_SSSE3 static INLINE __m128i tile_mode7_which_ssse3 (__m128i off_a, __m128i off_c, __m128i in_a, __m128i in_c)
+{
+	return _mm_add_epi16(_mm_srli_epi16(_mm_add_epi16(off_a, in_a), 8), _mm_slli_epi16(_mm_srli_epi16(_mm_add_epi16(off_c, in_c), 8), 2));
+}
+
+/* in_a and in_c are how far the lowest is into its pixel, the same eight times. */
+#define M7_TURNED(NEAREST, EACH, STORE) \
+	uint16_t	off[2][8]; \
+	int32_t	back_a, back_c; \
+	const uint32_t	many = tile_mode7_turn(off[0], off[1], &back_a, &back_c, da, dc, by, NEAREST), pass = many / by; \
+	__m128i	off_a, off_c, in_a, in_c, next_a, next_c, part; \
+ \
+	if (!many) \
+		return FALSE; \
+	off_a  = _mm_loadu_si128((const __m128i *) off[0]); \
+	off_c  = _mm_loadu_si128((const __m128i *) off[1]); \
+	part   = _mm_set1_epi16(255); \
+	in_a   = _mm_and_si128(_mm_set1_epi16((short) (a + back_a)), part); \
+	in_c   = _mm_and_si128(_mm_set1_epi16((short) (c + back_c)), part); \
+	next_a = _mm_set1_epi16((short) ((int32_t) pass * da)); \
+	next_c = _mm_set1_epi16((short) ((int32_t) pass * dc)); \
+	for (; n >= pass; n -= pass) \
+	{ \
+		if (tile_mode7_inner(a + back_a, c + back_c)) \
+		{ \
+			const __m128i	t  = tile_mode7_four_ssse3(tile_mode7_place(a + back_a, c + back_c)); \
+			const __m128i	at = tile_mode7_which_ssse3(off_a, off_c, in_a, in_c); \
+ \
+			STORE \
+		} \
+		else \
+			EACH(pass); \
+		M7_NEXT \
+		a   += (int32_t) pass * da; \
+		c   += (int32_t) pass * dc; \
+		in_a = _mm_and_si128(_mm_add_epi16(in_a, next_a), part); \
+		in_c = _mm_and_si128(_mm_add_epi16(in_c, next_c), part); \
+	} \
+	EACH(n); \
+	return TRUE;
+
+TILE_SSSE3 static int tile_mode7_turned_ssse3 (uint8_t *pix, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
+{
+#define M7_EACH(N)	tile_mode7_turned_each(pix, N, a, c, da, dc, by)
+#define M7_NEXT	pix += many;
+	M7_TURNED(0, M7_EACH,
+		const __m128i	got = _mm_shuffle_epi8(t, _mm_packus_epi16(at, at));
+
+		if (many == 8)
+			_mm_storel_epi64((__m128i *) pix, got);
+		else
+		{
+			const int32_t	four = _mm_cvtsi128_si32(got);
+
+			memcpy(pix, &four, 4);
+		})
+#undef M7_EACH
+#undef M7_NEXT
+}
+
+TILE_SSSE3 static int tile_mode7_turned2_ssse3 (uint16_t *top, uint16_t *bot, uint32_t n, int32_t a, int32_t c, int32_t da, int32_t dc, uint32_t by)
+{
+	/* each and the next, one after the other, and the same a row below */
+	const __m128i	right = _mm_set1_epi16(0x100), down = _mm_set1_epi16(M7_FOUR * 0x101);
+#define M7_EACH(N)	tile_mode7_turned2_each(top, bot, N, a, c, da, dc, by)
+#define M7_NEXT	top += many; bot += many;
+	M7_TURNED(1, M7_EACH,
+		const __m128i	two = _mm_add_epi8(_mm_or_si128(at, _mm_slli_epi16(at, 8)), right);
+		const __m128i	up = _mm_shuffle_epi8(t, two);
+		const __m128i	low = _mm_shuffle_epi8(t, _mm_add_epi8(two, down));
+
+		if (many == 8)
+		{
+			_mm_storeu_si128((__m128i *) top, up);
+			_mm_storeu_si128((__m128i *) bot, low);
+		}
+		else
+		{
+			_mm_storel_epi64((__m128i *) top, up);
+			_mm_storel_epi64((__m128i *) bot, low);
+		})
+#undef M7_EACH
+#undef M7_NEXT
+}
+#undef M7_TURNED
+
 /* The filters as they are for SSE2, with results that do not have to go where one of
  * the operands is, which leaves far fewer registers to copy. */
 M7_BLEND(tile_mode7_blend_stable_avx2,       TILE_AVX2, FALSE, FALSE)
@@ -8223,6 +8591,8 @@ static void S9xInstallTileRenderersX86 (void)
 	{
 		tile_mode7_scale  = tile_mode7_scale_ssse3;
 		tile_mode7_scale2 = tile_mode7_scale2_ssse3;
+		tile_mode7_turned  = tile_mode7_turned_ssse3;
+		tile_mode7_turned2 = tile_mode7_turned2_ssse3;
 	}
 	if (TILE_SIMD_MAX >= 3 && (cpu & RETRO_SIMD_AVX2))
 	{
