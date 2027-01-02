@@ -784,7 +784,7 @@ static void DrawBackground (int bg, uint8_t Zh, uint8_t Zl)
 	OffsetMask  = (BG.TileSizeH == 16) ? 0x3ff : 0x1ff;
 	OffsetShift = (BG.TileSizeV == 16) ? 4 : 3;
 	PixWidth = S9xCurRenderRegs->QuadWidthPixels ? 4 : (S9xCurRenderRegs->DoubleWidthPixels ? 2 : 1);
-	HiresInterlace = S9xCurRenderRegs->Interlace && S9xCurRenderRegs->DoubleWidthPixels;
+	HiresInterlace = S9xTwoFields();
 
 	for ( clip = 0; clip < GFX.Clip[bg].Count; clip++)
 	{
@@ -823,7 +823,7 @@ static void DrawBackground (int bg, uint8_t Zh, uint8_t Zl)
 			for (Lines = 1; Lines < GFX.LinesPerTile - VirtAlign
 					&& Y + Lines <= S9xCurRenderRegs->EndY; Lines++)
 			{
-				if ((VOffset != LineData[Y + Lines].BG[bg].VOffset) || (HOffset != LineData[Y + Lines].BG[bg].HOffset))
+				if ((LineData[Y].BG[bg].VOffset != LineData[Y + Lines].BG[bg].VOffset) || (HOffset != LineData[Y + Lines].BG[bg].HOffset))
 					break;
 			}
 
@@ -1056,7 +1056,7 @@ static void DrawBackgroundMosaic (int bg, uint8_t Zh, uint8_t Zl)
 	OffsetMask  = (BG.TileSizeH == 16) ? 0x3ff : 0x1ff;
 	OffsetShift = (BG.TileSizeV == 16) ? 4 : 3;
 	PixWidth = S9xCurRenderRegs->QuadWidthPixels ? 4 : (S9xCurRenderRegs->DoubleWidthPixels ? 2 : 1);
-	HiresInterlace = S9xCurRenderRegs->Interlace && S9xCurRenderRegs->DoubleWidthPixels;
+	HiresInterlace = S9xTwoFields();
 
 	/* how much of the first block is in the lines before */
 	above_first = ((uint32_t) S9xCurRenderRegs->StartY - S9xCurRenderRegs->MosaicStart) % S9xCurRenderRegs->Mosaic;
@@ -1236,7 +1236,7 @@ static void DrawBackgroundOffset (int bg, uint8_t Zh, uint8_t Zl, int VOffOff)
 	Offset2Shift = (BG.OffsetSizeV == 16) ? 4 : 3;
 	OffsetEnableMask = 0x2000 << bg;
 	PixWidth = S9xCurRenderRegs->QuadWidthPixels ? 4 : (S9xCurRenderRegs->DoubleWidthPixels ? 2 : 1);
-	HiresInterlace = S9xCurRenderRegs->Interlace && S9xCurRenderRegs->DoubleWidthPixels;
+	HiresInterlace = S9xTwoFields();
 
 	for ( clip = 0; clip < GFX.Clip[bg].Count; clip++)
 	{
@@ -1550,7 +1550,7 @@ static void DrawBackgroundOffsetMosaic (int bg, uint8_t Zh, uint8_t Zl, int VOff
 	Offset2Shift = (BG.OffsetSizeV == 16) ? 4 : 3;
 	OffsetEnableMask = 0x2000 << bg;
 	PixWidth = S9xCurRenderRegs->QuadWidthPixels ? 4 : (S9xCurRenderRegs->DoubleWidthPixels ? 2 : 1);
-	HiresInterlace = S9xCurRenderRegs->Interlace && S9xCurRenderRegs->DoubleWidthPixels;
+	HiresInterlace = S9xTwoFields();
 
 	/* how much of the first block is in the lines before */
 	above_first = ((uint32_t) S9xCurRenderRegs->StartY - S9xCurRenderRegs->MosaicStart) % S9xCurRenderRegs->Mosaic;
@@ -1620,7 +1620,9 @@ static void DrawBackgroundOffsetMosaic (int bg, uint8_t Zh, uint8_t Zl, int VOff
 				else
 				{
 					uint16_t HCellOffset, VCellOffset;
-					int	HOffTile = ((HOff + Left - (Left % S9xCurRenderRegs->Mosaic) - 1) & Offset2Mask) >> 3;
+					const uint32_t	first = Left - (Left % S9xCurRenderRegs->Mosaic);
+					/* by where the tile of that pixel begins, as without a mosaic */
+					int	HOffTile = ((HOff + first - ((LineHOffset + first) & 7) - 1) & Offset2Mask) >> 3;
 
 					if (BG.OffsetSizeH == 8)
 					{

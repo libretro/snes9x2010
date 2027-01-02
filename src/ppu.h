@@ -576,6 +576,12 @@ struct SRenderRegs
 extern struct SRenderRegs        S9xRenderRegs;
 extern const struct SRenderRegs *S9xCurRenderRegs;
 
+/* Interlaced, modes 5 and 6 have a line of their backgrounds for each row of the
+ * picture.  The others have the same in both fields, also if the picture is hires
+ * or has two fields for one of these above them. */
+#define S9xTwoFields() (S9xCurRenderRegs->Interlace && S9xCurRenderRegs->DoubleWidthPixels \
+	&& (S9xCurRenderRegs->BGMode == 5 || S9xCurRenderRegs->BGMode == 6))
+
 void S9xSnapshotRenderRegs (struct SRenderRegs *out);
 
 /* Draw every span recorded and not yet drawn.  Anything that reads what

@@ -8936,7 +8936,7 @@ void S9xSelectTileRenderers (int BGMode, uint8_t sub, uint8_t obj)
 	int     i;
 	uint8_t   M7M1      = S9xCurRenderRegs->BGMosaic[0] && S9xCurRenderRegs->Mosaic > 1;
 	uint8_t   M7M2      = S9xCurRenderRegs->BGMosaic[1] && S9xCurRenderRegs->Mosaic > 1;
-	uint8_t   interlace = obj ? FALSE : S9xCurRenderRegs->Interlace;
+	uint8_t   interlace = obj ? FALSE : S9xTwoFields();
 	uint8_t   hires     = !sub && (BGMode == 5 || BGMode == 6 || S9xCurRenderRegs->PseudoHires);
 
 	if (S9xCurRenderRegs->QuadWidthPixels)		/* quad width (Mode 7 hires 4x) */
