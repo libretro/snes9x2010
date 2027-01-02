@@ -143,8 +143,14 @@ the frames and samples must come out exactly as if it had not.
   does: it can be the software renderer that is wrong.
 - **Nothing reads back.** What a game can read, the sprite flags and the
   state, is the CPU's work in either case.
-- **Shaders ship as bytecode**, made by `tools/shaders_regen.sh` with rslc.
-  No shader compiler is linked or run, and GLSL and header go in together.
+- **Shaders ship as bytecode**, SPIR-V and DXIL, made by
+  `tools/shaders_regen.sh` with rslc. No shader compiler is linked or run, and
+  GLSL and headers go in together.
+- **A function of the shader is called from one place**, in a loop if need be.
+  DXIL has no functions: each call is another copy of all that is below it.
+- **Direct3D 12 can be tried without Windows**: `tools/rhi_test.c` built with
+  MinGW, in Wine, with the d3d12.dll and d3d12core.dll of vkd3d-proton next to
+  it. `dxv` of DirectXShaderCompiler says whether Windows takes the DXIL.
 - **A frame is written once, where the GPU reads it**, and never read there.
   No frame waits for the GPU: with no slot free it is left out.
 - **Whatever writes VRAM sets `S9xMode7Stale` to `S9X_STALE`**, for a new copy

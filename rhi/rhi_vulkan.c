@@ -462,7 +462,6 @@ static int vulkan_frame_end (const struct rhi_picture *picture)
 	VkBufferCopy	copy;
 	VkSubmitInfo	submit;
 	VkResult	done;
-	uint32_t	size[4];
 
 	if (!frontend)
 		return FALSE;
@@ -501,13 +500,9 @@ static int vulkan_frame_end (const struct rhi_picture *picture)
 	image_barrier(s, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
 		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-	size[0] = picture->width;
-	size[1] = picture->height;
-	size[2] = picture->scale | (picture->fields << 8) | (picture->blend ? 0x10000 : 0);
-	size[3] = picture->fine;
 	vk.CmdBindPipeline(s->commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 	vk.CmdBindDescriptorSets(s->commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &s->set, 0, NULL);
-	vk.CmdPushConstants(s->commands, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), size);
+	vk.CmdPushConstants(s->commands, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(picture->constants), picture->constants);
 	vk.CmdDispatch(s->commands, (picture->width + 7) / 8, (picture->height + 7) / 8, 1);
 	image_barrier(s, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
 		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,

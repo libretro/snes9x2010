@@ -45,6 +45,10 @@ int S9xRhiInit (const char *name, retro_environment_t environ_cb)
 	if (!strcmp(name, "vulkan"))
 		device = &rhi_vulkan;
 #endif
+#if defined(HAVE_D3D12)
+	if (!strcmp(name, "d3d12"))
+		device = &rhi_d3d12;
+#endif
 	if (!device || !device->init(environ_cb))
 	{
 		device = NULL;
@@ -247,7 +251,7 @@ int S9xRhiFrameEnd (unsigned *width, unsigned *height)
 {
 	const uint32_t	fields = IPPU.DoubleHeightPixels ? 2 : 1, lines = *height / fields, wide = *width;
 	struct rhi_picture	p;
-	uint32_t	y, k;
+	uint32_t	scale = S9xRhiScale, y, k;
 
 #if defined(S9X_RHI_STATS)
 	frames_lost += !frame;
@@ -271,14 +275,14 @@ int S9xRhiFrameEnd (unsigned *width, unsigned *height)
 			used += wide / 2;
 		}
 	/* as fine as the picture is, if it is hires or has two fields */
-	p.scale = S9xRhiScale;
-	while (p.scale * SNES_WIDTH < wide || p.scale < fields)
-		p.scale *= 2;
-	p.words  = used;
-	p.width  = *width  = SNES_WIDTH * p.scale;
-	p.height = *height = lines * p.scale;
-	p.fine   = S9xRhiScale;
-	p.fields = fields;
-	p.blend  = S9xRhiBlend && IPPU.PseudoHires && wide > SNES_WIDTH;
+	while (scale * SNES_WIDTH < wide || scale < fields)
+		scale *= 2;
+	p.words        = used;
+	p.width        = *width  = SNES_WIDTH * scale;
+	p.height       = *height = lines * scale;
+	p.constants[0] = p.width;
+	p.constants[1] = p.height;
+	p.constants[2] = scale | (fields << 8) | ((S9xRhiBlend && IPPU.PseudoHires && wide > SNES_WIDTH) ? 0x10000 : 0);
+	p.constants[3] = S9xRhiScale;
 	return device->frame_end(&p);
 }

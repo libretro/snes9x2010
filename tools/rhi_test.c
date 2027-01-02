@@ -1,32 +1,55 @@
 /* rhi_test.c - the picture of the GPU against that of the software renderer.
  *
- * Runs a ROM on two copies of the core, one drawing in software and one on a
- * Vulkan device, and compares every picture, pixel by pixel.  At 1x the two have to
- * be the same.  It is a frontend with a Vulkan context and no window, so that Mesa's
- * llvmpipe will do; libvulkan is opened when it runs.
+ * Runs a ROM on two copies of the core, one drawing in software and one on a device
+ * of Vulkan, or of Direct3D 12 on Windows, and compares every picture, pixel by
+ * pixel.  At 1x the two have to be the same.  It is a frontend without a window, so
+ * that Mesa's llvmpipe will do, and for Direct3D 12 Wine with vkd3d-proton on that;
+ * neither API is linked.
  *
  *   cc -O2 -o rhi_test tools/rhi_test.c -Irhi/include \
  *      -Ilibretro/libretro-common/include -ldl
  *   ./rhi_test snes9x2010_libretro.so game.sfc [frames [from [scale [out.ppm]]]]
  *
+ *   x86_64-w64-mingw32-gcc -O2 -o rhi_test.exe tools/rhi_test.c \
+ *      -Ilibretro/libretro-common/include
+ *
  * From frame from on they are compared.  With a scale there is nothing to compare,
  * and the last picture is written to out.ppm.  RHI_VALIDATE=1 has the validation
- * layers look on, and RHI_BLEND=1 is the option for blending pseudo-hires.  The state has to be the same in the end, too.  Prints the first
- * differences and exits non-zero on any; a core built with -DS9X_RHI_STATS says how
- * many of the lines were the GPU's. */
+ * layers look on, RHI_BLEND=1 is the option for blending pseudo-hires, and
+ * RHI_INTERFACE_1=1 a frontend with only version 1 of the Direct3D 12 interface.
+ * The state has to be the same in the end, too.  Prints the first differences and
+ * exits non-zero on any; a core built with -DS9X_RHI_STATS says how many of the lines
+ * were the GPU's. */
 
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <d3d12.h>
+#include <d3d12sdklayers.h>
+#else
 #include <dlfcn.h>
 #include <unistd.h>
+#endif
 
 #include <libretro.h>
+#if defined(_WIN32)
+#include <libretro_d3d12.h>
+#define RENDERER "d3d12"
+#define CONTEXT RETRO_HW_CONTEXT_D3D12
+#define dlopen(path, flags) ((void *) LoadLibraryA(path))
+#define dlsym(lib, name) ((void *) GetProcAddress((HMODULE) (lib), name))
+#define dlerror() "LoadLibrary"
+#else
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <libretro_vulkan.h>
+#define RENDERER "vulkan"
+#define CONTEXT RETRO_HW_CONTEXT_VULKAN
+#endif
 
 #define MOST_W 2048
 #define MOST_H 2048
@@ -48,7 +71,15 @@ static struct core  cores[2];
 static struct core *now;
 static unsigned     frame_at;
 static const char  *scale_option = "1x";
+static int          complaints;
 
+static void fail(const char *why)
+{
+   fprintf(stderr, "%s\n", why);
+   exit(2);
+}
+
+#if !defined(_WIN32)
 /* Vulkan */
 static PFN_vkGetInstanceProcAddr gipa;
 static PFN_vkGetDeviceProcAddr   gdpa;
@@ -62,18 +93,11 @@ static VkBuffer         back;
 static VkDeviceMemory   back_memory;
 static uint32_t        *back_mapped;
 static unsigned         family;
-static int              complaints;
 static struct retro_vulkan_image shown;
 static struct retro_hw_render_interface_vulkan lent;
 
 #define I(name) PFN_##name name = (PFN_##name) gipa(instance, #name)
 #define D(name) PFN_##name name = (PFN_##name) gdpa(device, #name)
-
-static void fail(const char *why)
-{
-   fprintf(stderr, "%s\n", why);
-   exit(2);
-}
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL complain(VkDebugReportFlagsEXT flags, VkDebugReportObjectTypeEXT type,
       uint64_t object, size_t location, int32_t code, const char *prefix, const char *message, void *user)
@@ -94,7 +118,7 @@ static void set_commands(void *handle, uint32_t n, const VkCommandBuffer *c) { }
 static void nothing(void *handle) { }
 static void set_signal(void *handle, VkSemaphore s) { }
 
-static void vulkan_start(void)
+static void context_start(void)
 {
    static const char *layers[]     = { "VK_LAYER_KHRONOS_validation" };
    static const char *extensions[] = { "VK_EXT_debug_report" };
@@ -271,6 +295,153 @@ static void read_back(struct core *c)
    memcpy(c->picture, back_mapped, (size_t) c->w * c->h * 4);
 }
 
+#else
+/* Direct3D 12 */
+static ID3D12Device              *device;
+static ID3D12CommandQueue        *queue;
+static ID3D12CommandAllocator    *allocator;
+static ID3D12GraphicsCommandList *commands;
+static ID3D12Fence               *fence;
+static UINT64                     fence_value;
+static ID3D12Resource            *back;
+static uint8_t                   *back_mapped;
+static ID3D12Resource            *shown;
+static ID3D12InfoQueue           *messages;
+static unsigned                   sync_at;
+static struct retro_hw_render_interface_d3d12 lent;
+
+static const GUID iid_device    = { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
+static const GUID iid_queue     = { 0x0ec870a6, 0x5d7e, 0x4c22, { 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed } };
+static const GUID iid_allocator = { 0x6102dee4, 0xaf59, 0x4b09, { 0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24 } };
+static const GUID iid_list      = { 0x5b160d0f, 0xac1b, 0x4185, { 0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55 } };
+static const GUID iid_fence     = { 0x0a753dcf, 0xc4d8, 0x4b91, { 0xad, 0xf6, 0xbe, 0x5a, 0x60, 0xd9, 0x5a, 0x76 } };
+static const GUID iid_resource  = { 0x696442be, 0xa72e, 0x4059, { 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad } };
+static const GUID iid_debug     = { 0x344488b7, 0x6846, 0x474b, { 0xb9, 0x89, 0xf0, 0x27, 0x44, 0x82, 0x45, 0xe0 } };
+static const GUID iid_messages  = { 0x0742a90b, 0xc387, 0x483f, { 0xb9, 0x46, 0x30, 0xa7, 0xe4, 0xe6, 0x14, 0x58 } };
+
+static void set_texture(void *handle, ID3D12Resource *texture, DXGI_FORMAT format) { shown = texture; }
+static unsigned get_sync_index(void *handle)      { return sync_at; }
+static unsigned get_sync_index_mask(void *handle) { return 7; }
+static void     wait_sync_index(void *handle)     { }
+static void     set_texture_fenced(void *handle, ID3D12Resource *texture, DXGI_FORMAT format, ID3D12Fence *f, UINT64 value)
+{
+   shown = texture;
+   queue->lpVtbl->Wait(queue, f, value);
+}
+
+static void context_start(void)
+{
+   const HMODULE lib = LoadLibraryA("d3d12.dll");
+   PFN_D3D12_CREATE_DEVICE create = lib ? (PFN_D3D12_CREATE_DEVICE) (void *) GetProcAddress(lib, "D3D12CreateDevice") : NULL;
+   D3D12_COMMAND_QUEUE_DESC qd;
+   D3D12_HEAP_PROPERTIES    heap;
+   D3D12_RESOURCE_DESC      desc;
+
+   if (!create)
+      fail("no d3d12.dll");
+   if (getenv("RHI_VALIDATE"))
+   {
+      PFN_D3D12_GET_DEBUG_INTERFACE get = (PFN_D3D12_GET_DEBUG_INTERFACE) (void *) GetProcAddress(lib, "D3D12GetDebugInterface");
+      ID3D12Debug *debug = NULL;
+
+      if (!get || FAILED(get(&iid_debug, (void **) &debug)))
+         fail("no debug layer");
+      debug->lpVtbl->EnableDebugLayer(debug);
+   }
+   memset(&qd, 0, sizeof(qd));
+   memset(&heap, 0, sizeof(heap));
+   memset(&desc, 0, sizeof(desc));
+   qd.Type               = D3D12_COMMAND_LIST_TYPE_DIRECT;
+   heap.Type             = D3D12_HEAP_TYPE_READBACK;
+   desc.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+   desc.Width            = MOST_W * MOST_H * 4;
+   desc.Height           = 1;
+   desc.DepthOrArraySize = 1;
+   desc.MipLevels        = 1;
+   desc.SampleDesc.Count = 1;
+   desc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+   if (FAILED(create(NULL, D3D_FEATURE_LEVEL_11_0, &iid_device, (void **) &device)))
+      fail("no Direct3D 12 device");
+   if (getenv("RHI_VALIDATE"))
+      device->lpVtbl->QueryInterface(device, &iid_messages, (void **) &messages);
+   if (FAILED(device->lpVtbl->CreateCommandQueue(device, &qd, &iid_queue, (void **) &queue))
+         || FAILED(device->lpVtbl->CreateCommandAllocator(device, qd.Type, &iid_allocator, (void **) &allocator))
+         || FAILED(device->lpVtbl->CreateCommandList(device, 0, qd.Type, allocator, NULL, &iid_list, (void **) &commands))
+         || FAILED(commands->lpVtbl->Close(commands))
+         || FAILED(device->lpVtbl->CreateFence(device, 0, D3D12_FENCE_FLAG_NONE, &iid_fence, (void **) &fence))
+         || FAILED(device->lpVtbl->CreateCommittedResource(device, &heap, D3D12_HEAP_FLAG_NONE, &desc,
+               D3D12_RESOURCE_STATE_COPY_DEST, NULL, &iid_resource, (void **) &back))
+         || FAILED(back->lpVtbl->Map(back, 0, NULL, (void **) &back_mapped)))
+      fail("cannot start");
+   lent.interface_type      = RETRO_HW_RENDER_INTERFACE_D3D12;
+   lent.interface_version   = RETRO_HW_RENDER_INTERFACE_D3D12_VERSION;
+   lent.handle              = &lent;
+   lent.device              = device;
+   lent.queue               = queue;
+   lent.required_state      = D3D12_RESOURCE_STATE_COPY_SOURCE;
+   lent.set_texture         = set_texture;
+   lent.get_sync_index      = get_sync_index;
+   lent.get_sync_index_mask = get_sync_index_mask;
+   lent.wait_sync_index     = wait_sync_index;
+   lent.set_texture_fenced  = set_texture_fenced;
+}
+
+/* The picture that the core has shown, waiting for it */
+static void read_back(struct core *c)
+{
+   const unsigned pitch = (c->w * 4 + 255) & ~255u;
+   D3D12_TEXTURE_COPY_LOCATION from, to;
+   D3D12_BOX box;
+   ID3D12CommandList *list = (ID3D12CommandList *) commands;
+   unsigned y;
+
+   memset(&from, 0, sizeof(from));
+   memset(&to, 0, sizeof(to));
+   from.pResource = shown;
+   from.Type      = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+   to.pResource   = back;
+   to.Type        = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+   to.PlacedFootprint.Footprint.Format   = DXGI_FORMAT_R8G8B8A8_UNORM;
+   to.PlacedFootprint.Footprint.Width    = c->w;
+   to.PlacedFootprint.Footprint.Height   = c->h;
+   to.PlacedFootprint.Footprint.Depth    = 1;
+   to.PlacedFootprint.Footprint.RowPitch = pitch;
+   box.left  = box.top = box.front = 0;
+   box.right = c->w;
+   box.bottom = c->h;
+   box.back  = 1;
+   allocator->lpVtbl->Reset(allocator);
+   commands->lpVtbl->Reset(commands, allocator, NULL);
+   commands->lpVtbl->CopyTextureRegion(commands, &to, 0, 0, 0, &from, &box);
+   commands->lpVtbl->Close(commands);
+   queue->lpVtbl->ExecuteCommandLists(queue, 1, &list);
+   queue->lpVtbl->Signal(queue, fence, ++fence_value);
+   fence->lpVtbl->SetEventOnCompletion(fence, fence_value, NULL);
+   for (y = 0; y < c->h; y++)
+      memcpy(c->picture + (size_t) y * c->w, back_mapped + (size_t) y * pitch, c->w * 4);
+   sync_at = (sync_at + 1) % 3;
+   if (messages)
+   {
+      const UINT64 n = messages->lpVtbl->GetNumStoredMessages(messages);
+      UINT64 i;
+
+      for (i = 0; i < n; i++)
+      {
+         SIZE_T size = 0;
+         D3D12_MESSAGE *m;
+
+         messages->lpVtbl->GetMessage(messages, i, NULL, &size);
+         m = (D3D12_MESSAGE *) malloc(size);
+         if (SUCCEEDED(messages->lpVtbl->GetMessage(messages, i, m, &size)) && m->Severity <= D3D12_MESSAGE_SEVERITY_WARNING
+               && complaints++ < 10)
+            fprintf(stderr, "validation: %s\n", m->pDescription);
+         free(m);
+      }
+      messages->lpVtbl->ClearStoredMessages(messages);
+   }
+}
+#endif
+
 /* The frontend */
 static bool environment(unsigned cmd, void *data)
 {
@@ -284,7 +455,7 @@ static bool environment(unsigned cmd, void *data)
 
          v->value = NULL;
          if (!strcmp(v->key, "snes9x_2010_renderer"))
-            v->value = now->gpu ? "vulkan" : "software";
+            v->value = now->gpu ? RENDERER : "software";
          else if (!strcmp(v->key, "snes9x_2010_gpu_resolution"))
             v->value = scale_option;
          else if (!strcmp(v->key, "snes9x_2010_pseudo_hires_blend"))
@@ -293,10 +464,18 @@ static bool environment(unsigned cmd, void *data)
       }
       case RETRO_ENVIRONMENT_SET_HW_RENDER:
          now->hw = *(struct retro_hw_render_callback *) data;
-         return now->hw.context_type == RETRO_HW_CONTEXT_VULKAN;
+         return now->hw.context_type == CONTEXT;
       case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE:
-         *(const struct retro_hw_render_interface_vulkan **) data = &lent;
+         *(const void **) data = &lent;
          return true;
+#if defined(_WIN32)
+      case RETRO_ENVIRONMENT_GET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE_SUPPORT:
+         ((struct retro_hw_render_context_negotiation_interface *) data)->interface_version = getenv("RHI_INTERFACE_1") ? 0 : 1;
+         return true;
+      case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE:
+         lent.interface_version = ((const struct retro_hw_render_context_negotiation_interface_d3d12 *) data)->max_render_interface_version;
+         return true;
+#endif
       default:
          return false;
    }
@@ -386,12 +565,11 @@ int main(int argc, char **argv)
 {
    unsigned frames = (argc > 3) ? (unsigned) atoi(argv[3]) : 600, from = (argc > 4) ? (unsigned) atoi(argv[4]) : 0;
    unsigned different = 0, compared = 0, i;
-   char     copy[] = "/tmp/rhi_test_XXXXXX", command[4096];
+   char     copy[4096];
    const int scaled = argc > 5 && strcmp(argv[5], "1x");
    FILE    *f;
    void    *rom;
    long     size;
-   int      fd;
 
    if (argc < 3)
       return 2;
@@ -409,16 +587,29 @@ int main(int argc, char **argv)
    fclose(f);
 
    /* one that is opened twice is one and the same */
-   fd = mkstemp(copy);
-   close(fd);
-   snprintf(command, sizeof(command), "cp '%s' %s", argv[1], copy);
-   if (system(command))
+#if defined(_WIN32)
+   snprintf(copy, sizeof(copy), "%s.2.dll", argv[1]);
+   if (!CopyFileA(argv[1], copy, FALSE))
       fail("cannot copy the core");
-   vulkan_start();
+#else
+   strcpy(copy, "/tmp/rhi_test_XXXXXX");
+   {
+      const int fd = mkstemp(copy);
+      char      command[8192];
+
+      close(fd);
+      snprintf(command, sizeof(command), "cp '%s' %s", argv[1], copy);
+      if (system(command))
+         fail("cannot copy the core");
+   }
+#endif
+   context_start();
    cores[1].gpu = 1;
    start(&cores[0], argv[1], argv[2], rom, (size_t) size);
    start(&cores[1], copy, argv[2], rom, (size_t) size);
+#if !defined(_WIN32)
    unlink(copy);
+#endif
 
    for (frame_at = 0; frame_at < frames; frame_at++)
    {

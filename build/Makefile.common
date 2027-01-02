@@ -41,9 +41,10 @@ SOURCES_C := $(CORE_DIR)/src/apu.c \
 	$(CORE_DIR)/filter/snes_ntsc.c \
 	$(CORE_DIR)/libretro/libretro.c
 
-# The renderers on the GPU, each with what it needs in the tree: nothing is linked
-# and nothing has to be installed.  HAVE_VULKAN=0 leaves that one out.  The
-# platforms that link the core into the frontend have no Vulkan.
+# The renderers on the GPU, each with what it needs in the tree or from the
+# toolchain: nothing is linked and nothing has to be installed.  HAVE_VULKAN=0 or
+# HAVE_D3D12=0 leaves that one out.  The platforms that link the core into the
+# frontend have none.
 ifneq (,$(findstring msvc200,$(platform))$(findstring emscripten,$(platform)))
 HAVE_VULKAN ?= 0
 endif
@@ -51,11 +52,24 @@ ifeq ($(STATIC_LINKING),1)
 HAVE_VULKAN ?= 0
 endif
 HAVE_VULKAN ?= 1
+ifeq ($(platform),win)
+HAVE_D3D12 ?= 1
+endif
+HAVE_D3D12 ?= 0
 ifneq ($(HAVE_VULKAN),0)
-COREDEFINES += -DHAVE_RHI -DHAVE_VULKAN
+HAVE_RHI    := 1
+COREDEFINES += -DHAVE_VULKAN
 INCFLAGS    += -I$(CORE_DIR)/rhi/include
-SOURCES_C   += $(CORE_DIR)/rhi/rhi.c \
-	$(CORE_DIR)/rhi/rhi_vulkan.c
+SOURCES_C   += $(CORE_DIR)/rhi/rhi_vulkan.c
+endif
+ifneq ($(HAVE_D3D12),0)
+HAVE_RHI    := 1
+COREDEFINES += -DHAVE_D3D12
+SOURCES_C   += $(CORE_DIR)/rhi/rhi_d3d12.c
+endif
+ifeq ($(HAVE_RHI),1)
+COREDEFINES += -DHAVE_RHI
+SOURCES_C   += $(CORE_DIR)/rhi/rhi.c
 endif
 
 # memory_stream is consumed directly by the core's savestate / ROM-load

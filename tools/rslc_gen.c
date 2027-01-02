@@ -59,7 +59,7 @@ int main(int argc, char **argv)
    struct rslc_result res;
    enum rslc_stage    stage;
    char               err[512];
-   size_t             i;
+   size_t             i, words;
    FILE              *f;
 
    if (argc != 6)
@@ -90,21 +90,11 @@ int main(int argc, char **argv)
    if (!f)
       return 1;
    fprintf(f, "/* Made by tools/shaders_regen.sh, do not edit. */\n");
-   if (opts.dst == RSLC_DST_SPIRV)
-   {
-      fprintf(f, "static const uint32_t %s[] =\n{", argv[5]);
-      for (i = 0; i < res.spirv_len; i++)
-         fprintf(f, "%s0x%08x%s", (i % 8) ? " " : "\n\t", (unsigned) res.spirv[i], (i + 1 < res.spirv_len) ? "," : "");
-   }
-   else
-   {
-      const unsigned char *b = (const unsigned char *) res.spirv;
-      const size_t         n = res.spirv[6];
-
-      fprintf(f, "static const uint8_t %s[] =\n{", argv[5]);
-      for (i = 0; i < n; i++)
-         fprintf(f, "%s0x%02x%s", (i % 16) ? " " : "\n\t", b[i], (i + 1 < n) ? "," : "");
-   }
+   /* of a DXIL container its own count of bytes is what it ends with, in words */
+   words = (opts.dst == RSLC_DST_DXIL) ? (res.spirv[6] + 3) / 4 : res.spirv_len;
+   fprintf(f, "static const uint32_t %s[] =\n{", argv[5]);
+   for (i = 0; i < words; i++)
+      fprintf(f, "%s0x%08x%s", (i % 8) ? " " : "\n\t", (unsigned) res.spirv[i], (i + 1 < words) ? "," : "");
    fprintf(f, "\n};\n");
    fclose(f);
    rslc_result_free(&res, &opts);
