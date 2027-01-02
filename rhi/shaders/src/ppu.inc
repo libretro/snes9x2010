@@ -415,37 +415,39 @@ uint screen(uint sub, uint x, uint y, uvec2 part, uint scale)
         sprites(x);
     if (g_depth != was) { is = 4u; was = g_depth; }
 
-    uint kind = mode & 7u;
+    uint kind = mode & 7u, i;
+    uint n    = (kind == 7u) ? (((mode & 256u) != 0u) ? 2u : 1u) : ((kind < 2u) ? 4u - kind : ((kind == 6u) ? 1u : 2u));
 
-    if (kind == 7u)
+    /* All of it is in a loop, so that there is one place each that a layer is drawn
+     * from: bytecode without functions has as many copies as there are places. */
+    for (i = 0u; i < n; i++)
     {
-        if ((on & 1u) != 0u)
-            mode7(0u, x, y, part, scale);
-        if (g_depth != was) { is = 0u; was = g_depth; }
-        if ((on & 2u) != 0u && (mode & 256u) != 0u)
-            mode7(1u, x, y, part, scale);
-        if (g_depth != was) { is = 1u; was = g_depth; }
-        return is;
+        if (((on >> i) & 1u) == 0u)
+            continue;
+        if (kind == 7u)
+            mode7(i, x, y, part, scale);
+        else
+        {
+            /* the two in front have another order in the first modes */
+            uint front = (((kind < 2u) ? 0x06070e0fu : 0x0b0fu) >> (i * 8u)) & 255u;
+            uint back  = (((kind < 2u) ? 0x02030a0bu : 0x0307u) >> (i * 8u)) & 255u;
+            uint bits;
+
+            if (i == 0u)
+                bits = (kind == 0u) ? 2u : ((kind == 3u || kind == 4u) ? 8u : 4u);
+            else
+                bits = (i >= 2u || kind == 0u || kind == 4u || kind == 5u) ? 2u : 4u;
+            if (kind == 1u && i == 2u && (mode & 8u) != 0u)
+                front = 17u;
+            background(i, bits, (kind == 0u) ? i * 32u : 0u, kind == 2u || kind == 4u || kind == 6u,
+                (kind == 4u) ? 0u : 8u, x, y, front, back, 1u - sub);
+        }
+        if (g_depth != was)
+        {
+            is  = i;
+            was = g_depth;
+        }
     }
-
-    bool high   = kind < 2u;   /* the two in front have another order there */
-    bool offset = kind == 2u || kind == 4u || kind == 6u;
-    uint vrow   = (kind == 4u) ? 0u : 8u, half = 1u - sub;
-    uint bits0  = (kind == 0u) ? 2u : ((kind == 3u || kind == 4u) ? 8u : 4u);
-    uint bits1  = (kind == 0u || kind == 4u || kind == 5u) ? 2u : 4u;
-
-    if ((on & 1u) != 0u)
-        background(0u, bits0, 0u, offset, vrow, x, y, 15u, high ? 11u : 7u, half);
-    if (g_depth != was) { is = 0u; was = g_depth; }
-    if ((on & 2u) != 0u && kind != 6u)
-        background(1u, bits1, (kind == 0u) ? 32u : 0u, offset, vrow, x, y, high ? 14u : 11u, high ? 10u : 3u, half);
-    if (g_depth != was) { is = 1u; was = g_depth; }
-    if ((on & 4u) != 0u && high)
-        background(2u, 2u, (kind == 0u) ? 64u : 0u, false, 0u, x, y, (kind == 1u && (mode & 8u) != 0u) ? 17u : 7u, 3u, half);
-    if (g_depth != was) { is = 2u; was = g_depth; }
-    if ((on & 8u) != 0u && kind == 0u)
-        background(3u, 2u, 96u, false, 0u, x, y, 6u, 2u, half);
-    if (g_depth != was) { is = 3u; was = g_depth; }
     return is;
 }
 
@@ -479,43 +481,12 @@ uint colour_sub_half(uint a, uint b)
     return (r << 11) | (g << 5) | l;
 }
 
-/* What one of the main screen is: of what, whether it is black, and whether it has
- * colour math, by S9xComputeClipWindows */
-uint  g_is;
-bool  g_clipped, g_blend;
-uint  g_main;
-
-void main_screen(uint x, uint y, uvec2 part, uint scale)
-{
-    uint math = d[g_span + S_MATH], which = (math >> 8) & 255u;
-    bool inside = window(5u, x), blend = true;
-
-    g_clipped = false;
-    switch ((math >> 6) & 3u)
-    {
-        case 1u: g_clipped = !inside; break;
-        case 2u: g_clipped = inside;  break;
-        case 3u: g_clipped = true;    break;
-        default: break;
-    }
-    switch ((math >> 4) & 3u)
-    {
-        case 1u: blend = inside;  break;
-        case 2u: blend = !inside; break;
-        case 3u: blend = false;   break;
-        default: break;
-    }
-    g_is    = screen(0u, x, y, part, scale);
-    g_main  = (g_is == 5u) ? palette(0u) : g_colour;
-    g_blend = blend && (which & (1u << g_is)) != 0u && !(g_is == 4u && !g_mathobj);
-}
-
 /* One colour and the other, or the fixed one if that is not there */
-uint colour_math(uint colour, uint other, bool there)
+uint colour_math(uint colour, uint other, bool there, bool clipped)
 {
     uint math = d[g_span + S_MATH], which = (math >> 8) & 255u;
     /* not by half if it is black, or if there is nothing of the other screen */
-    bool halve = (which & 64u) != 0u && !g_clipped && (there || (math & 2u) == 0u);
+    bool halve = (which & 64u) != 0u && !clipped && (there || (math & 2u) == 0u);
 
     if (!there)
         other = d[g_span + S_FIXED] & 0xffffu;
@@ -544,44 +515,65 @@ uint ppu_one(uvec2 at, uint scale, uint fine, uint fields)
         return 0u;
     g_vram = d[g_span + S_VRAM];
 
-    uint half = part.x * 2u / scale;
-    bool there = false, with_sub = (d[g_span + S_MATH] & 2u) != 0u && ((d[g_span + S_LAYERS] >> 8) & 31u) != 0u;
-
-    part -= part % (scale / fine);
-    if ((d[g_span + S_MODE] & 512u) == 0u || half == 1u)
-    {
-        main_screen(x, y, part, scale);
-
-        uint colour = g_clipped ? 0u : g_main, other = 0u;
-
-        if (!g_blend)
-            return colour;
-        if (with_sub)
-        {
-            there = screen(1u, x, y, part, scale) != 5u;
-            other = g_colour;
-        }
-        return colour_math(colour, other, there);
-    }
-
     /* The first half of a pixel in hires is the other screen's.  What is done with
      * it is as for the pixel of the main screen before, that one being the other
      * colour. */
-    uint before = (x == 0u) ? 0u : x - 1u;
-    bool none   = screen(1u, x, y, part, scale) == 5u;
-    uint colour = none ? palette(0u) : g_colour;
+    uint math  = d[g_span + S_MATH], which = (math >> 8) & 255u, k;
+    bool first = (d[g_span + S_MODE] & 512u) != 0u && part.x * 2u / scale == 0u;
+    bool with_sub = (math & 2u) != 0u && ((d[g_span + S_LAYERS] >> 8) & 31u) != 0u;
+    uint at_x  = (first && x != 0u) ? x - 1u : x;
+    uint shown = 0u, main_one = 0u, other = 0u;
+    bool there = false, clipped = false, blend = true;
 
-    main_screen(before, y, part, scale);
-    if (g_clipped)
-        colour = 0u;
-    if (!g_blend)
-        return colour;
+    part -= part % (scale / fine);
+    /* the main screen, the other one for a first half, and the other one for math */
+    for (k = 0u; k < 3u; k++)
+    {
+        if (k == 1u && !first)
+            continue;
+        if (k == 2u && !(blend && with_sub))
+            continue;
 
-    uint other = g_main;
+        uint is = screen(min(k, 1u), (k == 1u) ? x : at_x, y, part, scale);
 
-    if (with_sub)
-        there = (before == x) ? !none : screen(1u, before, y, part, scale) != 5u;
-    return colour_math(colour, other, there);
+        if (k == 0u)
+        {
+            /* whether it is black, and whether it has colour math, by
+             * S9xComputeClipWindows */
+            bool inside = window(5u, at_x);
+
+            main_one = (is == 5u) ? palette(0u) : g_colour;
+            switch ((math >> 6) & 3u)
+            {
+                case 1u: clipped = !inside; break;
+                case 2u: clipped = inside;  break;
+                case 3u: clipped = true;    break;
+                default: break;
+            }
+            switch ((math >> 4) & 3u)
+            {
+                case 1u: blend = inside;  break;
+                case 2u: blend = !inside; break;
+                case 3u: blend = false;   break;
+                default: break;
+            }
+            blend = blend && (which & (1u << is)) != 0u && !(is == 4u && !g_mathobj);
+        }
+        else if (k == 1u)
+            shown = (is == 5u) ? palette(0u) : g_colour;
+        else
+        {
+            there = is != 5u;
+            other = g_colour;
+        }
+    }
+    if (first)
+        other = main_one;
+    else
+        shown = main_one;
+    if (clipped)
+        shown = 0u;
+    return blend ? colour_math(shown, other, there, clipped) : shown;
 }
 
 /* That, or with blend for pseudo-hires each half pixel with the one before it */
