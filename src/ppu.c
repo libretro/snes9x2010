@@ -1323,7 +1323,8 @@ static void DrawBackgroundOffset (int bg, uint8_t Zh, uint8_t Zl, int VOffOff)
 				}
 				else
 				{
-					HOffTile = ((HOff + Left - 1) & Offset2Mask) >> 3;
+					/* by where the tile begins, also if a window cuts it */
+					HOffTile = ((HOff + Left - ((LineHOffset + Left) & 7) - 1) & Offset2Mask) >> 3;
 
 					if (BG.OffsetSizeH == 8)
 					{
@@ -1567,7 +1568,6 @@ static void DrawBackgroundOffsetMosaic (int bg, uint8_t Zh, uint8_t Zl, int VOff
 			Left, Right, Offset, LineHOffset, Width;
 			int32_t VOffsetOffset;
 			uint16_t	*s, *s1, *s2;
-			uint8_t left_edge;
 
 			Y2 = Y << HiresInterlace;
 			VOff = LineData[Y].BG[2].VOffset - 1;
@@ -1600,7 +1600,6 @@ static void DrawBackgroundOffsetMosaic (int bg, uint8_t Zh, uint8_t Zl, int VOff
 			Right = GFX.Clip[bg].Right[clip];
 			Offset = Left * PixWidth + (Y + MosaicStart) * S9xCurRenderRegs->PPL;
 			LineHOffset = LineData[Y].BG[bg].HOffset;
-			left_edge = (Left < (8 - (LineHOffset & 7)));
 			Width = Right - Left;
 
 			while (Left < Right)
@@ -1609,17 +1608,16 @@ static void DrawBackgroundOffsetMosaic (int bg, uint8_t Zh, uint8_t Zl, int VOff
 				uint16_t	*b1, *b2, *t;
 				int VirtAlign, TilemapRow;
 
-				if (left_edge)
+				if (Left - (Left % S9xCurRenderRegs->Mosaic) < 8 - (LineHOffset & 7))
 				{
 					/* SNES cannot do OPT for leftmost tile column*/
 					VOffset = LineData[Y].BG[bg].VOffset;
 					HOffset = LineHOffset;
-					left_edge = FALSE;
 				}
 				else
 				{
 					uint16_t HCellOffset, VCellOffset;
-					int	HOffTile = ((HOff + Left - 1) & Offset2Mask) >> 3;
+					int	HOffTile = ((HOff + Left - (Left % S9xCurRenderRegs->Mosaic) - 1) & Offset2Mask) >> 3;
 
 					if (BG.OffsetSizeH == 8)
 					{

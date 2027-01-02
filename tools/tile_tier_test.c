@@ -743,11 +743,8 @@ static void mode7_reference(const struct m7_family *f, uint32_t left, uint32_t r
       for (n = left * by; n < right * by; n++)
       {
          const int x = (int) n / by, sub = (int) n % by;
-         const int from = (int) left - (int) left % wide;
-         const int to   = ((int) right + wide - 1) / wide * wide;
-         const int step = x - x % wide - from;
-         /* flipped, the window is gone through from its other end */
-         const int at = regs.Mode7HFlip ? to - 1 - step : from + step;
+         /* flipped, it is so across all of the screen, whatever the window */
+         const int at = regs.Mode7HFlip ? 255 - (x - x % wide) : x - x % wide;
          const int way = regs.Mode7HFlip ? -1 : 1;
          const int a = l->MatrixA * at + ((l->MatrixA * xx) & ~63) + ((l->MatrixB * y) & ~63)
                + ((l->MatrixB * yy) & ~63) + cx * 256 + sub * (way * l->MatrixA / by);

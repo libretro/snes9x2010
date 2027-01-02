@@ -7593,13 +7593,14 @@ struct tile_mode7_way
 	int32_t	a, c, da, dc;
 };
 
-static INLINE void tile_mode7_way_of (struct tile_mode7_way *w, const struct SLineMatrixData *l, uint32_t Line, uint32_t first, uint32_t last)
+static INLINE void tile_mode7_way_of (struct tile_mode7_way *w, const struct SLineMatrixData *l, uint32_t Line, uint32_t first)
 {
 	const int	flip = S9xCurRenderRegs->Mode7HFlip;
 	const int32_t	CentreX = M7_SEXT_13(l->CentreX);
 	const int32_t	CentreY = M7_SEXT_13(l->CentreY);
 	const uint8_t	starty  = (uint8_t) ((Line + 1) ^ (S9xCurRenderRegs->Mode7VFlip ? 0xff : 0));
-	const int	startx  = flip ? (int) last - 1 : (int) first;
+	/* across all of the screen, whatever part of it this is */
+	const int	startx  = flip ? SNES_WIDTH - 1 - (int) first : (int) first;
 	int	xx = M7_SEXT_13(l->M7HOFS) - CentreX;
 	int	yy = M7_SEXT_13(l->M7VOFS) - CentreY;
 
@@ -7730,7 +7731,7 @@ static S9X_NOINLINE_HOT void tile_mode7_run_blended (uint32_t Left, uint32_t Rig
 		int	again;
 		uint32_t	x, x1;
 
-		tile_mode7_way_of(&w, l, Line, Left, Right);
+		tile_mode7_way_of(&w, l, Line, Left);
 		/* A picture that is stretched has the same line several times.  One
 		   that is not turned has the same pixels around it in all of a row,
 		   and only the smooth filter asks how far it is into that. */
@@ -7818,7 +7819,7 @@ static void tile_mode7_run (uint32_t Left, uint32_t Right, int D, const int how,
 
 		if (Line + high > S9xCurRenderRegs->EndY)
 			high = S9xCurRenderRegs->EndY - Line + 1;
-		tile_mode7_way_of(&w, l, Line, first, last);
+		tile_mode7_way_of(&w, l, Line, first);
 		a  = w.a;
 		c  = w.c;
 		da = w.da;
