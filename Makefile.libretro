@@ -595,6 +595,14 @@ ifeq (,$(findstring msvc,$(platform)))
 	COMMON_DEFINES += -fno-strict-aliasing
 endif
 
+# Nothing but the libretro API is used from outside, which has a visibility
+# of its own.  Without this the compiler has to allow for each variable and
+# function of a shared library to be replaced by that of another, and looks
+# up where it is first.
+ifneq (,$(findstring -fPIC,$(fpic)))
+	COMMON_DEFINES += -fvisibility=hidden
+endif
+
 COMMON_DEFINES += $(CODE_DEFINES) $(WARNINGS_DEFINES) $(fpic) $(LTO)
 LDFLAGS += $(LTO)
 
