@@ -125,7 +125,7 @@ struct retro_core_option_v2_definition option_defs_us[] = {
       "snes9x_2010_renderer",
       "Renderer",
       NULL,
-      "What draws the picture. 'Vulkan' draws it on the GPU, which the frontend's video driver has to be set to as well; lines that it cannot draw yet, such as those in hires, are drawn by the software renderer. The NTSC filter and the finer SuperFX and Mode 7 of the software renderer are not there with it. Changing this takes effect on the next content load.",
+      "What draws the picture. 'Vulkan' draws it on the GPU, which the frontend's video driver has to be set to as well. The NTSC filter and the finer SuperFX and Mode 7 of the software renderer are not there with it. Changing this takes effect on the next content load.",
       NULL,
       NULL,
       {

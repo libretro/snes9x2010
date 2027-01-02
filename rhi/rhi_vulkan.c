@@ -454,7 +454,7 @@ static void image_barrier (const struct slot *s, VkAccessFlags from, VkAccessFla
 	vk.CmdPipelineBarrier(s->commands, before, after, 0, 0, NULL, 0, NULL, 1, &b);
 }
 
-static int vulkan_frame_end (uint32_t words, unsigned width, unsigned height, unsigned scale, unsigned fine)
+static int vulkan_frame_end (const struct rhi_picture *picture)
 {
 	struct slot	*s = &slots[next_slot];
 	VkCommandBufferBeginInfo	begin;
@@ -466,11 +466,11 @@ static int vulkan_frame_end (uint32_t words, unsigned width, unsigned height, un
 
 	if (!frontend)
 		return FALSE;
-	if (s->width != width || s->height != height)
+	if (s->width != picture->width || s->height != picture->height)
 	{
 		/* It was shown as many frames ago as there are slots. */
 		image_free(s);
-		if (!image_make(s, width, height))
+		if (!image_make(s, picture->width, picture->height))
 		{
 			image_free(s);
 			return FALSE;
@@ -485,7 +485,7 @@ static int vulkan_frame_end (uint32_t words, unsigned width, unsigned height, un
 
 	copy.srcOffset            = 0;
 	copy.dstOffset            = 0;
-	copy.size                 = words * sizeof(uint32_t);
+	copy.size                 = picture->words * sizeof(uint32_t);
 	there.sType               = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
 	there.pNext               = NULL;
 	there.srcAccessMask       = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -501,14 +501,14 @@ static int vulkan_frame_end (uint32_t words, unsigned width, unsigned height, un
 	image_barrier(s, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
 		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-	size[0] = width;
-	size[1] = height;
-	size[2] = scale;
-	size[3] = fine;
+	size[0] = picture->width;
+	size[1] = picture->height;
+	size[2] = picture->scale | (picture->fields << 8) | (picture->blend ? 0x10000 : 0);
+	size[3] = picture->fine;
 	vk.CmdBindPipeline(s->commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
 	vk.CmdBindDescriptorSets(s->commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &s->set, 0, NULL);
 	vk.CmdPushConstants(s->commands, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), size);
-	vk.CmdDispatch(s->commands, (width + 7) / 8, (height + 7) / 8, 1);
+	vk.CmdDispatch(s->commands, (picture->width + 7) / 8, (picture->height + 7) / 8, 1);
 	image_barrier(s, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
 		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);

@@ -12,11 +12,12 @@
 #define L_BG       2u   /* four of H | V << 16 */
 #define L_MATRIX   6u   /* A | B << 16, C | D << 16, centre X | Y, scroll H | V */
 #define L_PICTURE  10u  /* drawn already, 0 if not: RGB565, two in a word */
-#define L_WIDE     11u  /* how many pixels that has, and << 16 in how many rows; and that
-                         * the first of them is to be drawn all the same << 20 */
+#define L_WIDE     11u  /* how many pixels that has */
+#define FIELD      (241u * 16u)   /* from a line to the same one of the second field */
 
 /* a span's */
-#define S_MODE     0u   /* mode | BG3 priority << 3 | flip H << 4, V << 5 | repeat << 6 */
+#define S_MODE     0u   /* mode | BG3 priority << 3 | flip H << 4, V << 5 | repeat << 6 |
+                         * BG2 of Mode 7 << 8 | hires << 9 | interlace << 10 | field << 11 */
 #define S_LAYERS   1u   /* $212C | $212D << 8 | $212E << 16 | $212F << 24 */
 #define S_MATH     2u   /* $2130 | $2131 << 8 | brightest << 16 | mosaic << 24 */
 #define S_WINDOWS  3u   /* left and right of the first and of the second */
@@ -25,7 +26,7 @@
 #define S_BG       7u   /* four of two: map | tiles << 16; size | big << 2 | mosaic << 3 */
 #define S_OBJ      15u  /* tiles | second table << 16 */
 #define S_PALETTE  16u
-#define S_VRAM     17u
+#define S_VRAM     17u  /* where each of its 64 KB is */
 #define S_LEVELS   18u  /* eight words: the five bits of a colour, by brightness */
 
 /* the top bits of each colour, one further up, and that of green */
@@ -41,13 +42,12 @@ bool g_mathobj;
 
 uint word16(uint a)
 {
-    a &= 0x7fffu;
-    return (d[g_vram + (a >> 1)] >> ((a & 1u) << 4)) & 0xffffu;
+    return (d[d[g_vram + ((a >> 9) & 63u)] + ((a >> 1) & 255u)] >> ((a & 1u) << 4)) & 0xffffu;
 }
 
 uint byte8(uint a)
 {
-    return (d[g_vram + ((a >> 2) & 0x3fffu)] >> ((a & 3u) << 3)) & 0xffu;
+    return (d[d[g_vram + ((a >> 10) & 63u)] + ((a >> 2) & 255u)] >> ((a & 3u) << 3)) & 0xffu;
 }
 
 uint palette(uint i)
@@ -112,13 +112,20 @@ uint tile_plus(uint t, uint n)
 }
 
 /* DrawBackground, DrawBackgroundMosaic and the two with offsets for each tile.  The
- * offsets for V are vrow lines below those for H, or with them if that is 0. */
-void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x, uint y, uint front, uint back)
+ * offsets for V are vrow lines below those for H, or with them if that is 0.  In
+ * hires a tile is two next to each other, and half is which of every two pixels. */
+void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x, uint y, uint front, uint back, uint half)
 {
     uint info   = d[g_span + S_BG + bg * 2u + 1u];
     uint mosaic = d[g_span + S_MATH] >> 24;
-    bool big    = (info & 4u) != 0u;
-    uint line   = g_line;
+    bool tall   = (info & 4u) != 0u;
+    uint mode   = d[g_span + S_MODE];
+    bool pairs  = (mode & 7u) == 5u || (mode & 7u) == 6u, big = tall && !pairs;
+    bool lace   = (mode & 1024u) != 0u;
+    uint line   = g_line, field = (mode >> 11) & 1u;
+
+    if ((info & 8u) != 0u)
+        half = field = 0u;
 
     if ((info & 8u) != 0u && mosaic > 1u)
     {
@@ -133,14 +140,12 @@ void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x,
     uint h = scroll & 0xffffu, v = scroll >> 16;
 
     /* not for the first of the screen, which can be less than a tile */
-    bool blocks = (info & 8u) != 0u && mosaic > 1u;
-
     if (offsets && x >= 8u - (h & 7u))
     {
         uint third = d[line + L_BG + 2u];
-        uint left  = blocks ? x : x - ((x + h) & 7u);
-        bool wide  = (d[g_span + S_BG + 5u] & 4u) != 0u;
-        uint shift = wide ? 4u : 3u;
+        uint left  = x - ((x + h) & 7u);
+        bool high  = (d[g_span + S_BG + 5u] & 4u) != 0u, wide = high && !pairs;
+        uint shift = high ? 4u : 3u;
         uint hrow  = ((third >> 16) - 1u) >> shift;
         uint cell  = (((third & 0xffffu) + left - 1u) & (wide ? 0x3ffu : 0x1ffu)) >> 3;
         uint at    = map_cell(2u, hrow, cell > (wide ? 63u : 31u), wide ? cell >> 1 : cell);
@@ -165,25 +170,40 @@ void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x,
             h = (hoff & 0xfff8u) | (h & 7u);
     }
 
-    uint vy   = v + y;
+    /* a line of each of two fields, with the second of them as the first */
+    uint vy   = lace ? v + 1u + y * 2u + field : v + y;
     uint hx   = (h + x) & (big ? 0x3ffu : 0x1ffu);
     uint cell = hx >> 3;
-    uint t    = word16(map_cell(bg, vy >> (big ? 4u : 3u), cell > (big ? 63u : 31u), big ? cell >> 1 : cell));
+    uint t    = word16(map_cell(bg, vy >> (tall ? 4u : 3u), cell > (big ? 63u : 31u), big ? cell >> 1 : cell));
     uint z    = ((t & 0x2000u) != 0u) ? front : back;
 
     if (z <= g_depth)
         return;
-    if (big)
+    if (tall)
     {
         uint lower = ((vy & 8u) != 0u) ? 16u : 0u;
 
         t = tile_plus(t, ((t & 0x8000u) != 0u) ? 16u - lower : lower);
-        t = tile_plus(t, ((t & 0x4000u) != 0u) ? 1u - (cell & 1u) : (cell & 1u));
     }
+    if (big)
+        t = tile_plus(t, ((t & 0x4000u) != 0u) ? 1u - (cell & 1u) : (cell & 1u));
+
+    uint col = hx & 7u;
+
+    if (pairs)
+    {
+        col = col * 2u + half;
+        if ((t & 0x4000u) != 0u)
+            col = 15u - col;
+        if (col >= 8u)
+            t = tile_plus(t, 1u);
+        col &= 7u;
+    }
+    else if ((t & 0x4000u) != 0u)
+        col = 7u - col;
 
     uint a   = ((d[g_span + S_BG + bg * 2u] >> 16) << 1) + (t & 0x3ffu) * (bits * 8u);
     uint row = ((t & 0x8000u) != 0u) ? 7u - (vy & 7u) : (vy & 7u);
-    uint col = ((t & 0x4000u) != 0u) ? 7u - (hx & 7u) : (hx & 7u);
     uint p   = tile_pixel(a & 0xffffu, row, col, bits);
 
     if (p == 0u)
@@ -409,22 +429,22 @@ uint screen(uint sub, uint x, uint y, uvec2 part, uint scale)
     }
 
     bool high   = kind < 2u;   /* the two in front have another order there */
-    bool offset = kind == 2u || kind == 4u;
-    uint vrow   = (kind == 2u) ? 8u : 0u;
-    uint bits0  = (kind == 0u) ? 2u : ((kind >= 3u) ? 8u : 4u);
-    uint bits1  = (kind == 0u || kind == 4u) ? 2u : 4u;
+    bool offset = kind == 2u || kind == 4u || kind == 6u;
+    uint vrow   = (kind == 4u) ? 0u : 8u, half = 1u - sub;
+    uint bits0  = (kind == 0u) ? 2u : ((kind == 3u || kind == 4u) ? 8u : 4u);
+    uint bits1  = (kind == 0u || kind == 4u || kind == 5u) ? 2u : 4u;
 
     if ((on & 1u) != 0u)
-        background(0u, bits0, 0u, offset, vrow, x, y, 15u, high ? 11u : 7u);
+        background(0u, bits0, 0u, offset, vrow, x, y, 15u, high ? 11u : 7u, half);
     if (g_depth != was) { is = 0u; was = g_depth; }
-    if ((on & 2u) != 0u)
-        background(1u, bits1, (kind == 0u) ? 32u : 0u, offset, vrow, x, y, high ? 14u : 11u, high ? 10u : 3u);
+    if ((on & 2u) != 0u && kind != 6u)
+        background(1u, bits1, (kind == 0u) ? 32u : 0u, offset, vrow, x, y, high ? 14u : 11u, high ? 10u : 3u, half);
     if (g_depth != was) { is = 1u; was = g_depth; }
     if ((on & 4u) != 0u && high)
-        background(2u, 2u, (kind == 0u) ? 64u : 0u, false, 0u, x, y, (kind == 1u && (mode & 8u) != 0u) ? 17u : 7u, 3u);
+        background(2u, 2u, (kind == 0u) ? 64u : 0u, false, 0u, x, y, (kind == 1u && (mode & 8u) != 0u) ? 17u : 7u, 3u, half);
     if (g_depth != was) { is = 2u; was = g_depth; }
     if ((on & 8u) != 0u && kind == 0u)
-        background(3u, 2u, 96u, false, 0u, x, y, 6u, 2u);
+        background(3u, 2u, 96u, false, 0u, x, y, 6u, 2u, half);
     if (g_depth != was) { is = 3u; was = g_depth; }
     return is;
 }
@@ -459,67 +479,120 @@ uint colour_sub_half(uint a, uint b)
     return (r << 11) | (g << 5) | l;
 }
 
-/* The pixel, in RGB565.  Which pixel of the picture it is, of scale for each of the
- * screen each way, and how many of those Mode 7 is to have of its own. */
-uint ppu_pixel(uvec2 at, uint scale, uint fine)
+/* What one of the main screen is: of what, whether it is black, and whether it has
+ * colour math, by S9xComputeClipWindows */
+uint  g_is;
+bool  g_clipped, g_blend;
+uint  g_main;
+
+void main_screen(uint x, uint y, uvec2 part, uint scale)
 {
-    uint  x = at.x / scale, y = at.y / scale;
-    uvec2 part = uvec2(at.x % scale, at.y % scale);
+    uint math = d[g_span + S_MATH], which = (math >> 8) & 255u;
+    bool inside = window(5u, x), blend = true;
 
-    g_line = y * 16u;
-    if (d[g_line + L_PICTURE] != 0u)
+    g_clipped = false;
+    switch ((math >> 6) & 3u)
     {
-        uint what = d[g_line + L_WIDE], wide = what & 0xffffu, row = part.y * ((what >> 16) & 3u) / scale;
-        uint i    = row * wide + at.x * (wide / 256u) / scale;
-
-        if (row != 0u || (what & 0x100000u) == 0u)
-            return (d[d[g_line + L_PICTURE] + (i >> 1)] >> ((i & 1u) << 4)) & 0xffffu;
-    }
-    g_span = d[g_line + L_SPAN];
-    if (g_span == 0u)
-        return 0u;
-    part -= part % (scale / fine);
-    g_vram = d[g_span + S_VRAM];
-
-    uint math = d[g_span + S_MATH], adding = math & 255u, which = (math >> 8) & 255u;
-    bool inside = window(5u, x), clipped = false, blend = true;
-
-    /* S9xComputeClipWindows */
-    switch ((adding >> 6) & 3u)
-    {
-        case 1u: clipped = !inside; break;
-        case 2u: clipped = inside;  break;
-        case 3u: clipped = true;    break;
+        case 1u: g_clipped = !inside; break;
+        case 2u: g_clipped = inside;  break;
+        case 3u: g_clipped = true;    break;
         default: break;
     }
-    switch ((adding >> 4) & 3u)
+    switch ((math >> 4) & 3u)
     {
         case 1u: blend = inside;  break;
         case 2u: blend = !inside; break;
         case 3u: blend = false;   break;
         default: break;
     }
+    g_is    = screen(0u, x, y, part, scale);
+    g_main  = (g_is == 5u) ? palette(0u) : g_colour;
+    g_blend = blend && (which & (1u << g_is)) != 0u && !(g_is == 4u && !g_mathobj);
+}
 
-    uint is     = screen(0u, x, y, part, scale);
-    uint colour = (is == 5u) ? palette(0u) : g_colour;
-
-    if (clipped)
-        colour = 0u;
-    if (!blend || (which & (1u << is)) == 0u || (is == 4u && !g_mathobj))
-        return colour;
-
-    uint other = d[g_span + S_FIXED] & 0xffffu;
-    bool there = false, from_sub = (adding & 2u) != 0u, halve = (which & 64u) != 0u;
-
-    if (from_sub && ((d[g_span + S_LAYERS] >> 8) & 31u) != 0u)
-    {
-        there = screen(1u, x, y, part, scale) != 5u;
-        if (there)
-            other = g_colour;
-    }
+/* One colour and the other, or the fixed one if that is not there */
+uint colour_math(uint colour, uint other, bool there)
+{
+    uint math = d[g_span + S_MATH], which = (math >> 8) & 255u;
     /* not by half if it is black, or if there is nothing of the other screen */
-    halve = halve && !clipped && (there || !from_sub);
+    bool halve = (which & 64u) != 0u && !g_clipped && (there || (math & 2u) == 0u);
+
+    if (!there)
+        other = d[g_span + S_FIXED] & 0xffffu;
     if ((which & 128u) != 0u)
         return halve ? colour_sub_half(colour, other) : colour_sub(colour, other);
     return halve ? colour_add_half(colour, other) : colour_add(colour, other, (math >> 16) & 255u);
+}
+
+/* The pixel, in RGB565.  Which pixel of the picture it is, of scale for each of the
+ * screen each way, how many of those Mode 7 is to have of its own, and how many
+ * fields there are. */
+uint ppu_one(uvec2 at, uint scale, uint fine, uint fields)
+{
+    uint  x = at.x / scale, y = at.y / scale;
+    uvec2 part = uvec2(at.x % scale, at.y % scale);
+
+    g_line = y * 16u + part.y * fields / scale * FIELD;
+    if (d[g_line + L_PICTURE] != 0u)
+    {
+        uint i = at.x * (d[g_line + L_WIDE] / 256u) / scale;
+
+        return (d[d[g_line + L_PICTURE] + (i >> 1)] >> ((i & 1u) << 4)) & 0xffffu;
+    }
+    g_span = d[g_line + L_SPAN];
+    if (g_span == 0u)
+        return 0u;
+    g_vram = d[g_span + S_VRAM];
+
+    uint half = part.x * 2u / scale;
+    bool there = false, with_sub = (d[g_span + S_MATH] & 2u) != 0u && ((d[g_span + S_LAYERS] >> 8) & 31u) != 0u;
+
+    part -= part % (scale / fine);
+    if ((d[g_span + S_MODE] & 512u) == 0u || half == 1u)
+    {
+        main_screen(x, y, part, scale);
+
+        uint colour = g_clipped ? 0u : g_main, other = 0u;
+
+        if (!g_blend)
+            return colour;
+        if (with_sub)
+        {
+            there = screen(1u, x, y, part, scale) != 5u;
+            other = g_colour;
+        }
+        return colour_math(colour, other, there);
+    }
+
+    /* The first half of a pixel in hires is the other screen's.  What is done with
+     * it is as for the pixel of the main screen before, that one being the other
+     * colour. */
+    uint before = (x == 0u) ? 0u : x - 1u;
+    bool none   = screen(1u, x, y, part, scale) == 5u;
+    uint colour = none ? palette(0u) : g_colour;
+
+    main_screen(before, y, part, scale);
+    if (g_clipped)
+        colour = 0u;
+    if (!g_blend)
+        return colour;
+
+    uint other = g_main;
+
+    if (with_sub)
+        there = (before == x) ? !none : screen(1u, before, y, part, scale) != 5u;
+    return colour_math(colour, other, there);
+}
+
+/* That, or with blend for pseudo-hires each half pixel with the one before it */
+uint ppu_pixel(uvec2 at, uint scale, uint fine, uint fields, bool blend)
+{
+    uint colour = 0u, before = 0u, n = (blend && at.x >= scale / 2u) ? 2u : 1u, i;
+
+    for (i = 0u; i < n; i++)
+    {
+        before = colour;
+        colour = ppu_one(uvec2(at.x - i * (scale / 2u), at.y), scale, fine, fields);
+    }
+    return (n == 2u) ? colour_add_half(colour, before) : colour;
 }

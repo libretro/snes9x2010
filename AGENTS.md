@@ -131,9 +131,12 @@ the frames and samples must come out exactly as if it had not.
   `rhi/shaders/src/ppu.inc` makes a pixel of it, and a device (`rhi.h`) only
   has the API's part. What another device needs of the PPU is in the first
   two already.
-- **The GPU takes a span or the software renderer does** (`rhi_can`), all
-  layers of it, and the lines of the latter go along as pixels. More is done
-  by adding to the shader and taking a condition out, until there is none.
+- **The GPU draws all that the PPU can show**: every mode, hires, both fields.
+  The software renderer only has a span, and its lines go along as pixels, if
+  VRAM has changed for 1 MB in the frame.
+- **None of the shortcuts for single games** (`PPU.RenderSub`, `FullClipping`,
+  `SFXSpeedupHack`, `Settings.SupportHiRes`) is the GPU's. Turn them off to
+  compare such a game with it.
 - **At 1x the picture is the software renderer's, to the bit.** Run
   `tools/rhi_test.c` on games and on the ROMs of `tools/gen_event_rom.c`, with
   the validation layers too. Where the two differ, find out what the hardware
@@ -145,7 +148,10 @@ the frames and samples must come out exactly as if it had not.
 - **A frame is written once, where the GPU reads it**, and never read there.
   No frame waits for the GPU: with no slot free it is left out.
 - **Whatever writes VRAM sets `S9xMode7Stale` to `S9X_STALE`**, for a new copy
-  to go along with the next span.
+  of that KB to go along with the next span.
+- **A half pixel of hires that is the other screen's has the colour math of the
+  main pixel before it.** Mosaic has the first field's lines in both, and only
+  modes 5 and 6 have other lines of a background in each (`S9xTwoFields`).
 
 ## SuperFX and the bus
 

@@ -806,6 +806,9 @@ static void check_variables(bool first_run)
 		else
 			pseudo_hires_blend = false;
 	}
+#if defined(HAVE_RHI)
+	S9xRhiBlend = pseudo_hires_blend;
+#endif
 	/* Reinitialise frameskipping, if required */
 	if (!first_run &&
 	    ((frameskip_type     != prev_frameskip_type) ||
@@ -2274,6 +2277,8 @@ bool retro_load_game(const struct retro_game_info *game)
 		Settings.Mode7Hires         = 0;
 		Settings.Mode7HiresVertical = 0;
 		Settings.Mode7HiresBilinear = 0;
+		/* for the games that are not to have hires for its speed */
+		Settings.SupportHiRes       = TRUE;
 	}
 #endif
 

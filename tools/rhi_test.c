@@ -11,7 +11,7 @@
  *
  * From frame from on they are compared.  With a scale there is nothing to compare,
  * and the last picture is written to out.ppm.  RHI_VALIDATE=1 has the validation
- * layers look on.  The state has to be the same in the end, too.  Prints the first
+ * layers look on, and RHI_BLEND=1 is the option for blending pseudo-hires.  The state has to be the same in the end, too.  Prints the first
  * differences and exits non-zero on any; a core built with -DS9X_RHI_STATS says how
  * many of the lines were the GPU's. */
 
@@ -287,6 +287,8 @@ static bool environment(unsigned cmd, void *data)
             v->value = now->gpu ? "vulkan" : "software";
          else if (!strcmp(v->key, "snes9x_2010_gpu_resolution"))
             v->value = scale_option;
+         else if (!strcmp(v->key, "snes9x_2010_pseudo_hires_blend"))
+            v->value = getenv("RHI_BLEND") ? "enabled" : "disabled";
          return v->value != NULL;
       }
       case RETRO_ENVIRONMENT_SET_HW_RENDER:
