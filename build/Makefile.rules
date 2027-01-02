@@ -41,6 +41,8 @@ else
 	$(LD) $(LINKOUT)$@ $(OBJS) $(LDFLAGS)
 endif
 
+$(OBJS): $(REBUILD_FOR)
+
 clean-objs:
 	rm -f $(OBJS)
 

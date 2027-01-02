@@ -150,3 +150,12 @@ ifneq ($(STATIC_LINKING), 1)
 SOURCES_C += $(LIBRETRO_COMM_DIR)/vfs/vfs_hybrid.c \
 	$(LIBRETRO_COMM_DIR)/file/retro_dirent.c
 endif
+
+# What each object is made again for: any header, and a change of how it is made.
+# A struct that differs between two objects is a core that hangs or worse, and the
+# compilers have no one way to say which headers a file includes.
+REBUILD_FOR := $(wildcard $(CORE_DIR)/src/*.h $(CORE_DIR)/libretro/*.h $(CORE_DIR)/filter/*.h \
+	$(CORE_DIR)/rhi/*.h $(CORE_DIR)/rhi/include/*/*.h $(CORE_DIR)/rhi/shaders/generated/*/*.h \
+	$(LIBRETRO_COMM_DIR)/include/*.h $(LIBRETRO_COMM_DIR)/include/*/*.h \
+	$(LIBRETRO_COMM_DIR)/include/*/*/*.h) \
+	$(CORE_DIR)/Makefile.libretro $(BUILD_DIR)/Makefile.common
