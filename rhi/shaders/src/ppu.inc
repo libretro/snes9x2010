@@ -1,7 +1,7 @@
 /* One pixel of the picture, from what the PPU has for its line.
  *
- * d[] is a frame as rhi.c packs it: for each line of the screen a record of 16,
- * and what those point to, a record of the registers for each span, the sprites of
+ * The frame is as rhi.c packs it, and whoever includes this has word() to read a word
+ * of it: for each line of the screen a record of 16, and what those point to, a record of the registers for each span, the sprites of
  * each line, palettes, and VRAM as it was for the span.  All of it is where the
  * software renderer has it too, and what is done with it here is what that does:
  * the numbers in the comments are its functions. */
@@ -42,22 +42,22 @@ bool g_mathobj;
 
 uint word16(uint a)
 {
-    return (d[d[g_vram + ((a >> 9) & 63u)] + ((a >> 1) & 255u)] >> ((a & 1u) << 4)) & 0xffffu;
+    return (word(word(g_vram + ((a >> 9) & 63u)) + ((a >> 1) & 255u)) >> ((a & 1u) << 4)) & 0xffffu;
 }
 
 uint byte8(uint a)
 {
-    return (d[d[g_vram + ((a >> 10) & 63u)] + ((a >> 2) & 255u)] >> ((a & 3u) << 3)) & 0xffu;
+    return (word(word(g_vram + ((a >> 10) & 63u)) + ((a >> 2) & 255u)) >> ((a & 3u) << 3)) & 0xffu;
 }
 
 uint palette(uint i)
 {
-    return (d[d[g_span + S_PALETTE] + (i >> 1)] >> ((i & 1u) << 4)) & 0xffffu;
+    return (word(word(g_span + S_PALETTE) + (i >> 1)) >> ((i & 1u) << 4)) & 0xffffu;
 }
 
 uint level(uint v)
 {
-    return (d[g_span + S_LEVELS + (v >> 2)] >> ((v & 3u) << 3)) & 0xffu;
+    return (word(g_span + S_LEVELS + (v >> 2)) >> ((v & 3u) << 3)) & 0xffu;
 }
 
 uint pack565(uint r, uint g, uint b)
@@ -97,7 +97,7 @@ uint tile_pixel(uint a, uint row, uint col, uint bits)
 /* Where the entry for a cell of a layer's map is, of 64 by 64 */
 uint map_cell(uint bg, uint row, bool right, uint col)
 {
-    uint base = d[g_span + S_BG + bg * 2u] & 0xffffu, size = d[g_span + S_BG + bg * 2u + 1u] & 3u;
+    uint base = word(g_span + S_BG + bg * 2u) & 0xffffu, size = word(g_span + S_BG + bg * 2u + 1u) & 3u;
 
     if ((row & 32u) != 0u && (size & 2u) != 0u)
         base += ((size & 1u) != 0u) ? 2048u : 1024u;
@@ -116,10 +116,10 @@ uint tile_plus(uint t, uint n)
  * hires a tile is two next to each other, and half is which of every two pixels. */
 void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x, uint y, uint front, uint back, uint half)
 {
-    uint info   = d[g_span + S_BG + bg * 2u + 1u];
-    uint mosaic = d[g_span + S_MATH] >> 24;
+    uint info   = word(g_span + S_BG + bg * 2u + 1u);
+    uint mosaic = word(g_span + S_MATH) >> 24;
     bool tall   = (info & 4u) != 0u;
-    uint mode   = d[g_span + S_MODE];
+    uint mode   = word(g_span + S_MODE);
     bool pairs  = (mode & 7u) == 5u || (mode & 7u) == 6u, big = tall && !pairs;
     bool lace   = (mode & 1024u) != 0u;
     uint line   = g_line, field = (mode >> 11) & 1u;
@@ -129,22 +129,22 @@ void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x,
 
     if ((info & 8u) != 0u && mosaic > 1u)
     {
-        uint above = (y - (d[g_span + S_FIXED] >> 16)) % mosaic;
+        uint above = (y - (word(g_span + S_FIXED) >> 16)) % mosaic;
 
         y    -= above;
         x    -= x % mosaic;
         line -= above * 16u;
     }
 
-    uint scroll = d[line + L_BG + bg];
+    uint scroll = word(line + L_BG + bg);
     uint h = scroll & 0xffffu, v = scroll >> 16;
 
     /* not for the first of the screen, which can be less than a tile */
     if (offsets && x >= 8u - (h & 7u))
     {
-        uint third = d[line + L_BG + 2u];
+        uint third = word(line + L_BG + 2u);
         uint left  = x - ((x + h) & 7u);
-        bool high  = (d[g_span + S_BG + 5u] & 4u) != 0u, wide = high && !pairs;
+        bool high  = (word(g_span + S_BG + 5u) & 4u) != 0u, wide = high && !pairs;
         uint shift = high ? 4u : 3u;
         uint hrow  = ((third >> 16) - 1u) >> shift;
         uint cell  = (((third & 0xffffu) + left - 1u) & (wide ? 0x3ffu : 0x1ffu)) >> 3;
@@ -202,7 +202,7 @@ void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x,
     else if ((t & 0x4000u) != 0u)
         col = 7u - col;
 
-    uint a   = ((d[g_span + S_BG + bg * 2u] >> 16) << 1) + (t & 0x3ffu) * (bits * 8u);
+    uint a   = ((word(g_span + S_BG + bg * 2u) >> 16) << 1) + (t & 0x3ffu) * (bits * 8u);
     uint row = ((t & 0x8000u) != 0u) ? 7u - (vy & 7u) : (vy & 7u);
     uint p   = tile_pixel(a & 0xffffu, row, col, bits);
 
@@ -211,7 +211,7 @@ void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x,
     g_depth   = z;
     g_mathobj = false;
     if (bits == 8u)
-        g_colour = ((d[g_span + S_MATH] & 1u) != 0u) ? direct_colour((t >> 10) & 7u, p) : palette(p);
+        g_colour = ((word(g_span + S_MATH) & 1u) != 0u) ? direct_colour((t >> 10) & 7u, p) : palette(p);
     else
         g_colour = palette(first + ((t >> 10) & 7u) * (1u << bits) + p);
 }
@@ -219,13 +219,13 @@ void background(uint bg, uint bits, uint first, bool offsets, uint vrow, uint x,
 /* DrawOBJS.  The first in the list that has a pixel there is the one. */
 void sprites(uint x)
 {
-    uint at = d[g_line + L_OBJ], n = d[at], i;
+    uint at = word(g_line + L_OBJ), n = word(at), i;
 
     for (i = 0u; i < n; i++)
     {
         /* X + 256 | columns that are left << 10 | flip << 16 | priority << 17 |
          * palette << 19 | width / 8 - 1 << 22; then name | row of it << 16 */
-        uint e = d[at + 1u + i * 2u];
+        uint e = word(at + 1u + i * 2u);
         uint across = x + 256u - (e & 0x3ffu);
 
         /* past it or before it: this is unsigned */
@@ -237,11 +237,11 @@ void sprites(uint x)
         if (column - (out_of >> 3) >= ((e >> 10) & 63u))
             continue;
 
-        uint name = d[at + 2u + i * 2u], row = name >> 16;
+        uint name = word(at + 2u + i * 2u), row = name >> 16;
         bool flip = (e & 0x10000u) != 0u;
         uint tx   = flip ? (name & 15u) + ((e >> 22) & 7u) - column : (name & 15u) + column;
         uint t    = (((row << 1) + (name & 0xf0u)) & 0xf0u) | (name & 0x100u) | (tx & 15u);
-        uint a    = (d[g_span + S_OBJ] & 0xffffu) + t * 32u + (((t & 0x100u) != 0u) ? d[g_span + S_OBJ] >> 16 : 0u);
+        uint a    = (word(g_span + S_OBJ) & 0xffffu) + t * 32u + (((t & 0x100u) != 0u) ? word(g_span + S_OBJ) >> 16 : 0u);
         uint p    = tile_pixel(a & 0xffffu, row & 7u, flip ? 7u - (across & 7u) : (across & 7u), 4u);
 
         if (p == 0u)
@@ -272,7 +272,7 @@ int scroll10(int v)
 /* Where a line has its first pixel in the map, tile_mode7_way_of */
 ivec2 mode7_start(uint line, uint y, bool flip_h, bool flip_v)
 {
-    uint ab = d[line + L_MATRIX], cd = d[line + L_MATRIX + 1u], at = d[line + L_MATRIX + 2u], by = d[line + L_MATRIX + 3u];
+    uint ab = word(line + L_MATRIX), cd = word(line + L_MATRIX + 1u), at = word(line + L_MATRIX + 2u), by = word(line + L_MATRIX + 3u);
     int a = signed16(ab), b = signed16(ab >> 16), c = signed16(cd), e = signed16(cd >> 16);
     int cx = signed13(at), cy = signed13(at >> 16);
     int xx = scroll10(signed13(by) - cx), yy = scroll10(signed13(by >> 16) - cy);
@@ -303,26 +303,26 @@ uint mode7_pixel(ivec2 at, uint repeat)
 /* part is how far the pixel of the picture is into that of the screen, of scale */
 void mode7(uint bg, uint x, uint y, uvec2 part, uint scale)
 {
-    uint mode   = d[g_span + S_MODE], repeat = (mode >> 6) & 3u;
+    uint mode   = word(g_span + S_MODE), repeat = (mode >> 6) & 3u;
     bool flip_h = (mode & 16u) != 0u, flip_v = (mode & 32u) != 0u;
-    uint mosaic = d[g_span + S_MATH] >> 24;
+    uint mosaic = word(g_span + S_MATH) >> 24;
     uint line   = g_line;
 
-    if (mosaic > 1u && (d[g_span + S_BG + bg * 2u + 1u] & 8u) != 0u)
+    if (mosaic > 1u && (word(g_span + S_BG + bg * 2u + 1u) & 8u) != 0u)
     {
         x   -= x % mosaic;
         part = uvec2(0u);
         /* how high the blocks are is BG1's to say for both */
-        if ((d[g_span + S_BG + 1u] & 8u) != 0u)
+        if ((word(g_span + S_BG + 1u) & 8u) != 0u)
         {
-            uint above = (y - (d[g_span + S_FIXED] >> 16)) % mosaic;
+            uint above = (y - (word(g_span + S_FIXED) >> 16)) % mosaic;
 
             y    -= above;
             line -= above * 16u;
         }
     }
 
-    int   a = signed16(d[line + L_MATRIX]), c = signed16(d[line + L_MATRIX + 1u]), s = int(scale);
+    int   a = signed16(word(line + L_MATRIX)), c = signed16(word(line + L_MATRIX + 1u)), s = int(scale);
     ivec2 at = mode7_start(line, y, flip_h, flip_v);
     ivec2 way = flip_h ? ivec2(-a, -c) : ivec2(a, c);
 
@@ -331,10 +331,10 @@ void mode7(uint bg, uint x, uint y, uvec2 part, uint scale)
         /* towards the next line, if that goes on from this one */
         uint next = g_line + 16u;
 
-        if (d[next + L_SPAN] != 0u && d[next + L_PICTURE] == 0u && (d[d[next + L_SPAN] + S_MODE] & 0xf7u) == (mode & 0xf7u))
+        if (word(next + L_SPAN) != 0u && word(next + L_PICTURE) == 0u && (word(word(next + L_SPAN) + S_MODE) & 0xf7u) == (mode & 0xf7u))
         {
             ivec2 to  = mode7_start(next, y + 1u, flip_h, flip_v);
-            int   na  = signed16(d[next + L_MATRIX]), nc = signed16(d[next + L_MATRIX + 1u]);
+            int   na  = signed16(word(next + L_MATRIX)), nc = signed16(word(next + L_MATRIX + 1u));
             ivec2 nw  = flip_h ? ivec2(-na, -nc) : ivec2(na, nc);
             ivec2 far = abs(to + nw * 128 - at - way * 128);
 
@@ -354,7 +354,7 @@ void mode7(uint bg, uint x, uint y, uvec2 part, uint scale)
         if (p == 0u || g_depth >= 7u)
             return;
         g_depth   = 7u;
-        g_colour  = ((d[g_span + S_MATH] & 1u) != 0u) ? direct_colour(0u, p) : palette(p);
+        g_colour  = ((word(g_span + S_MATH) & 1u) != 0u) ? direct_colour(0u, p) : palette(p);
         g_mathobj = false;
     }
     else
@@ -372,8 +372,8 @@ void mode7(uint bg, uint x, uint y, uvec2 part, uint scale)
 /* CalcWindowMask, for the one pixel.  Layer 4 is the sprites and 5 the colours. */
 bool window(uint layer, uint x)
 {
-    uint at = d[g_span + S_WINDOWS];
-    uint on = (d[g_span + S_MASKS + layer / 3u] >> ((layer % 3u) * 6u)) & 63u;
+    uint at = word(g_span + S_WINDOWS);
+    uint on = (word(g_span + S_MASKS + layer / 3u) >> ((layer % 3u) * 6u)) & 63u;
     bool one = x >= (at & 255u) && x <= ((at >> 8) & 255u);
     bool two = x >= ((at >> 16) & 255u) && x <= (at >> 24);
 
@@ -398,7 +398,7 @@ bool window(uint layer, uint x)
  * it is, 0 to 3 for a background, 4 for a sprite, 5 for nothing. */
 uint screen(uint sub, uint x, uint y, uvec2 part, uint scale)
 {
-    uint layers = d[g_span + S_LAYERS], mode = d[g_span + S_MODE];
+    uint layers = word(g_span + S_LAYERS), mode = word(g_span + S_MODE);
     uint on = (layers >> (sub * 8u)) & 31u, masked = (layers >> (16u + sub * 8u)) & 31u;
     uint is = 5u, was = 0u;
 
@@ -484,12 +484,12 @@ uint colour_sub_half(uint a, uint b)
 /* One colour and the other, or the fixed one if that is not there */
 uint colour_math(uint colour, uint other, bool there, bool clipped)
 {
-    uint math = d[g_span + S_MATH], which = (math >> 8) & 255u;
+    uint math = word(g_span + S_MATH), which = (math >> 8) & 255u;
     /* not by half if it is black, or if there is nothing of the other screen */
     bool halve = (which & 64u) != 0u && !clipped && (there || (math & 2u) == 0u);
 
     if (!there)
-        other = d[g_span + S_FIXED] & 0xffffu;
+        other = word(g_span + S_FIXED) & 0xffffu;
     if ((which & 128u) != 0u)
         return halve ? colour_sub_half(colour, other) : colour_sub(colour, other);
     return halve ? colour_add_half(colour, other) : colour_add(colour, other, (math >> 16) & 255u);
@@ -504,23 +504,23 @@ uint ppu_one(uvec2 at, uint scale, uint fine, uint fields)
     uvec2 part = uvec2(at.x % scale, at.y % scale);
 
     g_line = y * 16u + part.y * fields / scale * FIELD;
-    if (d[g_line + L_PICTURE] != 0u)
+    if (word(g_line + L_PICTURE) != 0u)
     {
-        uint i = at.x * (d[g_line + L_WIDE] / 256u) / scale;
+        uint i = at.x * (word(g_line + L_WIDE) / 256u) / scale;
 
-        return (d[d[g_line + L_PICTURE] + (i >> 1)] >> ((i & 1u) << 4)) & 0xffffu;
+        return (word(word(g_line + L_PICTURE) + (i >> 1)) >> ((i & 1u) << 4)) & 0xffffu;
     }
-    g_span = d[g_line + L_SPAN];
+    g_span = word(g_line + L_SPAN);
     if (g_span == 0u)
         return 0u;
-    g_vram = d[g_span + S_VRAM];
+    g_vram = word(g_span + S_VRAM);
 
     /* The first half of a pixel in hires is the other screen's.  What is done with
      * it is as for the pixel of the main screen before, that one being the other
      * colour. */
-    uint math  = d[g_span + S_MATH], which = (math >> 8) & 255u, k;
-    bool first = (d[g_span + S_MODE] & 512u) != 0u && part.x * 2u / scale == 0u;
-    bool with_sub = (math & 2u) != 0u && ((d[g_span + S_LAYERS] >> 8) & 31u) != 0u;
+    uint math  = word(g_span + S_MATH), which = (math >> 8) & 255u, k;
+    bool first = (word(g_span + S_MODE) & 512u) != 0u && part.x * 2u / scale == 0u;
+    bool with_sub = (math & 2u) != 0u && ((word(g_span + S_LAYERS) >> 8) & 31u) != 0u;
     uint at_x  = (first && x != 0u) ? x - 1u : x;
     uint shown = 0u, main_one = 0u, other = 0u;
     bool there = false, clipped = false, blend = true;
@@ -587,4 +587,16 @@ uint ppu_pixel(uvec2 at, uint scale, uint fine, uint fields, bool blend)
         colour = ppu_one(uvec2(at.x - i * (scale / 2u), at.y), scale, fine, fields);
     }
     return (n == 2u) ? colour_add_half(colour, before) : colour;
+}
+
+/* The same as a colour, for the constants that rhi.c gives: the picture's width and
+ * height; how many of its pixels one of the screen is, and << 8 how many fields it
+ * has, and << 16 whether pseudo-hires is blended; and how many of them Mode 7 has:
+ * less where the picture is this fine for hires */
+vec4 ppu_colour(uvec2 at, uvec4 size)
+{
+    uint c = ppu_pixel(at, size.z & 255u, size.w, (size.z >> 8) & 255u, (size.z & 0x10000u) != 0u);
+    uint r = c >> 11, g = (c >> 5) & 63u, b = c & 31u;
+
+    return vec4(float((r << 3) | (r >> 2)), float((g << 2) | (g >> 4)), float((b << 3) | (b >> 2)), 255.0) / 255.0;
 }

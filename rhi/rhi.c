@@ -49,6 +49,10 @@ int S9xRhiInit (const char *name, retro_environment_t environ_cb)
 	if (!strcmp(name, "d3d12"))
 		device = &rhi_d3d12;
 #endif
+#if defined(HAVE_D3D11)
+	if (!strcmp(name, "d3d11"))
+		device = &rhi_d3d11;
+#endif
 	if (!device || !device->init(environ_cb))
 	{
 		device = NULL;

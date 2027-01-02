@@ -1,9 +1,9 @@
 /* rhi.h - the PPU drawn by the GPU.
  *
  * rhi.c packs what each span of lines is drawn from, and a device (rhi_vulkan.c,
- * rhi_d3d12.c) has a shader make the picture of it.  Should VRAM have changed too often in the
- * frame for all of it to go along, the software renderer draws the span, and its
- * lines do as pixels. */
+ * rhi_d3d12.c, rhi_d3d11.c) has a shader make the picture of it.  Should VRAM have
+ * changed too often in the frame for all of it to go along, the software renderer
+ * draws the span, and its lines do as pixels. */
 
 #ifndef S9X_RHI_H
 #define S9X_RHI_H
@@ -31,7 +31,7 @@ struct rhi_picture
 {
 	uint32_t	words;		/* of it */
 	unsigned	width, height;
-	uint32_t	constants[4];	/* the shader's, ppu.comp says of what */
+	uint32_t	constants[4];	/* the shader's, ppu_colour in ppu.inc says of what */
 };
 
 struct rhi_device
@@ -49,6 +49,7 @@ struct rhi_device
 
 extern const struct rhi_device	rhi_vulkan;
 extern const struct rhi_device	rhi_d3d12;
+extern const struct rhi_device	rhi_d3d11;
 
 /* Whether there is a device.  Everything here is called only if there is. */
 extern uint8_t	S9xRhiOn;

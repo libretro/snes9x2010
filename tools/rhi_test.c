@@ -1,10 +1,10 @@
 /* rhi_test.c - the picture of the GPU against that of the software renderer.
  *
  * Runs a ROM on two copies of the core, one drawing in software and one on a device
- * of Vulkan, or of Direct3D 12 on Windows, and compares every picture, pixel by
+ * of Vulkan, or of Direct3D 12 or 11 on Windows, and compares every picture, pixel by
  * pixel.  At 1x the two have to be the same.  It is a frontend without a window, so
- * that Mesa's llvmpipe will do, and for Direct3D 12 Wine with vkd3d-proton on that;
- * neither API is linked.
+ * that Mesa's llvmpipe will do, and for Direct3D Wine with vkd3d-proton and DXVK on
+ * that; no API is linked.
  *
  *   cc -O2 -o rhi_test tools/rhi_test.c -Irhi/include \
  *      -Ilibretro/libretro-common/include -ldl
@@ -15,8 +15,9 @@
  *
  * From frame from on they are compared.  With a scale there is nothing to compare,
  * and the last picture is written to out.ppm.  RHI_VALIDATE=1 has the validation
- * layers look on, RHI_BLEND=1 is the option for blending pseudo-hires, and
- * RHI_INTERFACE_1=1 a frontend with only version 1 of the Direct3D 12 interface.
+ * layers look on, RHI_BLEND=1 is the option for blending pseudo-hires,
+ * RHI_INTERFACE_1=1 a frontend with only version 1 of the Direct3D interfaces,
+ * and RHI_D3D11=1 has Direct3D 11, with RHI_LEVEL_10=1 at feature level 10.0.
  * The state has to be the same in the end, too.  Prints the first differences and
  * exits non-zero on any; a core built with -DS9X_RHI_STATS says how many of the lines
  * were the GPU's. */
@@ -29,6 +30,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <d3d12.h>
+#include <d3d11.h>
 #include <d3d12sdklayers.h>
 #else
 #include <dlfcn.h>
@@ -38,8 +40,10 @@
 #include <libretro.h>
 #if defined(_WIN32)
 #include <libretro_d3d12.h>
-#define RENDERER "d3d12"
-#define CONTEXT RETRO_HW_CONTEXT_D3D12
+#include <libretro_d3d11.h>
+static int eleven;
+#define RENDERER (eleven ? "d3d11" : "d3d12")
+#define CONTEXT (eleven ? RETRO_HW_CONTEXT_D3D11 : RETRO_HW_CONTEXT_D3D12)
 #define dlopen(path, flags) ((void *) LoadLibraryA(path))
 #define dlsym(lib, name) ((void *) GetProcAddress((HMODULE) (lib), name))
 #define dlerror() "LoadLibrary"
@@ -309,6 +313,7 @@ static ID3D12Resource            *shown;
 static ID3D12InfoQueue           *messages;
 static unsigned                   sync_at;
 static struct retro_hw_render_interface_d3d12 lent;
+static struct retro_hw_render_interface_d3d11 lent_11;
 
 static const GUID iid_device    = { 0x189819f1, 0x1db6, 0x4b57, { 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7 } };
 static const GUID iid_queue     = { 0x0ec870a6, 0x5d7e, 0x4c22, { 0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed } };
@@ -329,6 +334,110 @@ static void     set_texture_fenced(void *handle, ID3D12Resource *texture, DXGI_F
    queue->lpVtbl->Wait(queue, f, value);
 }
 
+/* Direct3D 11.  The state that a core can find is as bad as it gets: everything of it
+ * is set to something that would show. */
+static ID3D11Device        *device_11;
+static ID3D11DeviceContext *context_11;
+static ID3D11Texture2D     *shown_11;
+static int                  locked_11;
+
+static const GUID iid_texture_11 = { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
+
+static bool lock_context(void *handle)
+{
+   D3D11_RECT r;
+
+   if (locked_11++)
+      return false;
+   r.left = r.top = r.right = r.bottom = 0;
+   context_11->lpVtbl->ClearState(context_11);
+   context_11->lpVtbl->RSSetScissorRects(context_11, 1, &r);
+   context_11->lpVtbl->IASetPrimitiveTopology(context_11, D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+   return true;
+}
+static void unlock_context(void *handle)
+{
+   if (!locked_11--)
+      fail("unlock_context without the lock");
+}
+static void set_texture_11(void *handle, ID3D11Texture2D *texture)
+{
+   if (!locked_11)
+      fail("set_texture without the lock");
+   shown_11 = texture;
+}
+static void wait_sync_index_11(void *handle)
+{
+   if (locked_11)
+      fail("wait_sync_index with the lock");
+}
+
+static void context_start_11(void)
+{
+   const HMODULE         lib    = LoadLibraryA("d3d11.dll");
+   PFN_D3D11_CREATE_DEVICE create = lib ? (PFN_D3D11_CREATE_DEVICE) (void *) GetProcAddress(lib, "D3D11CreateDevice") : NULL;
+   const D3D_FEATURE_LEVEL wanted = getenv("RHI_LEVEL_10") ? D3D_FEATURE_LEVEL_10_0 : D3D_FEATURE_LEVEL_11_0;
+
+   if (!create)
+      fail("no d3d11.dll");
+   if (FAILED(create(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, getenv("RHI_VALIDATE") ? D3D11_CREATE_DEVICE_DEBUG : 0, &wanted, 1,
+         D3D11_SDK_VERSION, &device_11, &lent_11.featureLevel, &context_11)))
+      fail("no Direct3D 11 device");
+   lent_11.interface_type      = RETRO_HW_RENDER_INTERFACE_D3D11;
+   lent_11.interface_version   = RETRO_HW_RENDER_INTERFACE_D3D11_VERSION;
+   lent_11.handle              = &lent_11;
+   lent_11.device              = device_11;
+   lent_11.context             = context_11;
+   lent_11.lock_context        = lock_context;
+   lent_11.unlock_context      = unlock_context;
+   lent_11.set_texture         = set_texture_11;
+   lent_11.get_sync_index      = get_sync_index;
+   lent_11.get_sync_index_mask = get_sync_index_mask;
+   lent_11.wait_sync_index     = wait_sync_index_11;
+}
+
+static void read_back_11(struct core *c)
+{
+   D3D11_TEXTURE2D_DESC desc;
+   D3D11_MAPPED_SUBRESOURCE at;
+   ID3D11Texture2D *copy = NULL;
+   unsigned y;
+
+   if (locked_11)
+      fail("video_refresh with the lock");
+   if (lent_11.interface_version < RETRO_HW_RENDER_INTERFACE_D3D11_VERSION_2)
+   {
+      ID3D11ShaderResourceView *view = NULL;
+      ID3D11Resource *of = NULL;
+
+      context_11->lpVtbl->PSGetShaderResources(context_11, 0, 1, &view);
+      if (!view)
+         fail("no view in slot 0");
+      view->lpVtbl->GetResource(view, &of);
+      of->lpVtbl->QueryInterface(of, &iid_texture_11, (void **) &shown_11);
+      /* the core has it, too */
+      shown_11->lpVtbl->Release(shown_11);
+      of->lpVtbl->Release(of);
+      view->lpVtbl->Release(view);
+   }
+   shown_11->lpVtbl->GetDesc(shown_11, &desc);
+   if (desc.Width != c->w || desc.Height != c->h)
+      fail("the texture is not of the picture's size");
+   desc.Usage          = D3D11_USAGE_STAGING;
+   desc.BindFlags      = 0;
+   desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+   if (FAILED(device_11->lpVtbl->CreateTexture2D(device_11, &desc, NULL, &copy)))
+      fail("no texture to read from");
+   context_11->lpVtbl->CopyResource(context_11, (ID3D11Resource *) copy, (ID3D11Resource *) shown_11);
+   if (FAILED(context_11->lpVtbl->Map(context_11, (ID3D11Resource *) copy, 0, D3D11_MAP_READ, 0, &at)))
+      fail("cannot read the picture");
+   for (y = 0; y < c->h; y++)
+      memcpy(c->picture + (size_t) y * c->w, (const uint8_t *) at.pData + (size_t) y * at.RowPitch, c->w * 4);
+   context_11->lpVtbl->Unmap(context_11, (ID3D11Resource *) copy, 0);
+   copy->lpVtbl->Release(copy);
+   sync_at = (sync_at + 1) % 3;
+}
+
 static void context_start(void)
 {
    const HMODULE lib = LoadLibraryA("d3d12.dll");
@@ -337,6 +446,11 @@ static void context_start(void)
    D3D12_HEAP_PROPERTIES    heap;
    D3D12_RESOURCE_DESC      desc;
 
+   if (eleven)
+   {
+      context_start_11();
+      return;
+   }
    if (!create)
       fail("no d3d12.dll");
    if (getenv("RHI_VALIDATE"))
@@ -395,6 +509,11 @@ static void read_back(struct core *c)
    ID3D12CommandList *list = (ID3D12CommandList *) commands;
    unsigned y;
 
+   if (eleven)
+   {
+      read_back_11(c);
+      return;
+   }
    memset(&from, 0, sizeof(from));
    memset(&to, 0, sizeof(to));
    from.pResource = shown;
@@ -466,6 +585,13 @@ static bool environment(unsigned cmd, void *data)
          now->hw = *(struct retro_hw_render_callback *) data;
          return now->hw.context_type == CONTEXT;
       case RETRO_ENVIRONMENT_GET_HW_RENDER_INTERFACE:
+#if defined(_WIN32)
+         if (eleven)
+         {
+            *(const void **) data = &lent_11;
+            return true;
+         }
+#endif
          *(const void **) data = &lent;
          return true;
 #if defined(_WIN32)
@@ -473,7 +599,10 @@ static bool environment(unsigned cmd, void *data)
          ((struct retro_hw_render_context_negotiation_interface *) data)->interface_version = getenv("RHI_INTERFACE_1") ? 0 : 1;
          return true;
       case RETRO_ENVIRONMENT_SET_HW_RENDER_CONTEXT_NEGOTIATION_INTERFACE:
-         lent.interface_version = ((const struct retro_hw_render_context_negotiation_interface_d3d12 *) data)->max_render_interface_version;
+         if (eleven)
+            lent_11.interface_version = ((const struct retro_hw_render_context_negotiation_interface_d3d11 *) data)->max_render_interface_version;
+         else
+            lent.interface_version = ((const struct retro_hw_render_context_negotiation_interface_d3d12 *) data)->max_render_interface_version;
          return true;
 #endif
       default:
@@ -602,6 +731,9 @@ int main(int argc, char **argv)
       if (system(command))
          fail("cannot copy the core");
    }
+#endif
+#if defined(_WIN32)
+   eleven = getenv("RHI_D3D11") != NULL;
 #endif
    context_start();
    cores[1].gpu = 1;

@@ -13,7 +13,9 @@ ${CC:-cc} -O1 -w -o "$gen" tools/rslc_gen.c \
 	"$RSLC_DIR/gfx/shaders/rslc_emit.c" "$RSLC_DIR/gfx/shaders/rslc_dxbc.c" \
 	"$RSLC_DIR/gfx/shaders/rslc_dxil.c" \
 	-DRSLC_EXTENDED -I"$RSLC_DIR/include" -I"$RSLC_DIR/gfx/shaders" -lm
-mkdir -p rhi/shaders/generated/spv rhi/shaders/generated/dxil
+mkdir -p rhi/shaders/generated/spv rhi/shaders/generated/dxil rhi/shaders/generated/dxbc
 "$gen" spirv comp rhi/shaders/src/ppu.comp rhi/shaders/generated/spv/ppu_comp.h spv_ppu_comp
 "$gen" dxil comp rhi/shaders/src/ppu.comp rhi/shaders/generated/dxil/ppu_comp.h dxil_ppu_comp
+"$gen" dxbc vert rhi/shaders/src/ppu.vert rhi/shaders/generated/dxbc/ppu_vert.h dxbc_ppu_vert
+"$gen" dxbc frag rhi/shaders/src/ppu.frag rhi/shaders/generated/dxbc/ppu_frag.h dxbc_ppu_frag
 echo "done"

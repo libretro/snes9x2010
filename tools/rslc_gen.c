@@ -1,6 +1,6 @@
 /* rslc_gen.c - makes the bytecode under rhi/shaders/generated from the GLSL.
  *
- *   rslc_gen <spirv|dxil> <vert|frag|comp> in.glsl out.h symbol
+ *   rslc_gen <spirv|dxil|dxbc> <vert|frag|comp> in.glsl out.h symbol
  *
  * For whoever changes a shader: tools/shaders_regen.sh builds it with rslc, the
  * shader compiler of RetroArch's libretro-common, and runs it.  The core only
@@ -76,6 +76,13 @@ int main(int argc, char **argv)
       opts.version             = 50;
       opts.dx_link_by_location = true;
    }
+   else if (!strcmp(argv[1], "dxbc"))
+   {
+      /* shader model 4.0, for feature level 10.0 */
+      opts.dst                 = RSLC_DST_DXBC;
+      opts.version             = 40;
+      opts.dx_link_by_location = true;
+   }
    stage = !strcmp(argv[2], "vert") ? RSLC_STAGE_VERTEX
          : !strcmp(argv[2], "comp") ? RSLC_STAGE_COMPUTE : RSLC_STAGE_FRAGMENT;
 
@@ -90,8 +97,8 @@ int main(int argc, char **argv)
    if (!f)
       return 1;
    fprintf(f, "/* Made by tools/shaders_regen.sh, do not edit. */\n");
-   /* of a DXIL container its own count of bytes is what it ends with, in words */
-   words = (opts.dst == RSLC_DST_DXIL) ? (res.spirv[6] + 3) / 4 : res.spirv_len;
+   /* of Direct3D's containers their own count of bytes is what they end with */
+   words = (opts.dst != RSLC_DST_SPIRV) ? (res.spirv[6] + 3) / 4 : res.spirv_len;
    fprintf(f, "static const uint32_t %s[] =\n{", argv[5]);
    for (i = 0; i < words; i++)
       fprintf(f, "%s0x%08x%s", (i % 8) ? " " : "\n\t", (unsigned) res.spirv[i], (i + 1 < words) ? "," : "");
